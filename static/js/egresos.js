@@ -882,10 +882,10 @@ async function submitEgreso(e) {
                     <div class="flex items-start gap-2.5">
                         <i class="fa-solid fa-circle-exclamation text-rose-600 text-lg shrink-0 mt-0.5 animate-bounce"></i>
                         <div>
-                            <div class="font-black text-rose-900 text-xs uppercase tracking-wide">⛔ OPERACIÓN BLOQUEADA POR FONDOS INSUFICIENTES</div>
+                            <div class="font-black text-rose-900 text-xs uppercase tracking-wide">${(json.db_unavailable || json.unconfirmed) ? '🚨 SIN CONEXIÓN CON LA BASE DE DATOS (SUPABASE)' : ((json.message || '').toLowerCase().includes('fondos insuficientes') ? '⛔ OPERACIÓN BLOQUEADA POR FONDOS INSUFICIENTES' : '⛔ NO SE PUDO GUARDAR EL EGRESO')}</div>
                             <div class="text-[11.5px] font-bold text-rose-900 mt-0.5">${json.message || 'Error al guardar el egreso.'}</div>
                             <div class="text-[10.5px] font-medium text-rose-700 mt-1">
-                                💡 Cambia el medio de pago o reduce el monto para poder continuar.
+                                ${(json.db_unavailable || json.unconfirmed) ? 'No se guardaron datos locales. Reintentá cuando vuelva la conexión.' : '💡 Revisá los datos ingresados o el medio de pago para continuar.'}
                             </div>
                         </div>
                     </div>

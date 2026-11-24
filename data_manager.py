@@ -1,9 +1,17 @@
 import os
 import json
-import openpyxl
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 import re
 from dotenv import load_dotenv
+from sqlalchemy import text
+from supabase_db import (
+    SupabaseService,
+    DatabaseUnavailableError,
+    WriteUnconfirmedError,
+    is_connection_error,
+)
 
 try:
     from zoneinfo import ZoneInfo
@@ -75,14 +83,7 @@ def sanitize_date_str(d_val):
 
 load_dotenv()
 
-EXCEL_PATH = os.path.join(os.path.dirname(__file__), "operation_data.xlsx")
-if not os.path.exists(EXCEL_PATH):
-    SCRATCH_EXCEL = r"C:\Users\Usuario\.gemini\antigravity\scratch\operation_data.xlsx"
-    if os.path.exists(SCRATCH_EXCEL):
-        import shutil
-        shutil.copy(SCRATCH_EXCEL, EXCEL_PATH)
-
-# GOOGLE DRIVE CONFIGURATION FOR PRESUPUESTOS PDF
+# GOOGLE DRIVE CONFIGURATION FOR PRESUPUESTOS PDF (referencia histórica)
 GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_ID = "1dUuP47Qeznou-FGsdUgemOIG8dF6XbJX"
 GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL = "https://drive.google.com/drive/folders/1dUuP47Qeznou-FGsdUgemOIG8dF6XbJX"
 
@@ -90,158 +91,110 @@ PDF_OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "presupuestos_pdf")
 if not os.path.exists(PDF_OUTPUT_DIR):
     os.makedirs(PDF_OUTPUT_DIR, exist_ok=True)
 
+
 class DataManager:
-    def __init__(self, excel_path=EXCEL_PATH):
+    def __init__(self, excel_path=None, database_url=None):
         self.excel_path = excel_path
         self.drive_folder_id = GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_ID
         self.drive_folder_url = GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL
-        self._wb_cache_data_only = None
-        self._wb_cache_mtime = None
+        self._req_local = threading.local()
 
-        # Supabase connection
-        self.supabase_service = None
-        db_url = os.environ.get("DATABASE_URL")
-        if db_url:
-            try:
-                from supabase_db import SupabaseService
-                from supabase_sync import sync_all_from_supabase_to_wb
-                self.supabase_service = SupabaseService(db_url)
-                if self.supabase_service.is_connected():
-                    print("[DataManager] Conexión establecida con Supabase PostgreSQL.")
-                    wb = openpyxl.load_workbook(self.excel_path, data_only=False)
-                    if sync_all_from_supabase_to_wb(self.supabase_service.engine, wb):
-                        wb.save(self.excel_path)
-                        print("[DataManager] Sincronización inicial desde Supabase completada.")
-            except Exception as e:
-                print(f"[DataManager] Advertencia al conectar con Supabase: {e}")
+        # Supabase / PostgreSQL es la única fuente de datos operativos.
+        db_url = database_url if database_url is not None else os.environ.get("DATABASE_URL")
+        self.supabase_service = SupabaseService(db_url) if db_url else SupabaseService(database_url="")
+        if self.supabase_service.engine and self.supabase_service.is_connected():
+            print("[DataManager] Conexión establecida con Supabase PostgreSQL (fuente única operativa).")
+        else:
+            print("[DataManager] ADVERTENCIA: Sin conexión inicial con Supabase PostgreSQL. No se usará fallback operativo a Excel.")
+
+    def set_request_idempotency_key(self, key):
+        self._req_local.idempotency_key = str(key).strip()[:120] if key else None
+
+    def get_request_idempotency_key(self):
+        return getattr(self._req_local, 'idempotency_key', None)
+
+    def _db(self):
+        if not self.supabase_service or not self.supabase_service.engine:
+            raise DatabaseUnavailableError(
+                "DATABASE_URL no está configurada. La aplicación requiere conexión activa con Supabase/PostgreSQL."
+            )
+        return self.supabase_service
+
+    @contextmanager
+    def _read_conn(self):
+        engine = self._db().require_engine()
+        try:
+            with engine.connect() as conn:
+                yield conn
+        except DatabaseUnavailableError:
+            raise
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Sin conexión con Supabase/PostgreSQL: {e}") from e
+            raise
+
+    def _run_tx(self, operacion, fn, idempotency_key=None):
+        key = idempotency_key if idempotency_key is not None else self.get_request_idempotency_key()
+        return self._db().run_write_tx(fn, operacion=operacion, idempotency_key=key)
 
     def _invalidate_cache(self):
-        self._wb_cache_data_only = None
-        self._wb_cache_mtime = None
-
-    def _on_wb_saved(self, wb):
-        # Supabase PostgreSQL is the 100% primary source of truth and all mutations
-        # write directly to Supabase with SQL before mirroring to Excel.
-        # We do NOT reverse-sync Excel back to Supabase to prevent stale Excel data from overwriting database state.
+        # Ya no existe caché de libro Excel operativo.
         pass
 
     def load_wb(self, data_only=True):
-        if not os.path.exists(self.excel_path):
-            raise FileNotFoundError(f"No se encuentra el archivo {self.excel_path}")
-        
-        current_mtime = os.path.getmtime(self.excel_path)
-        if data_only:
-            if self._wb_cache_data_only is not None and self._wb_cache_mtime == current_mtime:
-                return self._wb_cache_data_only
-            wb = openpyxl.load_workbook(self.excel_path, data_only=True)
-            self._wb_cache_data_only = wb
-            self._wb_cache_mtime = current_mtime
-            return wb
-
-        self._invalidate_cache()
-        wb = openpyxl.load_workbook(self.excel_path, data_only=False)
-        orig_save = wb.save
-        def wrapped_save(target_path):
-            orig_save(target_path)
-            # Sincronización asíncrona en segundo plano para no demorar la respuesta web
-            import threading
-            threading.Thread(target=self._on_wb_saved, args=(wb,), daemon=True).start()
-        wb.save = wrapped_save
-        return wb
-
-    def _ensure_usuarios_sheet(self, wb):
-        if 'USUARIOS' not in wb.sheetnames:
-            ws = wb.create_sheet('USUARIOS')
-            ws.cell(1, 1, 'USUARIOS Y CREDENCIALES DE ACCESO')
-            headers = ['ID usuario', 'Nombre completo', 'Usuario', 'Password Hash', 'Rol', 'Estado', 'Último acceso']
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        return wb['USUARIOS']
+        raise RuntimeError(
+            "El acceso operativo a operation_data.xlsx fue deshabilitado: "
+            "Supabase/PostgreSQL es la única fuente de datos operativos."
+        )
 
     def init_default_users(self):
-        """Ensures default user Ailen Avalle exists in USUARIOS sheet with password Ailen.1234."""
+        """
+        Asegura que exista el usuario administrador por defecto en Supabase únicamente
+        si la tabla `usuarios` está completamente vacía y hay conexión disponible.
+        No crea ni modifica archivos Excel locales.
+        """
         from werkzeug.security import generate_password_hash
+        if not self.supabase_service or not self.supabase_service.is_connected():
+            return
         try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_usuarios_sheet(wb)
-            
-            has_ailen = False
-            for r in range(5, ws.max_row + 1):
-                u_val = str(ws.cell(r, 3).value or '').strip().lower()
-                n_val = str(ws.cell(r, 2).value or '').strip().lower()
-                if u_val in ['ailen', 'ailen.avalle', 'ailen avalle'] or n_val in ['ailen avalle']:
-                    has_ailen = True
-                    break
-                    
-            if not has_ailen:
-                r = max(5, ws.max_row + 1)
+            def _seed(conn):
+                count = conn.execute(text("SELECT COUNT(*) FROM usuarios")).scalar() or 0
+                if count > 0:
+                    return {"status": "exists"}
                 pwd_hash = generate_password_hash('Ailen.1234')
-                ws.cell(r, 1, 'USR-000001')
-                ws.cell(r, 2, 'Ailen Avalle')
-                ws.cell(r, 3, 'Ailen Avalle')
-                ws.cell(r, 4, pwd_hash)
-                ws.cell(r, 5, 'Administrador')
-                ws.cell(r, 6, 'Activo')
-                ws.cell(r, 7, datetime.now(ARG_TZ).strftime('%d/%m/%Y %H:%M'))
-                wb.save(self.excel_path)
+                conn.execute(text("""
+                    INSERT INTO usuarios (id_usuario, nombre_completo, usuario, password_hash, rol, estado, ultimo_acceso)
+                    VALUES ('USR-000001', 'Ailen Avalle', 'Ailen Avalle', :ph, 'Administrador', 'Activo', NOW())
+                    ON CONFLICT (id_usuario) DO NOTHING
+                """), {"ph": pwd_hash})
+                return {"status": "seeded"}
+            self._db().run_write_tx(_seed, operacion="init_default_users")
         except Exception as e:
-            print("Error initializing default users:", e)
+            print(f"[DataManager] Advertencia al inicializar usuarios en Supabase: {e}")
 
     def get_usuarios(self):
-        """Returns all registered users without password hashes, with Argentine formatted dates."""
+        """Returns all registered users without password hashes, with Argentine formatted dates (100% Supabase)."""
         users = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    rows = conn.execute(text("""
-                        SELECT id_usuario, nombre_completo, usuario, rol, estado, ultimo_acceso, created_at
-                        FROM usuarios
-                        ORDER BY id_usuario ASC
-                    """)).mappings().fetchall()
-                    for r in rows:
-                        users.append({
-                            'id_usuario': str(r.get('id_usuario') or '').strip(),
-                            'nombre_completo': str(r.get('nombre_completo') or '').strip(),
-                            'usuario': str(r.get('usuario') or '').strip(),
-                            'rol': str(r.get('rol') or 'Usuario').strip(),
-                            'estado': str(r.get('estado') or 'Activo').strip(),
-                            'ultimo_acceso': format_datetime_ar(r.get('ultimo_acceso')),
-                            'created_at': format_datetime_ar(r.get('created_at'))
-                        })
-                    if users:
-                        return users
-            except Exception as e:
-                print(f"[get_usuarios Supabase Error] {e}")
-
-        # Excel fallback
-        self.init_default_users()
-        wb = self.load_wb(data_only=True)
-        if 'USUARIOS' not in wb.sheetnames:
-            return []
-        ws = wb['USUARIOS']
-        for r in range(5, ws.max_row + 1):
-            uid = str(ws.cell(r, 1).value or '').strip()
-            if not uid:
-                continue
-            nombre = str(ws.cell(r, 2).value or '').strip()
-            uname = str(ws.cell(r, 3).value or '').strip()
-            rol = str(ws.cell(r, 5).value or 'Usuario').strip()
-            estado = str(ws.cell(r, 6).value or 'Activo').strip()
-            u_acc = format_datetime_ar(ws.cell(r, 7).value)
-            users.append({
-                'id_usuario': uid,
-                'nombre_completo': nombre,
-                'usuario': uname,
-                'rol': rol,
-                'estado': estado,
-                'ultimo_acceso': u_acc,
-                'created_at': '-'
-            })
+        with self._read_conn() as conn:
+            rows = conn.execute(text("""
+                SELECT id_usuario, nombre_completo, usuario, rol, estado, ultimo_acceso, created_at
+                FROM usuarios
+                ORDER BY id_usuario ASC
+            """)).mappings().fetchall()
+            for r in rows:
+                users.append({
+                    'id_usuario': str(r.get('id_usuario') or '').strip(),
+                    'nombre_completo': str(r.get('nombre_completo') or '').strip(),
+                    'usuario': str(r.get('usuario') or '').strip(),
+                    'rol': str(r.get('rol') or 'Usuario').strip(),
+                    'estado': str(r.get('estado') or 'Activo').strip(),
+                    'ultimo_acceso': format_datetime_ar(r.get('ultimo_acceso')),
+                    'created_at': format_datetime_ar(r.get('created_at'))
+                })
         return users
 
     def add_usuario(self, data):
-        """Registers a new user, hashes password, saves to Supabase and Excel."""
+        """Registers a new user, hashes password, saves atomically in Supabase."""
         from werkzeug.security import generate_password_hash
         nombre = str(data.get('nombre_completo') or data.get('nombre', '')).strip()
         uname = str(data.get('usuario', '')).strip()
@@ -258,98 +211,44 @@ class DataManager:
             rol = 'Usuario'
 
         u_clean = uname.lower()
-
-        # Check existing in Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    exists = conn.execute(text("SELECT id_usuario FROM usuarios WHERE LOWER(usuario) = :u"), {'u': u_clean}).fetchone()
-                    if exists:
-                        return {"status": "error", "message": f"El usuario '{uname}' ya existe en el sistema."}
-            except Exception as e:
-                print(f"[add_usuario check Supabase Error] {e}")
-
-        # Check existing in Excel
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_usuarios_sheet(wb)
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 3).value or '').strip().lower() == u_clean:
-                return {"status": "error", "message": f"El usuario '{uname}' ya existe en el sistema."}
-
-        # Generate next ID
-        new_id = self._get_next_entity_id(ws, 'USR')
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_usuario FROM usuarios WHERE id_usuario LIKE 'USR-%'")).fetchall()
-                    max_num = 0
-                    for (uid_val,) in max_id_rows:
-                        try:
-                            num = int(str(uid_val).split('-')[-1])
-                            if num > max_num:
-                                max_num = num
-                        except Exception:
-                            pass
-                    wb_num = int(new_id.split('-')[-1]) if '-' in new_id else 0
-                    if max_num >= wb_num:
-                        new_id = f"USR-{max_num + 1:06d}"
-            except Exception as e:
-                print(f"[add_usuario Supabase ID Error] {e}")
-
         pwd_hash = generate_password_hash(pwd)
 
-        # Insert Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO usuarios (id_usuario, nombre_completo, usuario, password_hash, rol, estado, ultimo_acceso, created_at, updated_at)
-                        VALUES (:id, :nom, :u, :hash, :rol, 'Activo', NULL, NOW(), NOW())
-                        ON CONFLICT (id_usuario) DO UPDATE SET
-                            nombre_completo = EXCLUDED.nombre_completo,
-                            usuario = EXCLUDED.usuario,
-                            password_hash = EXCLUDED.password_hash,
-                            rol = EXCLUDED.rol,
-                            estado = EXCLUDED.estado,
-                            updated_at = NOW()
-                    """), {
-                        'id': new_id,
-                        'nom': nombre,
-                        'u': uname,
-                        'hash': pwd_hash,
-                        'rol': rol
-                    })
-            except Exception as e:
-                print(f"[add_usuario Supabase Insert Error] {e}")
+        def _tx(conn):
+            exists = conn.execute(
+                text("SELECT id_usuario FROM usuarios WHERE LOWER(TRIM(usuario)) = :u"),
+                {'u': u_clean}
+            ).fetchone()
+            if exists:
+                return {"status": "error", "message": f"El usuario '{uname}' ya existe en el sistema."}
 
-        # Insert Excel
-        r = max(5, ws.max_row + 1)
-        ws.cell(r, 1, new_id)
-        ws.cell(r, 2, nombre)
-        ws.cell(r, 3, uname)
-        ws.cell(r, 4, pwd_hash)
-        ws.cell(r, 5, rol)
-        ws.cell(r, 6, 'Activo')
-        ws.cell(r, 7, '-')
-        wb.save(self.excel_path)
-
-        return {
-            "status": "success",
-            "message": f"Usuario '{uname}' registrado exitosamente.",
-            "data": {
-                "id_usuario": new_id,
-                "nombre_completo": nombre,
-                "usuario": uname,
-                "rol": rol,
-                "estado": "Activo"
+            new_id = self._db().next_id_in_tx(conn, 'usuarios', 'USR', 'id_usuario')
+            conn.execute(text("""
+                INSERT INTO usuarios (id_usuario, nombre_completo, usuario, password_hash, rol, estado, ultimo_acceso, created_at, updated_at)
+                VALUES (:id, :nom, :u, :hash, :rol, 'Activo', NULL, NOW(), NOW())
+            """), {
+                'id': new_id,
+                'nom': nombre,
+                'u': uname,
+                'hash': pwd_hash,
+                'rol': rol
+            })
+            return {
+                "status": "success",
+                "id": new_id,
+                "message": f"Usuario '{uname}' registrado exitosamente.",
+                "data": {
+                    "id_usuario": new_id,
+                    "nombre_completo": nombre,
+                    "usuario": uname,
+                    "rol": rol,
+                    "estado": "Activo"
+                }
             }
-        }
+
+        return self._run_tx("add_usuario", _tx)
 
     def update_usuario_password(self, id_usuario, new_password):
-        """Updates user password hash in Supabase and Excel."""
+        """Updates user password hash in Supabase."""
         from werkzeug.security import generate_password_hash
         uid = str(id_usuario or '').strip()
         pwd = str(new_password or '').strip()
@@ -360,158 +259,83 @@ class DataManager:
 
         pwd_hash = generate_password_hash(pwd)
 
-        # Update Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE usuarios
-                        SET password_hash = :hash, updated_at = NOW()
-                        WHERE id_usuario = :uid
-                    """), {'hash': pwd_hash, 'uid': uid})
-            except Exception as e:
-                print(f"[update_usuario_password Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE usuarios
+                SET password_hash = :hash, updated_at = NOW()
+                WHERE id_usuario = :uid
+            """), {'hash': pwd_hash, 'uid': uid})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Usuario {uid} no encontrado."}
+            return {"status": "success", "id": uid, "message": "Contraseña actualizada exitosamente."}
 
-        # Update Excel
-        wb = self.load_wb(data_only=False)
-        if 'USUARIOS' in wb.sheetnames:
-            ws = wb['USUARIOS']
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip() == uid:
-                    ws.cell(r, 4, pwd_hash)
-                    wb.save(self.excel_path)
-                    break
-
-        return {"status": "success", "message": "Contraseña actualizada exitosamente."}
+        return self._run_tx("update_usuario_password", _tx)
 
     def toggle_usuario_estado(self, id_usuario, current_user_id=None):
-        """Toggles user status between Activo and Inactivo."""
+        """Toggles user status between Activo and Inactivo atomically in Supabase."""
         uid = str(id_usuario or '').strip()
         if not uid:
             return {"status": "error", "message": "ID de usuario requerido."}
         if current_user_id and uid == current_user_id:
             return {"status": "error", "message": "No puedes desactivar tu propia cuenta en uso."}
 
-        nuevo_estado = 'Activo'
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT estado FROM usuarios WHERE id_usuario = :uid FOR UPDATE"),
+                {'uid': uid}
+            ).mappings().fetchone()
+            if not row:
+                return {"status": "error", "message": f"Usuario {uid} no encontrado."}
+            curr = str(row.get('estado') or 'Activo').strip()
+            nuevo_estado = 'Inactivo' if curr.lower() == 'activo' else 'Activo'
+            conn.execute(
+                text("UPDATE usuarios SET estado = :est, updated_at = NOW() WHERE id_usuario = :uid"),
+                {'est': nuevo_estado, 'uid': uid}
+            )
+            return {
+                "status": "success",
+                "id": uid,
+                "message": f"Estado del usuario cambiado a {nuevo_estado}.",
+                "nuevo_estado": nuevo_estado
+            }
 
-        # Get current status & toggle
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    row = conn.execute(text("SELECT estado, rol FROM usuarios WHERE id_usuario = :uid"), {'uid': uid}).mappings().fetchone()
-                    if row:
-                        curr = str(row.get('estado') or 'Activo').strip()
-                        nuevo_estado = 'Inactivo' if curr.lower() == 'activo' else 'Activo'
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("UPDATE usuarios SET estado = :est, updated_at = NOW() WHERE id_usuario = :uid"), {'est': nuevo_estado, 'uid': uid})
-            except Exception as e:
-                print(f"[toggle_usuario_estado Supabase Error] {e}")
-
-        wb = self.load_wb(data_only=False)
-        if 'USUARIOS' in wb.sheetnames:
-            ws = wb['USUARIOS']
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip() == uid:
-                    curr = str(ws.cell(r, 6).value or 'Activo').strip()
-                    nuevo_estado = 'Inactivo' if curr.lower() == 'activo' else 'Activo'
-                    ws.cell(r, 6, nuevo_estado)
-                    wb.save(self.excel_path)
-                    break
-
-        return {"status": "success", "message": f"Estado del usuario cambiado a {nuevo_estado}.", "nuevo_estado": nuevo_estado}
+        return self._run_tx("toggle_usuario_estado", _tx)
 
     def delete_usuario(self, id_usuario, current_user_id=None):
-        """Deletes user from Supabase and Excel."""
+        """Deletes user from Supabase."""
         uid = str(id_usuario or '').strip()
         if not uid:
             return {"status": "error", "message": "ID de usuario requerido."}
         if current_user_id and uid == current_user_id:
             return {"status": "error", "message": "No puedes eliminar tu propia cuenta en uso."}
 
-        # Supabase delete
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("DELETE FROM usuarios WHERE id_usuario = :uid"), {'uid': uid})
-            except Exception as e:
-                print(f"[delete_usuario Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("DELETE FROM usuarios WHERE id_usuario = :uid"), {'uid': uid})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Usuario {uid} no encontrado."}
+            return {"status": "success", "id": uid, "message": "Usuario eliminado correctamente."}
 
-        # Excel delete
-        wb = self.load_wb(data_only=False)
-        if 'USUARIOS' in wb.sheetnames:
-            ws = wb['USUARIOS']
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip() == uid:
-                    target_row = r
-                    break
-            if target_row:
-                ws.delete_rows(target_row, 1)
-                wb.save(self.excel_path)
-
-        return {"status": "success", "message": "Usuario eliminado correctamente."}
+        return self._run_tx("delete_usuario", _tx)
 
     def authenticate_user(self, username, password):
-        """Authenticates user against Supabase PostgreSQL (with Excel fallback). Returns dict user info or None."""
+        """Authenticates user exclusively against Supabase PostgreSQL. Returns dict user info or None."""
         from werkzeug.security import check_password_hash
         if not username or not password:
             return None
 
         u_clean = str(username).strip().lower()
+        with self._read_conn() as conn:
+            users = conn.execute(
+                text("SELECT id_usuario, nombre_completo, usuario, password_hash, rol, estado FROM usuarios WHERE LOWER(estado) = 'activo'")
+            ).mappings().fetchall()
 
-        # 1. Supabase Master Authentication
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    users = conn.execute(text("SELECT id_usuario, nombre_completo, usuario, password_hash, rol, estado FROM usuarios WHERE LOWER(estado) = 'activo'")).mappings().fetchall()
-                    for u in users:
-                        uid = str(u.get('id_usuario') or '').strip()
-                        nombre = str(u.get('nombre_completo') or '').strip()
-                        uname = str(u.get('usuario') or '').strip()
-                        pwd_hash = str(u.get('password_hash') or '').strip()
-                        rol = str(u.get('rol') or 'Administrador').strip()
+        for u in users:
+            uid = str(u.get('id_usuario') or '').strip()
+            nombre = str(u.get('nombre_completo') or '').strip()
+            uname = str(u.get('usuario') or '').strip()
+            pwd_hash = str(u.get('password_hash') or '').strip()
+            rol = str(u.get('rol') or 'Administrador').strip()
 
-                        match_username = (
-                            u_clean == uname.lower() or
-                            u_clean == nombre.lower() or
-                            u_clean == uname.lower().replace(' ', '') or
-                            u_clean == nombre.lower().replace(' ', '.') or
-                            (u_clean == 'ailen' and 'ailen' in nombre.lower())
-                        )
-                        if match_username and check_password_hash(pwd_hash, str(password).strip()):
-                            try:
-                                with self.supabase_service.engine.begin() as upd_conn:
-                                    upd_conn.execute(text("UPDATE usuarios SET ultimo_acceso = NOW() WHERE id_usuario = :uid"), {'uid': uid})
-                            except Exception:
-                                pass
-                            return {
-                                'id': uid or 'USR-000001',
-                                'nombre': nombre or 'Ailen Avalle',
-                                'usuario': uname or username,
-                                'rol': rol or 'Administrador'
-                            }
-            except Exception as e:
-                print(f"[authenticate_user Supabase Error] {e}")
-
-        # 2. Excel Fallback
-        self.init_default_users()
-        wb = self.load_wb(data_only=True)
-        if 'USUARIOS' not in wb.sheetnames:
-            return None
-            
-        ws = wb['USUARIOS']
-        for r in range(5, ws.max_row + 1):
-            uid = str(ws.cell(r, 1).value or '').strip()
-            nombre = str(ws.cell(r, 2).value or '').strip()
-            uname = str(ws.cell(r, 3).value or '').strip()
-            pwd_hash = str(ws.cell(r, 4).value or '').strip()
-            rol = str(ws.cell(r, 5).value or 'Administrador').strip()
-            estado = str(ws.cell(r, 6).value or 'Activo').strip()
-            
             match_username = (
                 u_clean == uname.lower() or
                 u_clean == nombre.lower() or
@@ -519,82 +343,26 @@ class DataManager:
                 u_clean == nombre.lower().replace(' ', '.') or
                 (u_clean == 'ailen' and 'ailen' in nombre.lower())
             )
-            
-            if match_username and estado.lower() == 'activo':
-                if check_password_hash(pwd_hash, str(password).strip()):
-                    return {
-                        'id': uid or 'USR-000001',
-                        'nombre': nombre or 'Ailen Avalle',
-                        'usuario': uname or username,
-                        'rol': rol or 'Administrador'
-                    }
+            if match_username and check_password_hash(pwd_hash, str(password).strip()):
+                try:
+                    def _touch(c):
+                        c.execute(text("UPDATE usuarios SET ultimo_acceso = NOW() WHERE id_usuario = :uid"), {'uid': uid})
+                        return {"status": "success"}
+                    self._db().run_write_tx(_touch, operacion="touch_ultimo_acceso")
+                except Exception as e:
+                    print(f"[authenticate_user ultimo_acceso warning] {e}")
+                return {
+                    'id': uid,
+                    'nombre': nombre or uname,
+                    'usuario': uname or username,
+                    'rol': rol or 'Usuario'
+                }
         return None
 
-    def _ensure_presupuestos_sheet(self, wb):
-        if 'PRESUPUESTOS' not in wb.sheetnames:
-            ws = wb.create_sheet('PRESUPUESTOS')
-            ws.cell(1, 1, 'PRESUPUESTOS Y COTIZACIONES')
-            ws.cell(2, 1, 'Gestión comercial en cascada')
-            headers = ['ID presupuesto', 'Fecha', 'Cliente', 'CUIT', 'Tipo servicio', 'Detalle/Concepto', 'Total', 'IVA %', 'Validez', 'Forma pago', 'Estado', 'ID viaje asociado', 'Observaciones', 'Items JSON']
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        else:
-            ws = wb['PRESUPUESTOS']
-            if ws.cell(4, 14).value != 'Items JSON':
-                ws.cell(4, 14, 'Items JSON')
-        return wb['PRESUPUESTOS']
-
-    def _read_sheet_rows(self, ws, start_row=5):
-        raw_headers = [str(ws.cell(4, col).value or '').strip() for col in range(1, ws.max_column + 1)]
-        
-        data = []
-        for r in range(start_row, ws.max_row + 1):
-            row_data = {}
-            has_val = False
-            for col_idx, h in enumerate(raw_headers, 1):
-                if not h:
-                    continue
-                val = ws.cell(r, col_idx).value
-                if val is not None:
-                    has_val = True
-                    if isinstance(val, (datetime,)):
-                        val = val.strftime('%Y-%m-%d')
-                row_data[h] = val if val is not None else ""
-            if has_val and any(str(v).strip() for v in row_data.values()):
-                row_data['_row_idx'] = r
-                data.append(row_data)
-        
-        clean_headers = [h for h in raw_headers if h]
-        return clean_headers, data
-
     def get_presupuestos(self):
-        if self.supabase_service and self.supabase_service.is_connected():
-            headers, rows = self.supabase_service.get_sheet_data('presupuestos')
-            if headers or rows:
-                return headers, rows
-        wb = self.load_wb(data_only=True)
-        ws = self._ensure_presupuestos_sheet(wb)
-        return self._read_sheet_rows(ws)
-
-    def _get_next_presupuesto_id(self, ws):
-        max_num = 0
-        for r in range(5, ws.max_row + 1):
-            val = str(ws.cell(r, 1).value or '').strip()
-            if val.startswith('PRE-'):
-                try:
-                    num = int(val.replace('PRE-', ''))
-                    if num > max_num:
-                        max_num = num
-                except:
-                    pass
-        return f"PRE-{max_num + 1:06d}"
+        return self.get_sheet_data('presupuestos')
 
     def add_presupuesto(self, pdata):
-        import json
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_presupuestos_sheet(wb)
-        new_id = self._get_next_presupuesto_id(ws)
-        
         items = pdata.get('items', [])
         if items:
             total = sum(float(it.get('neto', 0)) for it in items)
@@ -626,330 +394,172 @@ class DataManager:
         if comb_mod and comb_mod not in obs:
             obs = f"[{comb_mod}] {obs}".strip()
 
-        fecha_val = pdata.get('fecha', datetime.now().strftime('%Y-%m-%d'))
-        cliente_val = pdata.get('cliente', '')
-        cuit_val = pdata.get('cuit', '')
-        validez_val = pdata.get('validez', '15 días')
-        forma_pago_val = pdata.get('forma_pago', 'Cuenta Corriente')
-        estado_val = pdata.get('estado', 'Pendiente')
-        id_viaje_val = pdata.get('id_viaje_asociado', '')
+        fecha_val = sanitize_date_str(pdata.get('fecha'))
+        cliente_val = str(pdata.get('cliente', '') or '').strip()
+        cuit_val = str(pdata.get('cuit', '') or '').strip()
+        validez_val = str(pdata.get('validez', '15 días') or '15 días').strip()
+        forma_pago_val = str(pdata.get('forma_pago', 'Cuenta Corriente') or 'Cuenta Corriente').strip()
+        estado_val = str(pdata.get('estado', 'Pendiente') or 'Pendiente').strip()
+        id_viaje_val = str(pdata.get('id_viaje_asociado', '') or '').strip() or None
 
-        row_vals = [
-            new_id,
-            fecha_val,
-            cliente_val,
-            cuit_val,
-            tipo_servicio,
-            detalle_summary,
-            total,
-            iva_pct,
-            validez_val,
-            forma_pago_val,
-            estado_val,
-            id_viaje_val,
-            obs,
-            items_json
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'presupuestos', 'PRE', 'id_presupuesto')
+            conn.execute(text("""
+                INSERT INTO presupuestos (
+                    id_presupuesto, fecha, cliente, cuit, tipo_servicio,
+                    detalle_concepto, total, iva_pct, validez, forma_pago,
+                    estado, id_viaje_asociado, observaciones, items_json,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, CAST(:fecha AS date), :cliente, :cuit, :tipo_servicio,
+                    :detalle_concepto, :total, :iva_pct, :validez, :forma_pago,
+                    :estado, :id_viaje_asociado, :observaciones, :items_json,
+                    NOW(), NOW()
+                )
+            """), {
+                'id': new_id, 'fecha': fecha_val, 'cliente': cliente_val, 'cuit': cuit_val,
+                'tipo_servicio': tipo_servicio, 'detalle_concepto': detalle_summary,
+                'total': total, 'iva_pct': iva_pct, 'validez': validez_val,
+                'forma_pago': forma_pago_val, 'estado': estado_val,
+                'id_viaje_asociado': id_viaje_val, 'observaciones': obs, 'items_json': items_json
+            })
+            return {"status": "success", "id": new_id}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO presupuestos (
-                            id_presupuesto, fecha, cliente, cuit, tipo_servicio,
-                            detalle_concepto, total, iva_pct, validez, forma_pago,
-                            estado, id_viaje_asociado, observaciones, items_json,
-                            created_at, updated_at
-                        ) VALUES (
-                            :id, :fecha, :cliente, :cuit, :tipo_servicio,
-                            :detalle_concepto, :total, :iva_pct, :validez, :forma_pago,
-                            :estado, :id_viaje_asociado, :observaciones, :items_json,
-                            NOW(), NOW()
-                        )
-                        ON CONFLICT (id_presupuesto) DO UPDATE SET
-                            fecha = EXCLUDED.fecha,
-                            cliente = EXCLUDED.cliente,
-                            cuit = EXCLUDED.cuit,
-                            tipo_servicio = EXCLUDED.tipo_servicio,
-                            detalle_concepto = EXCLUDED.detalle_concepto,
-                            total = EXCLUDED.total,
-                            iva_pct = EXCLUDED.iva_pct,
-                            validez = EXCLUDED.validez,
-                            forma_pago = EXCLUDED.forma_pago,
-                            estado = EXCLUDED.estado,
-                            id_viaje_asociado = EXCLUDED.id_viaje_asociado,
-                            observaciones = EXCLUDED.observaciones,
-                            items_json = EXCLUDED.items_json,
-                            updated_at = NOW();
-                    """), {
-                        'id': new_id,
-                        'fecha': fecha_val,
-                        'cliente': cliente_val,
-                        'cuit': cuit_val,
-                        'tipo_servicio': tipo_servicio,
-                        'detalle_concepto': detalle_summary,
-                        'total': total,
-                        'iva_pct': iva_pct,
-                        'validez': validez_val,
-                        'forma_pago': forma_pago_val,
-                        'estado': estado_val,
-                        'id_viaje_asociado': id_viaje_val,
-                        'observaciones': obs,
-                        'items_json': items_json
-                    })
-            except Exception as e:
-                print(f"[add_presupuesto Supabase Error] {e}")
-
-        return {"status": "success", "id": new_id}
+        return self._run_tx("add_presupuesto", _tx)
 
     def update_presupuesto(self, p_id, pdata):
-        import json
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_presupuestos_sheet(wb)
-        
-        target_row = None
-        current_status = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(p_id).strip():
-                target_row = r
-                current_status = str(ws.cell(r, 11).value or '').strip()
-                break
-        
-        if not target_row:
-            return {"status": "error", "message": f"Presupuesto {p_id} no encontrado."}
+        pid_clean = str(p_id or '').strip()
 
-        if current_status.lower() == 'aprobado':
-            return {"status": "error", "message": f"El Presupuesto {p_id} ya fue APROBADO y no se puede modificar para preservar la integridad del proceso."}
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT * FROM presupuestos WHERE id_presupuesto = :pid FOR UPDATE"),
+                {'pid': pid_clean}
+            ).mappings().fetchone()
+            if not row:
+                return {"status": "error", "message": f"Presupuesto {pid_clean} no encontrado."}
+            if str(row.get('estado') or '').strip().lower() == 'aprobado':
+                return {"status": "error", "message": f"El Presupuesto {pid_clean} ya fue APROBADO y no se puede modificar para preservar la integridad del proceso."}
 
-        items = pdata.get('items', [])
-        if items:
-            total = sum(float(it.get('neto', 0)) for it in items)
-            if len(items) > 1:
-                tipo_servicio = f"Multi-Actividad ({len(items)} ítems)"
-                detalle_parts = []
-                for i, it in enumerate(items, 1):
-                    t_op = it.get('tipo', 'Servicio')
-                    act = it.get('actividad', '')
-                    n_amt = float(it.get('neto', 0))
-                    detalle_parts.append(f"[{i}] {t_op}: {act} (${n_amt:,.2f})")
-                detalle_summary = " // ".join(detalle_parts)
+            items = pdata.get('items', [])
+            if items:
+                total = sum(float(it.get('neto', 0)) for it in items)
+                if len(items) > 1:
+                    tipo_servicio = f"Multi-Actividad ({len(items)} ítems)"
+                    detalle_parts = []
+                    for i, it in enumerate(items, 1):
+                        t_op = it.get('tipo', 'Servicio')
+                        act = it.get('actividad', '')
+                        n_amt = float(it.get('neto', 0))
+                        detalle_parts.append(f"[{i}] {t_op}: {act} (${n_amt:,.2f})")
+                    detalle_summary = " // ".join(detalle_parts)
+                else:
+                    it = items[0]
+                    tipo_servicio = it.get('tipo', 'Viaje')
+                    detalle_summary = pdata.get('detalle') or it.get('descripcion') or it.get('detalle_trabajo') or 'Cotización de Servicio'
+                items_json = json.dumps(items, ensure_ascii=False)
             else:
-                it = items[0]
-                tipo_servicio = it.get('tipo', 'Viaje')
-                detalle_summary = pdata.get('detalle') or it.get('descripcion') or it.get('detalle_trabajo') or 'Cotización de Servicio'
-            items_json = json.dumps(items, ensure_ascii=False)
-            
-            ws.cell(target_row, 5, tipo_servicio)
-            ws.cell(target_row, 6, detalle_summary)
-            ws.cell(target_row, 7, total)
-            ws.cell(target_row, 14, items_json)
-        else:
-            if 'tipo_servicio' in pdata: ws.cell(target_row, 5, pdata['tipo_servicio'])
-            if 'detalle' in pdata: ws.cell(target_row, 6, pdata['detalle'])
-            if 'total' in pdata: ws.cell(target_row, 7, float(pdata['total']))
-            tipo_servicio = ws.cell(target_row, 5).value
-            detalle_summary = ws.cell(target_row, 6).value
-            total = float(ws.cell(target_row, 7).value or 0)
-            items_json = ws.cell(target_row, 14).value or ''
+                tipo_servicio = pdata.get('tipo_servicio', row.get('tipo_servicio'))
+                detalle_summary = pdata.get('detalle', row.get('detalle_concepto'))
+                total = float(pdata['total']) if 'total' in pdata else float(row.get('total') or 0)
+                items_json = row.get('items_json') or ''
 
-        cliente_val = pdata.get('cliente', ws.cell(target_row, 3).value)
-        cuit_val = pdata.get('cuit', ws.cell(target_row, 4).value)
-        ws.cell(target_row, 3, cliente_val)
-        ws.cell(target_row, 4, cuit_val)
-        raw_upd_iva = pdata.get('iva_pct')
-        if raw_upd_iva is not None and str(raw_upd_iva).strip() != '':
-            iva_pct = float(raw_upd_iva)
-            ws.cell(target_row, 8, iva_pct)
-        elif ws.cell(target_row, 8).value is None or str(ws.cell(target_row, 8).value).strip() == '':
-            iva_pct = 21.0
-            ws.cell(target_row, 8, 21.0)
-        else:
-            iva_pct = float(ws.cell(target_row, 8).value or 21.0)
-        validez_val = pdata.get('validez', ws.cell(target_row, 9).value)
-        forma_pago_val = pdata.get('forma_pago', ws.cell(target_row, 10).value)
-        ws.cell(target_row, 9, validez_val)
-        ws.cell(target_row, 10, forma_pago_val)
-        if 'estado' in pdata:
-            ws.cell(target_row, 11, pdata['estado'])
-        if 'id_viaje_asociado' in pdata:
-            ws.cell(target_row, 12, pdata['id_viaje_asociado'])
-        if 'observaciones' in pdata:
-            ws.cell(target_row, 13, pdata['observaciones'])
+            cliente_val = pdata.get('cliente', row.get('cliente'))
+            cuit_val = pdata.get('cuit', row.get('cuit'))
+            raw_upd_iva = pdata.get('iva_pct')
+            if raw_upd_iva is not None and str(raw_upd_iva).strip() != '':
+                iva_pct = float(raw_upd_iva)
+            elif row.get('iva_pct') is None:
+                iva_pct = 21.0
+            else:
+                iva_pct = float(row.get('iva_pct'))
+            validez_val = pdata.get('validez', row.get('validez'))
+            forma_pago_val = pdata.get('forma_pago', row.get('forma_pago'))
+            estado_val = pdata.get('estado', row.get('estado'))
+            viaje_val = pdata.get('id_viaje_asociado', row.get('id_viaje_asociado'))
+            obs_val = pdata.get('observaciones', row.get('observaciones') or '')
 
-        wb.save(self.excel_path)
+            conn.execute(text("""
+                UPDATE presupuestos SET
+                    cliente = :cliente,
+                    cuit = :cuit,
+                    tipo_servicio = :tipo_servicio,
+                    detalle_concepto = :detalle_concepto,
+                    total = :total,
+                    iva_pct = :iva_pct,
+                    validez = :validez,
+                    forma_pago = :forma_pago,
+                    estado = :estado,
+                    id_viaje_asociado = :id_viaje,
+                    observaciones = :observaciones,
+                    items_json = :items_json,
+                    updated_at = NOW()
+                WHERE id_presupuesto = :id
+            """), {
+                'id': pid_clean, 'cliente': cliente_val, 'cuit': cuit_val,
+                'tipo_servicio': tipo_servicio, 'detalle_concepto': detalle_summary,
+                'total': total, 'iva_pct': iva_pct, 'validez': validez_val,
+                'forma_pago': forma_pago_val, 'estado': estado_val,
+                'id_viaje': viaje_val, 'observaciones': obs_val, 'items_json': items_json
+            })
+            return {"status": "success", "id": pid_clean}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE presupuestos SET
-                            cliente = :cliente,
-                            cuit = :cuit,
-                            tipo_servicio = :tipo_servicio,
-                            detalle_concepto = :detalle_concepto,
-                            total = :total,
-                            iva_pct = :iva_pct,
-                            validez = :validez,
-                            forma_pago = :forma_pago,
-                            observaciones = :observaciones,
-                            items_json = :items_json,
-                            updated_at = NOW()
-                        WHERE id_presupuesto = :id;
-                    """), {
-                        'id': p_id,
-                        'cliente': cliente_val,
-                        'cuit': cuit_val,
-                        'tipo_servicio': tipo_servicio,
-                        'detalle_concepto': detalle_summary,
-                        'total': total,
-                        'iva_pct': iva_pct,
-                        'validez': validez_val,
-                        'forma_pago': forma_pago_val,
-                        'observaciones': ws.cell(target_row, 13).value or '',
-                        'items_json': items_json
-                    })
-            except Exception as e:
-                print(f"[update_presupuesto Supabase Error] {e}")
-
-        return {"status": "success", "id": p_id}
+        return self._run_tx("update_presupuesto", _tx)
 
     def delete_presupuesto(self, p_id):
-        p_id_clean = str(p_id).strip()
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_presupuestos_sheet(wb)
-        
-        target_row = None
-        assoc_viaje_id = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == p_id_clean:
-                target_row = r
-                assoc_viaje_id = ws.cell(r, 12).value
-                break
-        
-        # Check in Supabase if assoc_viaje_id not found in Excel
-        if not assoc_viaje_id and self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    p_res = conn.execute(text("SELECT id_viaje_asociado FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': p_id_clean}).fetchone()
-                    if p_res and p_res[0]:
-                        assoc_viaje_id = str(p_res[0]).strip()
-            except Exception as e:
-                print(f"[delete_presupuesto check assoc_viaje error] {e}")
+        p_id_clean = str(p_id or '').strip()
 
-        # Safety: Check if associated viaje has an invoice
-        if assoc_viaje_id:
-            vid_clean = str(assoc_viaje_id).strip()
-            id_ingreso = None
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        v_res = conn.execute(text("SELECT id_ingreso_factura FROM viajes WHERE id_viaje = :vid"), {'vid': vid_clean}).fetchone()
-                        if v_res and v_res[0]:
-                            id_ingreso = str(v_res[0]).strip()
-                except Exception:
-                    pass
-            if not id_ingreso and 'VIAJES' in wb.sheetnames:
-                ws_v = wb['VIAJES']
-                for rv in range(5, ws_v.max_row + 1):
-                    if str(ws_v.cell(rv, 1).value or '').strip() == vid_clean:
-                        id_ingreso = str(ws_v.cell(rv, 22).value or '').strip()
-                        break
-            if id_ingreso and id_ingreso.startswith('ING-'):
-                return {
-                    "status": "error",
-                    "message": f"No se puede eliminar el presupuesto {p_id_clean}: su viaje {vid_clean} ya tiene la factura {id_ingreso} asociada. Primero debe eliminar dicha factura desde Facturación."
-                }
+        def _tx(conn):
+            p_res = conn.execute(
+                text("SELECT id_viaje_asociado FROM presupuestos WHERE id_presupuesto = :pid FOR UPDATE"),
+                {'pid': p_id_clean}
+            ).fetchone()
+            if not p_res:
+                return {"status": "error", "message": f"Presupuesto {p_id_clean} no encontrado."}
 
-        if target_row:
-            ws.delete_rows(target_row)
+            assoc_viaje_id = str(p_res[0] or '').strip()
+            if assoc_viaje_id:
+                v_res = conn.execute(
+                    text("SELECT id_ingreso_factura FROM viajes WHERE id_viaje = :vid"),
+                    {'vid': assoc_viaje_id}
+                ).fetchone()
+                id_ingreso = str(v_res[0] or '').strip() if v_res else ''
+                if id_ingreso.startswith('ING-'):
+                    return {
+                        "status": "error",
+                        "message": f"No se puede eliminar el presupuesto {p_id_clean}: su viaje {assoc_viaje_id} ya tiene la factura {id_ingreso} asociada. Primero debe eliminar dicha factura desde Facturación."
+                    }
+                conn.execute(text("DELETE FROM viajes WHERE id_viaje = :vid"), {'vid': assoc_viaje_id})
 
-        if assoc_viaje_id:
-            ws_v = wb['VIAJES']
-            for rv in range(5, ws_v.max_row + 1):
-                if str(ws_v.cell(rv, 1).value or '').strip() == str(assoc_viaje_id).strip():
-                    ws_v.delete_rows(rv)
-                    break
-            if self.supabase_service and self.supabase_service.is_connected():
-                from supabase_sync import delete_row_from_supabase
-                delete_row_from_supabase(self.supabase_service.engine, 'VIAJES', assoc_viaje_id)
+            conn.execute(text("DELETE FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': p_id_clean})
+            return {"status": "success", "id": p_id_clean, "message": f"Presupuesto {p_id_clean} eliminado correctamente."}
 
-        wb.save(self.excel_path)
-        self._invalidate_cache()
-
-        if self.supabase_service and self.supabase_service.is_connected():
-            from supabase_sync import delete_row_from_supabase
-            delete_row_from_supabase(self.supabase_service.engine, 'PRESUPUESTOS', p_id_clean)
-
-        return {"status": "success", "id": p_id_clean, "message": f"Presupuesto {p_id_clean} eliminado correctamente."}
+        return self._run_tx("delete_presupuesto", _tx)
 
     def delete_viaje(self, viaje_id):
-        viaje_id_clean = str(viaje_id).strip()
-        wb = self.load_wb(data_only=False)
-        ws = wb['VIAJES']
-        
-        target_row = None
-        id_ingreso = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == viaje_id_clean:
-                target_row = r
-                id_ingreso = str(ws.cell(r, 22).value or '').strip()
-                break
+        viaje_id_clean = str(viaje_id or '').strip()
 
-        # Check in Supabase if id_ingreso not found in Excel
-        if not id_ingreso and self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v_res = conn.execute(text("SELECT id_ingreso_factura FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean}).fetchone()
-                    if v_res and v_res[0]:
-                        id_ingreso = str(v_res[0]).strip()
-            except Exception as e:
-                print(f"[delete_viaje check id_ingreso error] {e}")
+        def _tx(conn):
+            v_res = conn.execute(
+                text("SELECT id_ingreso_factura FROM viajes WHERE id_viaje = :vid FOR UPDATE"),
+                {'vid': viaje_id_clean}
+            ).fetchone()
+            if not v_res:
+                return {"status": "error", "message": f"Viaje {viaje_id_clean} no encontrado."}
+            id_ingreso = str(v_res[0] or '').strip()
+            if id_ingreso.startswith('ING-'):
+                return {
+                    "status": "error",
+                    "message": f"El viaje {viaje_id_clean} tiene la factura {id_ingreso} asociada. Para eliminarlo, primero elimine dicha factura desde la sección Facturación."
+                }
+            conn.execute(text("""
+                UPDATE presupuestos
+                SET estado = 'Pendiente', id_viaje_asociado = NULL, updated_at = NOW()
+                WHERE id_viaje_asociado = :vid
+            """), {'vid': viaje_id_clean})
+            conn.execute(text("DELETE FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean})
+            return {"status": "success", "id": viaje_id_clean, "message": f"Viaje {viaje_id_clean} eliminado correctamente."}
 
-        # Safety: Block if viaje has an invoice
-        if id_ingreso and id_ingreso.startswith('ING-'):
-            return {
-                "status": "error",
-                "message": f"El viaje {viaje_id_clean} tiene la factura {id_ingreso} asociada. Para eliminarlo, primero elimine dicha factura desde la sección Facturación."
-            }
-
-        # 1. Supabase: Unlink Presupuesto and delete Viaje
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE presupuestos
-                        SET estado = 'Pendiente', id_viaje_asociado = NULL, updated_at = NOW()
-                        WHERE id_viaje_asociado = :vid
-                    """), {'vid': viaje_id_clean})
-                    conn.execute(text("DELETE FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean})
-            except Exception as e:
-                print(f"[delete_viaje Supabase Error] {e}")
-                return {"status": "error", "message": f"Error al eliminar viaje en Supabase: {e}"}
-
-        # 2. Excel: Unlink Presupuesto and delete Viaje
-        if 'PRESUPUESTOS' in wb.sheetnames:
-            ws_p = wb['PRESUPUESTOS']
-            for r in range(5, ws_p.max_row + 1):
-                if str(ws_p.cell(r, 12).value or '').strip() == viaje_id_clean:
-                    ws_p.cell(r, 11, 'Pendiente')
-                    ws_p.cell(r, 12, None)
-                    break
-
-        if target_row:
-            ws.delete_rows(target_row)
-
-        wb.save(self.excel_path)
-        self._invalidate_cache()
-
-        return {"status": "success", "id": viaje_id_clean, "message": f"Viaje {viaje_id_clean} eliminado correctamente."}
+        return self._run_tx("delete_viaje", _tx)
 
     def _save_pdf_file(self, p_id, status_label):
         """Generates and saves the final official PDF to the Drive folder upon APROBADO or RECHAZADO."""
@@ -962,8 +572,8 @@ class DataManager:
                     target = r
                     break
             if not target:
-                return
-            
+                return None
+
             pdata = {
                 "id": p_id,
                 "fecha": target.get('Fecha', ''),
@@ -978,7 +588,6 @@ class DataManager:
             }
 
             pdf_bytes = generate_presupuesto_pdf(pdata)
-            
             cliente_sanitized = "".join(c for c in str(pdata['cliente']) if c.isalnum() or c in (' ', '_', '-')).strip().replace(' ', '_')
             filename = f"{p_id}_{cliente_sanitized}_{status_label.upper()}.pdf"
             file_path = os.path.join(PDF_OUTPUT_DIR, filename)
@@ -986,239 +595,131 @@ class DataManager:
             with open(file_path, 'wb') as f:
                 f.write(pdf_bytes)
 
-            print(f"[GOOGLE DRIVE PRESUPUESTOS] Guardado PDF oficial en carpeta {GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_ID}: {file_path}")
             return file_path
         except Exception as e:
-            print(f"[ERROR GOOGLE DRIVE PRESUPUESTOS] {e}")
+            print(f"[ERROR PDF PRESUPUESTO] {e}")
+            return None
 
     def aprobar_presupuesto(self, p_id):
-        import json
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_presupuestos_sheet(wb)
-        
-        target_row = None
-        p_row_data = {}
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(p_id).strip():
-                target_row = r
-                p_row_data = {
-                    'cliente': ws.cell(r, 3).value,
-                    'tipo_servicio': ws.cell(r, 5).value,
-                    'detalle': ws.cell(r, 6).value,
-                    'total': ws.cell(r, 7).value,
-                    'estado': ws.cell(r, 11).value,
-                    'viaje_id': ws.cell(r, 12).value,
-                    'items_json': ws.cell(r, 14).value or ws.cell(r, 12).value
+        pid_clean = str(p_id or '').strip()
+
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT * FROM presupuestos WHERE id_presupuesto = :pid FOR UPDATE"),
+                {'pid': pid_clean}
+            ).mappings().fetchone()
+            if not row:
+                return {"status": "error", "message": f"Presupuesto {pid_clean} no encontrado."}
+
+            if str(row.get('estado') or '').strip().lower() == 'aprobado':
+                existing_viaje = str(row.get('id_viaje_asociado') or '').strip()
+                return {
+                    "status": "success",
+                    "message": f"El Presupuesto {pid_clean} ya fue Aprobado anteriormente.",
+                    "id": pid_clean,
+                    "viaje_id": existing_viaje or "OK"
                 }
-                break
-        
-        if not target_row:
-            return {"status": "error", "message": f"Presupuesto {p_id} no encontrado."}
 
-        # Strictly prevent duplicate approval!
-        if str(p_row_data.get('estado', '')).strip().lower() == 'aprobado':
-            existing_viaje = str(p_row_data.get('viaje_id', '')).strip()
-            return {
-                "status": "success", 
-                "message": f"El Presupuesto {p_id} ya fue Aprobado anteriormente.", 
-                "id": p_id, 
-                "viaje_id": existing_viaje or "OK"
-            }
+            tipo_srv = str(row.get('tipo_servicio') or 'Transporte')
+            tipo_op = "Servicio" if tipo_srv.lower() == 'servicio' else "Viaje"
+            prefix = "VIA" if tipo_op == "Viaje" else "SRV"
+            viaje_id = self._db().next_id_in_tx(conn, 'viajes', prefix, 'id_viaje')
 
-        ws.cell(target_row, 11, 'Aprobado')
-        
-        ws_v = wb['VIAJES']
-        # Calculate next trip ID by scanning highest VIA- or SRV- number
-        max_v_num = 0
-        for rv in range(5, ws_v.max_row + 1):
-            v_val = str(ws_v.cell(rv, 1).value or '').strip()
-            if '-' in v_val:
+            items = []
+            raw_items = str(row.get('items_json') or '').strip()
+            if raw_items.startswith('['):
                 try:
-                    num = int(v_val.split('-')[-1])
-                    if num > max_v_num:
-                        max_v_num = num
-                except:
+                    items = json.loads(raw_items)
+                except Exception:
+                    items = []
+
+            final_origen = ''
+            final_destino = ''
+            km_sum = 0.0
+            ton_sum = 0.0
+            cargas = []
+            for it in items:
+                if it.get('origen') and not final_origen:
+                    final_origen = str(it.get('origen')).strip()
+                if it.get('destino') and not final_destino:
+                    final_destino = str(it.get('destino')).strip()
+                if it.get('ubicacion') and not final_origen:
+                    final_origen = str(it.get('ubicacion')).strip()
+                    final_destino = str(it.get('ubicacion')).strip()
+                try:
+                    if it.get('km'): km_sum += float(it.get('km'))
+                except Exception:
                     pass
-        
-        tipo_op = "Servicio" if str(p_row_data.get('tipo_servicio', '')).lower() == 'servicio' else "Viaje"
-        prefix = "VIA" if tipo_op == "Viaje" else "SRV"
-        if self.supabase_service and self.supabase_service.is_connected():
-            viaje_id = self.supabase_service.get_next_id('viajes', prefix, 'id_viaje')
-        else:
-            viaje_id = f"{prefix}-{max_v_num + 1:06d}"
+                try:
+                    if it.get('toneladas'): ton_sum += float(it.get('toneladas'))
+                except Exception:
+                    pass
+                c_desc = it.get('descripcion') or it.get('subtipo_granel') or it.get('detalle_trabajo')
+                if c_desc and c_desc not in cargas:
+                    cargas.append(str(c_desc).strip())
 
-        ws.cell(target_row, 12, viaje_id)
+            if not final_origen: final_origen = 'POR DEFINIR'
+            if not final_destino: final_destino = 'POR DEFINIR'
+            carga_text = " // ".join(cargas) if cargas else str(row.get('detalle_concepto') or '')
+            total_val = float(row.get('total') or 0)
+            today_str = datetime.now().strftime('%Y-%m-%d')
 
-        # Parse items to extract real route, km, tons, total
-        items = []
-        raw_items = p_row_data.get('items_json') or ''
-        if str(raw_items).strip().startswith('['):
-            try:
-                items = json.loads(str(raw_items).strip())
-            except Exception:
-                items = []
+            conn.execute(text("""
+                UPDATE presupuestos
+                SET estado = 'Aprobado', id_viaje_asociado = :vid, updated_at = NOW()
+                WHERE id_presupuesto = :pid
+            """), {'vid': viaje_id, 'pid': pid_clean})
 
-        final_origen = ''
-        final_destino = ''
-        km_sum = 0
-        ton_sum = 0
-        cargas = []
-        
-        for it in items:
-            if it.get('origen') and not final_origen:
-                final_origen = str(it.get('origen')).strip()
-            if it.get('destino') and not final_destino:
-                final_destino = str(it.get('destino')).strip()
-            if it.get('ubicacion') and not final_origen:
-                final_origen = str(it.get('ubicacion')).strip()
-                final_destino = str(it.get('ubicacion')).strip()
-            try:
-                if it.get('km'):
-                    km_sum += float(it.get('km'))
-            except Exception:
-                pass
-            try:
-                if it.get('toneladas'):
-                    ton_sum += float(it.get('toneladas'))
-            except Exception:
-                pass
-            c_desc = it.get('descripcion') or it.get('subtipo_granel') or it.get('detalle_trabajo')
-            if c_desc and c_desc not in cargas:
-                cargas.append(str(c_desc).strip())
+            conn.execute(text("""
+                INSERT INTO viajes (
+                    id_viaje, fecha_salida, chofer, unidad, origen, destino,
+                    cliente, actividad, carga, cpe, km_inicial, km_recorridos,
+                    toneladas, adelanto, adicionales_json, valor_servicio, estado_facturacion,
+                    observaciones, created_at, updated_at
+                ) VALUES (
+                    :vid, CAST(:fecha AS date), 'POR ASIGNAR', 'POR ASIGNAR', :origen, :destino,
+                    :cliente, :actividad, :carga, 'PENDIENTE', 0, :km,
+                    :ton, 0, '[]'::jsonb, :valor, 'Pendiente',
+                    :obs, NOW(), NOW()
+                )
+            """), {
+                'vid': viaje_id, 'fecha': today_str, 'origen': final_origen, 'destino': final_destino,
+                'cliente': row.get('cliente') or '', 'actividad': tipo_srv,
+                'carga': f"[PRESUPUESTO APROBADO {pid_clean}] {carga_text}",
+                'km': km_sum if km_sum > 0 else None,
+                'ton': ton_sum if ton_sum > 0 else None,
+                'valor': total_val,
+                'obs': f"Presupuesto de origen: {pid_clean}"
+            })
+            return {"status": "success", "id": pid_clean, "viaje_id": viaje_id, "drive_url": GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL}
 
-        if not final_origen:
-            final_origen = 'POR DEFINIR'
-        if not final_destino:
-            final_destino = 'POR DEFINIR'
-
-        carga_text = " // ".join(cargas) if cargas else str(p_row_data.get('detalle') or '')
-        total_val = float(p_row_data.get('total') or 0)
-
-        row_v_vals = [
-            viaje_id,
-            datetime.now().strftime('%Y-%m-%d'),
-            '',
-            'POR ASIGNAR',
-            'POR ASIGNAR',
-            final_origen,
-            final_destino,
-            p_row_data.get('cliente', ''),
-            p_row_data.get('tipo_servicio', 'Transporte'),
-            f"[PRESUPUESTO APROBADO {p_id}] {carga_text}",
-            '',
-            'PENDIENTE',
-            0,
-            '',
-            km_sum if km_sum > 0 else None,
-            ton_sum if ton_sum > 0 else None,
-            0,
-            0,
-            0,
-            total_val,
-            'Pendiente',
-            '',
-            f"Presupuesto {p_id}"
-        ]
-        ws_v.append(row_v_vals)
-        wb.save(self.excel_path)
-
-        # Sync to Supabase if connected
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # Update Presupuesto in Supabase
-                    conn.execute(text("""
-                        UPDATE presupuestos 
-                        SET estado = 'Aprobado', id_viaje_asociado = :vid, updated_at = NOW()
-                        WHERE id_presupuesto = :pid
-                    """), {'vid': viaje_id, 'pid': p_id})
-
-                    # Insert Viaje in Supabase
-                    conn.execute(text("""
-                        INSERT INTO viajes (
-                            id_viaje, fecha_salida, chofer, unidad, origen, destino,
-                            cliente, actividad, carga, cpe, km_inicial, km_recorridos,
-                            toneladas, adelanto, valor_servicio, estado_facturacion,
-                            observaciones, created_at, updated_at
-                        ) VALUES (
-                            :vid, :fecha, 'POR ASIGNAR', 'POR ASIGNAR', :origen, :destino,
-                            :cliente, :actividad, :carga, 'PENDIENTE', 0, :km,
-                            :ton, 0, :valor, 'Pendiente',
-                            :obs, NOW(), NOW()
-                        )
-                        ON CONFLICT (id_viaje) DO UPDATE SET
-                            origen = EXCLUDED.origen,
-                            destino = EXCLUDED.destino,
-                            cliente = EXCLUDED.cliente,
-                            actividad = EXCLUDED.actividad,
-                            carga = EXCLUDED.carga,
-                            km_recorridos = EXCLUDED.km_recorridos,
-                            toneladas = EXCLUDED.toneladas,
-                            valor_servicio = EXCLUDED.valor_servicio,
-                            updated_at = NOW();
-                    """), {
-                        'vid': viaje_id,
-                        'fecha': datetime.now().strftime('%Y-%m-%d'),
-                        'origen': final_origen,
-                        'destino': final_destino,
-                        'cliente': p_row_data.get('cliente', ''),
-                        'actividad': p_row_data.get('tipo_servicio', 'Transporte'),
-                        'carga': f"[PRESUPUESTO APROBADO {p_id}] {carga_text}",
-                        'km': km_sum if km_sum > 0 else None,
-                        'ton': ton_sum if ton_sum > 0 else None,
-                        'valor': total_val,
-                        'obs': f"Presupuesto de origen: {p_id}"
-                    })
-            except Exception as e:
-                print(f"[aprobar_presupuesto Supabase Error] {e}")
-
-        pdf_saved_path = self._save_pdf_file(p_id, 'APROBADO')
-        return {"status": "success", "id": p_id, "viaje_id": viaje_id, "pdf_path": pdf_saved_path, "drive_url": GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL}
+        res = self._run_tx("aprobar_presupuesto", _tx)
+        if res.get("status") == "success" and not res.get("idempotent_replay"):
+            res["pdf_path"] = self._save_pdf_file(pid_clean, 'APROBADO')
+        return res
 
     def rechazar_presupuesto(self, p_id):
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_presupuestos_sheet(wb)
-        
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(p_id).strip():
-                target_row = r
-                break
-        
-        if not target_row:
-            return {"status": "error", "message": f"Presupuesto {p_id} no encontrado."}
+        pid_clean = str(p_id or '').strip()
 
-        ws.cell(target_row, 11, 'Rechazado')
-        wb.save(self.excel_path)
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE presupuestos
+                SET estado = 'Rechazado', updated_at = NOW()
+                WHERE id_presupuesto = :pid
+            """), {'pid': pid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Presupuesto {pid_clean} no encontrado."}
+            return {"status": "success", "id": pid_clean, "drive_url": GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE presupuestos 
-                        SET estado = 'Rechazado', updated_at = NOW()
-                        WHERE id_presupuesto = :pid
-                    """), {'pid': p_id})
-            except Exception as e:
-                print(f"[rechazar_presupuesto Supabase Error] {e}")
-
-        pdf_saved_path = self._save_pdf_file(p_id, 'RECHAZADO')
-        return {"status": "success", "id": p_id, "pdf_path": pdf_saved_path, "drive_url": GOOGLE_DRIVE_PRESUPUESTOS_FOLDER_URL}
+        res = self._run_tx("rechazar_presupuesto", _tx)
+        if res.get("status") == "success" and not res.get("idempotent_replay"):
+            res["pdf_path"] = self._save_pdf_file(pid_clean, 'RECHAZADO')
+        return res
 
     def add_viaje(self, vdata):
-        wb = self.load_wb(data_only=False)
-        ws = wb['VIAJES']
-        next_v_row = ws.max_row + 1
         tipo_op = vdata.get('tipo_operacion', 'Viaje')
         prefix = "VIA" if tipo_op == "Viaje" else "SRV"
-        if self.supabase_service and self.supabase_service.is_connected():
-            viaje_id = self.supabase_service.get_next_id('viajes', prefix, 'id_viaje')
-        else:
-            viaje_id = f"{prefix}-{next_v_row - 4:06d}"
-
-        fecha_salida = str(vdata.get('fecha_salida') or '').strip() or datetime.now().strftime('%Y-%m-%d')
+        fecha_salida = sanitize_date_str(vdata.get('fecha_salida'))
         chofer = str(vdata.get('chofer') or 'POR ASIGNAR').strip()
         unidad_raw = str(vdata.get('unidad') or '').strip()
         if unidad_raw and unidad_raw.upper() != 'POR ASIGNAR':
@@ -1233,7 +734,6 @@ class DataManager:
         cpe = str(vdata.get('cpe') or 'PENDIENTE').strip()
         valor_servicio = self._to_float(vdata.get('valor_servicio', 0))
 
-        km_or_hs = ''
         if vdata.get('km_totales'):
             km_or_hs = f"{vdata['km_totales']} km"
         elif vdata.get('horas_trabajo'):
@@ -1247,104 +747,40 @@ class DataManager:
 
         actividad = str(vdata.get('actividad') or tipo_op).strip()
         obs = str(vdata.get('observaciones') or '').strip()
-
-        row_vals = [
-            viaje_id,
-            fecha_salida,
-            '',
-            chofer,
-            unidad,
-            origen,
-            destino,
-            cliente,
-            actividad,
-            carga,
-            remito,
-            cpe,
-            0,
-            km_or_hs,
-            None,
-            None,
-            0,
-            0,
-            0,
-            valor_servicio,
-            'Pendiente',
-            '',
-            obs
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
-
-        # Extract numeric km for Supabase column (numeric type)
         km_numeric = None
-        import re
         km_digits = re.findall(r'[\d\.]+', km_or_hs.replace(',', '.'))
         if km_digits:
             try:
                 km_numeric = float(km_digits[0])
-            except:
+            except Exception:
                 km_numeric = None
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO viajes (
-                            id_viaje, fecha_salida, chofer, unidad, origen, destino,
-                            cliente, actividad, carga, nro_remito, cpe,
-                            km_inicial, km_recorridos, adelanto, valor_servicio,
-                            estado_facturacion, observaciones, created_at, updated_at
-                        ) VALUES (
-                            :vid, CAST(:fecha AS date), :chofer, :unidad, :origen, :destino,
-                            :cliente, :actividad, :carga, :remito, :cpe,
-                            0, :km, 0, :valor,
-                            'Pendiente', :obs, NOW(), NOW()
-                        )
-                        ON CONFLICT (id_viaje) DO UPDATE SET
-                            chofer = EXCLUDED.chofer,
-                            unidad = EXCLUDED.unidad,
-                            origen = EXCLUDED.origen,
-                            destino = EXCLUDED.destino,
-                            valor_servicio = EXCLUDED.valor_servicio,
-                            km_recorridos = EXCLUDED.km_recorridos,
-                            updated_at = NOW();
-                    """), {
-                        'vid': viaje_id,
-                        'fecha': fecha_salida,
-                        'chofer': chofer,
-                        'unidad': unidad,
-                        'origen': origen,
-                        'destino': destino,
-                        'cliente': cliente,
-                        'actividad': actividad,
-                        'carga': carga,
-                        'remito': remito,
-                        'cpe': cpe,
-                        'km': km_numeric,
-                        'valor': valor_servicio,
-                        'obs': obs
-                    })
-            except Exception as e:
-                print(f"[add_viaje Supabase Error] {e}")
+        def _tx(conn):
+            viaje_id = self._db().next_id_in_tx(conn, 'viajes', prefix, 'id_viaje')
+            conn.execute(text("""
+                INSERT INTO viajes (
+                    id_viaje, fecha_salida, chofer, unidad, origen, destino,
+                    cliente, actividad, carga, nro_remito, cpe,
+                    km_inicial, km_recorridos, km_hs_texto, adelanto, adicionales_json, valor_servicio,
+                    estado_facturacion, observaciones, created_at, updated_at
+                ) VALUES (
+                    :vid, CAST(:fecha AS date), :chofer, :unidad, :origen, :destino,
+                    :cliente, :actividad, :carga, :remito, :cpe,
+                    0, :km, :km_txt, 0, '[]'::jsonb, :valor,
+                    'Pendiente', :obs, NOW(), NOW()
+                )
+            """), {
+                'vid': viaje_id, 'fecha': fecha_salida, 'chofer': chofer, 'unidad': unidad,
+                'origen': origen, 'destino': destino, 'cliente': cliente, 'actividad': actividad,
+                'carga': carga, 'remito': remito, 'cpe': cpe, 'km': km_numeric, 'km_txt': km_or_hs,
+                'valor': valor_servicio, 'obs': obs
+            })
+            return {"status": "success", "id": viaje_id, "message": f"Viaje {viaje_id} creado exitosamente."}
 
-        self._invalidate_cache()
-        return {"status": "success", "id": viaje_id, "message": f"Viaje {viaje_id} creado exitosamente."}
+        return self._run_tx("add_viaje", _tx)
 
     def update_viaje(self, v_id, vdata):
-        wb = self.load_wb(data_only=False)
-        ws = wb['VIAJES']
-        
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(v_id).strip():
-                target_row = r
-                break
-        
-        if not target_row and not (self.supabase_service and self.supabase_service.is_connected()):
-            return {"status": "error", "message": f"Registro {v_id} no encontrado."}
-
+        vid_clean = str(v_id or '').strip()
         chofer = str(vdata.get('chofer', '')).strip()
         unidad = str(vdata.get('unidad', '')).strip()
         if not unidad and chofer and chofer != 'POR ASIGNAR':
@@ -1356,79 +792,71 @@ class DataManager:
         km = str(vdata.get('km_totales', '')).strip()
         hs = str(vdata.get('horas_trabajo', '')).strip()
 
-        if target_row:
-            if chofer:
-                ws.cell(target_row, 4, chofer)
-            if unidad:
-                ws.cell(target_row, 5, unidad)
-            if origen:
-                ws.cell(target_row, 6, origen)
-            if destino:
-                ws.cell(target_row, 7, destino)
-            if cliente:
-                ws.cell(target_row, 8, cliente)
-            if carga:
-                ws.cell(target_row, 10, carga)
-            if vdata.get('fecha_salida') or vdata.get('fecha'): ws.cell(target_row, 2, vdata.get('fecha_salida') or vdata.get('fecha'))
-            if vdata.get('remito'): ws.cell(target_row, 11, vdata['remito'])
-            if vdata.get('cpe'): ws.cell(target_row, 12, vdata['cpe'])
-            if vdata.get('toneladas'): ws.cell(target_row, 16, vdata['toneladas'])
-            if vdata.get('observaciones'): ws.cell(target_row, 23, vdata['observaciones'])
+        km_txt = None
+        if km and km != '0':
+            km_txt = f"{km} km" if not km.endswith('km') else km
+        elif hs and hs != '0':
+            km_txt = f"{hs} hs" if not hs.endswith('hs') else hs
+        elif chofer and chofer != 'POR ASIGNAR':
+            km_txt = 'COMPLETADO'
 
-            if km and km != '0':
-                val_str = f"{km} km" if not km.endswith('km') else km
-                ws.cell(target_row, 14, val_str)
-            elif hs and hs != '0':
-                val_str = f"{hs} hs" if not hs.endswith('hs') else hs
-                ws.cell(target_row, 14, val_str)
-            else:
-                cur_chofer = str(ws.cell(target_row, 4).value or '').strip()
-                cur_unidad = str(ws.cell(target_row, 5).value or '').strip()
-                if cur_chofer and cur_chofer != 'POR ASIGNAR' and cur_unidad and cur_unidad != 'POR ASIGNAR':
-                    cur_14 = str(ws.cell(target_row, 14).value or '').strip()
-                    if not cur_14 or 'PENDIENTE' in cur_14:
-                        ws.cell(target_row, 14, 'COMPLETADO')
+        km_num = None
+        if km and km != '0':
+            m_km = re.findall(r'[\d\.]+', km.replace(',', '.'))
+            if m_km:
+                try:
+                    km_num = float(m_km[0])
+                except Exception:
+                    km_num = None
 
-            wb.save(self.excel_path)
+        ton_val = None
+        if vdata.get('toneladas') is not None and str(vdata.get('toneladas')).strip() != '':
+            ton_val = self._to_float(vdata.get('toneladas'))
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE viajes SET
-                            chofer = COALESCE(NULLIF(:chofer, ''), chofer),
-                            unidad = COALESCE(NULLIF(:unidad, ''), unidad),
-                            origen = COALESCE(NULLIF(:origen, ''), origen),
-                            destino = COALESCE(NULLIF(:destino, ''), destino),
-                            fecha_salida = COALESCE(CAST(NULLIF(:fecha_salida, '') AS date), fecha_salida),
-                            nro_remito = COALESCE(NULLIF(:remito, ''), nro_remito),
-                            cpe = COALESCE(NULLIF(:cpe, ''), cpe),
-                            toneladas = COALESCE(CAST(NULLIF(:toneladas, '') AS numeric), toneladas),
-                            km_recorridos = COALESCE(CAST(NULLIF(:km, '') AS numeric), km_recorridos),
-                            observaciones = COALESCE(NULLIF(:obs, ''), observaciones),
-                            updated_at = NOW()
-                        WHERE id_viaje = :vid;
-                    """), {
-                        'vid': v_id,
-                        'chofer': chofer or None,
-                        'unidad': unidad or None,
-                        'origen': origen or None,
-                        'destino': destino or None,
-                        'fecha_salida': str(vdata.get('fecha_salida') or vdata.get('fecha') or '').strip() or None,
-                        'remito': str(vdata.get('remito') or '').strip() or None,
-                        'cpe': str(vdata.get('cpe') or '').strip() or None,
-                        'toneladas': str(vdata.get('toneladas') or '').strip() or None,
-                        'km': str(km).replace('km','').strip() if km and km != '0' else None,
-                        'obs': str(vdata.get('observaciones') or '').strip() or None
-                    })
-            except Exception as e:
-                print(f"[update_viaje Supabase Error] {e}")
+        f_sal = self._clean_date(vdata.get('fecha_salida') or vdata.get('fecha'))
 
-        return {"status": "success", "id": v_id}
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE viajes SET
+                    chofer = COALESCE(NULLIF(:chofer, ''), chofer),
+                    unidad = COALESCE(NULLIF(:unidad, ''), unidad),
+                    origen = COALESCE(NULLIF(:origen, ''), origen),
+                    destino = COALESCE(NULLIF(:destino, ''), destino),
+                    cliente = COALESCE(NULLIF(:cliente, ''), cliente),
+                    carga = COALESCE(NULLIF(:carga, ''), carga),
+                    fecha_salida = COALESCE(:fecha_salida, fecha_salida),
+                    nro_remito = COALESCE(NULLIF(:remito, ''), nro_remito),
+                    cpe = COALESCE(NULLIF(:cpe, ''), cpe),
+                    toneladas = COALESCE(:toneladas, toneladas),
+                    km_recorridos = COALESCE(:km, km_recorridos),
+                    km_hs_texto = COALESCE(NULLIF(:km_txt, ''), km_hs_texto),
+                    observaciones = COALESCE(NULLIF(:obs, ''), observaciones),
+                    updated_at = NOW()
+                WHERE id_viaje = :vid
+            """), {
+                'vid': vid_clean,
+                'chofer': chofer or None,
+                'unidad': unidad or None,
+                'origen': origen or None,
+                'destino': destino or None,
+                'cliente': cliente or None,
+                'carga': carga or None,
+                'fecha_salida': f_sal,
+                'remito': str(vdata.get('remito') or '').strip() or None,
+                'cpe': str(vdata.get('cpe') or '').strip() or None,
+                'toneladas': ton_val,
+                'km': km_num,
+                'km_txt': km_txt,
+                'obs': str(vdata.get('observaciones') or '').strip() or None
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Registro {vid_clean} no encontrado."}
+            return {"status": "success", "id": vid_clean}
+
+        return self._run_tx("update_viaje", _tx)
 
     def get_viaje_by_id(self, v_id):
-        """Retrieves single trip/service row dictionary by ID."""
+        """Retrieves single trip/service row dictionary by ID (100% Supabase)."""
         headers, rows = self.get_sheet_data('VIAJES')
         for r in rows:
             if str(r.get('ID viaje', '')).strip() == str(v_id).strip():
@@ -1436,336 +864,123 @@ class DataManager:
         return None
 
     def finalizar_viaje(self, v_id):
-        """Marks operational trip/service as FINALIZADO and pushes to INGRESOS / FACTURACION using Supabase as master."""
-        import re
-        v_id_clean = str(v_id).strip()
-        v_data = {}
-        target_row = None
-
-        # 1. Supabase First: Load trip operational status
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v_res = conn.execute(text("SELECT * FROM viajes WHERE id_viaje = :vid"), {'vid': v_id_clean}).fetchone()
-                    if v_res:
-                        v_map = dict(v_res._mapping)
-                        v_data = {
-                            'cliente': v_map.get('cliente') or 'Cliente',
-                            'chofer': v_map.get('chofer') or '-',
-                            'unidad': v_map.get('unidad') or '-',
-                            'actividad': v_map.get('actividad') or 'Viaje',
-                            'carga': v_map.get('carga') or '',
-                            'km_hs': v_map.get('km_recorridos') or 'COMPLETADO',
-                            'estado_facturacion': v_map.get('estado_facturacion') or 'Pendiente',
-                            'ingreso_id': v_map.get('id_ingreso_factura') or '',
-                            'valor_servicio': float(v_map.get('valor_servicio') or 0)
-                        }
-            except Exception as e:
-                print(f"[finalizar_viaje Supabase fetch error] {e}")
-
-        # Fallback or synchronize with Excel
-        wb = None
-        ws_v = None
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_v = wb['VIAJES']
-            for r in range(5, ws_v.max_row + 1):
-                if str(ws_v.cell(r, 1).value or '').strip() == v_id_clean:
-                    target_row = r
-                    if not v_data:
-                        v_data = {
-                            'cliente': ws_v.cell(r, 8).value,
-                            'chofer': ws_v.cell(r, 4).value,
-                            'unidad': ws_v.cell(r, 5).value,
-                            'actividad': ws_v.cell(r, 9).value,
-                            'carga': ws_v.cell(r, 10).value,
-                            'km_hs': ws_v.cell(r, 14).value,
-                            'estado_facturacion': ws_v.cell(r, 21).value,
-                            'ingreso_id': ws_v.cell(r, 22).value,
-                            'valor_servicio': float(ws_v.cell(r, 20).value or 0)
-                        }
-                    break
-        except Exception as e:
-            print(f"[finalizar_viaje Excel load error] {e}")
-
-        if not v_data and not target_row:
-            return {"status": "error", "message": f"Registro {v_id} no encontrado."}
-
-        # 2. Look up originating budget data & extras (Supabase first)
-        assoc_pdata = {}
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    p_res = conn.execute(text("""
-                        SELECT id_presupuesto, cliente, cuit, total, iva_pct, detalle_concepto
-                        FROM presupuestos
-                        WHERE id_viaje_asociado = :vid
-                        ORDER BY id_presupuesto DESC LIMIT 1
-                    """), {'vid': v_id_clean}).fetchone()
-                    if not p_res and v_data.get('carga'):
-                        m = re.search(r'(PRE-\d+)', str(v_data.get('carga')))
-                        if m:
-                            p_res = conn.execute(text("""
-                                SELECT id_presupuesto, cliente, cuit, total, iva_pct, detalle_concepto
-                                FROM presupuestos
-                                WHERE id_presupuesto = :pid
-                            """), {'pid': m.group(1)}).fetchone()
-                    if p_res:
-                        p_map = dict(p_res._mapping)
-                        assoc_pdata = {
-                            'cliente': p_map.get('cliente'),
-                            'cuit': p_map.get('cuit'),
-                            'total': float(p_map.get('total') or 0),
-                            'iva_pct': float(p_map.get('iva_pct') or 21.0),
-                            'detalle': p_map.get('detalle_concepto')
-                        }
-            except Exception as e:
-                print(f"[finalizar_viaje Supabase presupuesto fetch error] {e}")
-
-        if not assoc_pdata and wb and 'PRESUPUESTOS' in wb.sheetnames:
-            ws_p = wb['PRESUPUESTOS']
-            for rp in range(5, ws_p.max_row + 1):
-                p_viaje_id = str(ws_p.cell(rp, 12).value or '').strip()
-                p_id = str(ws_p.cell(rp, 1).value or '').strip()
-                carga_str = str(v_data.get('carga', ''))
-                if p_viaje_id == v_id_clean or (p_id and p_id in carga_str):
-                    assoc_pdata = {
-                        'cliente': ws_p.cell(rp, 3).value,
-                        'cuit': ws_p.cell(rp, 4).value,
-                        'total': ws_p.cell(rp, 7).value or 0,
-                        'iva_pct': float(ws_p.cell(rp, 8).value) if (ws_p.cell(rp, 8).value is not None and str(ws_p.cell(rp, 8).value).strip() != '') else 21.0,
-                        'detalle': ws_p.cell(rp, 6).value
-                    }
-                    break
-
+        """Marks operational trip/service as FINALIZADO and pushes to INGRESOS atomically in Supabase."""
+        v_id_clean = str(v_id or '').strip()
         summary = self.get_viaje_facturacion_summary(v_id_clean)
-        if summary:
+        if not summary:
+            return {"status": "error", "message": f"Registro {v_id_clean} no encontrado."}
+
+        def _tx(conn):
+            v_res = conn.execute(
+                text("SELECT * FROM viajes WHERE id_viaje = :vid FOR UPDATE"),
+                {'vid': v_id_clean}
+            ).mappings().fetchone()
+            if not v_res:
+                return {"status": "error", "message": f"Registro {v_id_clean} no encontrado."}
+
             neto = float(summary.get('subtotal_neto', 0))
-            if summary.get('cuit') and not assoc_pdata.get('cuit'):
-                assoc_pdata['cuit'] = summary.get('cuit')
-        else:
-            neto = float(assoc_pdata.get('total') or v_data.get('valor_servicio') or 0)
+            iva_pct = float(summary.get('iva_pct', 21.0))
+            iva_amt = neto * (iva_pct / 100.0)
+            total = neto + iva_amt
+            cliente = summary.get('cliente') or v_res.get('cliente') or 'Cliente'
+            cuit_val = str(summary.get('cuit') or '').strip() or None
+            tot_adelantos = float(summary.get('tot_adelantos', 0))
+            saldo_pendiente = max(0.0, total - tot_adelantos)
 
-        raw_ap_iva = assoc_pdata.get('iva_pct')
-        iva_pct = float(raw_ap_iva) if (raw_ap_iva is not None and str(raw_ap_iva).strip() != '') else 21.0
-        iva_amt = neto * (iva_pct / 100.0)
-        total = neto + iva_amt
-        cliente = assoc_pdata.get('cliente') or v_data.get('cliente') or 'Cliente'
-        tot_adelantos = float(summary.get('tot_adelantos', 0)) if summary else 0.0
-        saldo_pendiente = max(0.0, total - tot_adelantos)
-
-        # 3. Resolve existing or new Ingreso ID
-        ingreso_id = str(v_data.get('ingreso_id') or '').strip()
-        if ingreso_id.startswith('ING-'):
-            # Validate that this ingreso actually belongs to this viaje
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        chk = conn.execute(text("SELECT observaciones FROM ingresos WHERE id_ingreso = :iid"), {'iid': ingreso_id}).fetchone()
-                        if chk:
-                            chk_obs = str(chk[0] or '')
-                            if f"Operación origen: {v_id_clean}" not in chk_obs and "Operación origen: VIA-" in chk_obs:
-                                # This ingreso belongs to a different trip! Reset so we don't hijack it.
-                                ingreso_id = ''
-                        else:
-                            ingreso_id = ''
-                except Exception as e:
-                    print(f"[finalizar_viaje validate ingreso error] {e}")
-            elif wb and 'INGRESOS' in wb.sheetnames:
-                ws_i_chk = wb['INGRESOS']
-                found_match = False
-                for r in range(5, ws_i_chk.max_row + 1):
-                    if str(ws_i_chk.cell(r, 1).value or '').strip() == ingreso_id:
-                        obs_val = str(ws_i_chk.cell(r, 28).value or '')
-                        if f"Operación origen: {v_id_clean}" in obs_val or "Operación origen: VIA-" not in obs_val:
-                            found_match = True
-                        break
-                if not found_match:
+            ingreso_id = str(v_res.get('id_ingreso_factura') or '').strip()
+            if ingreso_id.startswith('ING-'):
+                chk = conn.execute(text("SELECT observaciones FROM ingresos WHERE id_ingreso = :iid"), {'iid': ingreso_id}).fetchone()
+                if not chk:
                     ingreso_id = ''
+                else:
+                    chk_obs = str(chk[0] or '')
+                    if f"Operación origen: {v_id_clean}" not in chk_obs and "Operación origen: VIA-" in chk_obs:
+                        ingreso_id = ''
 
-        if not ingreso_id.startswith('ING-'):
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        existing_ing = conn.execute(text("""
-                            SELECT id_ingreso FROM ingresos 
-                            WHERE observaciones LIKE :obs_pattern 
-                            ORDER BY id_ingreso DESC LIMIT 1
-                        """), {
-                            'obs_pattern': f'%Operación origen: {v_id_clean}%'
-                        }).fetchone()
-                        if existing_ing:
-                            ingreso_id = existing_ing[0]
-                except Exception as e:
-                    print(f"[finalizar_viaje find existing ingreso error] {e}")
-            elif wb and 'INGRESOS' in wb.sheetnames:
-                ws_i_chk = wb['INGRESOS']
-                for r in range(5, ws_i_chk.max_row + 1):
-                    obs_val = str(ws_i_chk.cell(r, 28).value or '')
-                    if f"Operación origen: {v_id_clean}" in obs_val:
-                        ingreso_id = str(ws_i_chk.cell(r, 1).value or '').strip()
-                        break
+            if not ingreso_id.startswith('ING-'):
+                existing_ing = conn.execute(text("""
+                    SELECT id_ingreso FROM ingresos
+                    WHERE observaciones LIKE :obs_pattern
+                    ORDER BY id_ingreso DESC LIMIT 1
+                """), {'obs_pattern': f'%Operación origen: {v_id_clean}%'}).fetchone()
+                if existing_ing:
+                    ingreso_id = existing_ing[0]
 
-        if not ingreso_id or not ingreso_id.startswith('ING-'):
-            if self.supabase_service and self.supabase_service.is_connected():
-                ingreso_id = self.supabase_service.get_next_id('ingresos', 'ING', 'id_ingreso')
-            elif wb and 'INGRESOS' in wb.sheetnames:
-                ingreso_id = self._get_next_entity_id(wb['INGRESOS'], 'ING')
-            else:
-                ingreso_id = f"ING-{datetime.now().strftime('%f')[:6]}"
+            if not ingreso_id or not ingreso_id.startswith('ING-'):
+                ingreso_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
 
-        obs_ingreso = f"Operación origen: {v_id_clean}"
-        if tot_adelantos > 0:
-            obs_ingreso += f" | Señas/Adelantos cobrados previamente: ${tot_adelantos:,.2f}"
-        if summary and summary.get('adicionales'):
-            extra_descs = [f"{a.get('concepto')} (${float(a.get('monto',0)):,.2f})" for a in summary['adicionales']]
-            obs_ingreso += f" | Incluye Extras: {'; '.join(extra_descs)}"
+            obs_ingreso = f"Operación origen: {v_id_clean}"
+            if tot_adelantos > 0:
+                obs_ingreso += f" | Señas/Adelantos cobrados previamente: ${tot_adelantos:,.2f}"
+            if summary.get('adicionales'):
+                extra_descs = [f"{a.get('concepto')} (${float(a.get('monto', 0)):,.2f})" for a in summary['adicionales']]
+                obs_ingreso += f" | Incluye Extras: {'; '.join(extra_descs)}"
 
-        # 4. Master Transaction: Supabase PostgreSQL
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # 1. Update viajes table in Supabase
-                    conn.execute(text("""
-                        UPDATE viajes SET
-                            estado_facturacion = 'En Facturación',
-                            id_ingreso_factura = :ing_id,
-                            updated_at = NOW()
-                        WHERE id_viaje = :vid;
-                    """), {'ing_id': ingreso_id, 'vid': v_id_clean})
+            cur_km_txt = str(v_res.get('km_hs_texto') or v_res.get('km_recorridos') or 'COMPLETADO').replace('(FINALIZADO)', '').strip()
+            final_km_txt = f"{cur_km_txt} (FINALIZADO)".strip()
 
-                    # 2. Insert or update ingresos table in Supabase
-                    conn.execute(text("""
-                        INSERT INTO ingresos (
-                            id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
-                            nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
-                            neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
-                            saldo, observaciones, created_at, updated_at
-                        ) VALUES (
-                            :id_ingreso, CAST(:fecha_emision AS date), :tipo_comprobante, :punto_venta,
-                            :nro_factura_arca, :cliente, :cuit_cuil, :actividad, :chofer, :unidad,
-                            :neto, :iva_pct, :iva, :total, :estado_cobro, :importe_cobrado,
-                            :saldo, :observaciones, NOW(), NOW()
-                        )
-                        ON CONFLICT (id_ingreso) DO UPDATE SET
-                            cliente = EXCLUDED.cliente,
-                            cuit_cuil = EXCLUDED.cuit_cuil,
-                            actividad = EXCLUDED.actividad,
-                            chofer = EXCLUDED.chofer,
-                            unidad = EXCLUDED.unidad,
-                            neto = EXCLUDED.neto,
-                            iva_pct = EXCLUDED.iva_pct,
-                            iva = EXCLUDED.iva,
-                            total = EXCLUDED.total,
-                            saldo = GREATEST(0.0, EXCLUDED.total - COALESCE(ingresos.importe_cobrado, 0.0)),
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id_ingreso': ingreso_id,
-                        'fecha_emision': datetime.now().strftime('%Y-%m-%d'),
-                        'tipo_comprobante': 'Factura A',
-                        'punto_venta': '0001',
-                        'nro_factura_arca': 'PENDIENTE DE FACTURA',
-                        'cliente': cliente,
-                        'cuit_cuil': str(assoc_pdata.get('cuit') or '').strip() or None,
-                        'actividad': str(v_data.get('actividad') or 'Viaje').strip(),
-                        'chofer': str(v_data.get('chofer') or '').strip(),
-                        'unidad': str(v_data.get('unidad') or '').strip(),
-                        'neto': neto,
-                        'iva_pct': iva_pct,
-                        'iva': iva_amt,
-                        'total': total,
-                        'estado_cobro': 'PENDIENTE DE FACTURA',
-                        'importe_cobrado': 0.0,
-                        'saldo': saldo_pendiente,
-                        'observaciones': obs_ingreso
-                    })
-            except Exception as e:
-                print(f"[finalizar_viaje Supabase Error] {e}")
-                raise e
+            conn.execute(text("""
+                UPDATE viajes SET
+                    estado_facturacion = 'En Facturación',
+                    id_ingreso_factura = :ing_id,
+                    km_hs_texto = :km_txt,
+                    updated_at = NOW()
+                WHERE id_viaje = :vid
+            """), {'ing_id': ingreso_id, 'km_txt': final_km_txt, 'vid': v_id_clean})
 
-        # 5. Mirror to Excel gracefully
-        if wb and target_row:
-            try:
-                curr_km = str(v_data.get('km_hs', 'COMPLETADO') or '').replace('(FINALIZADO)', '').strip()
-                if '(FINALIZADO)' not in str(ws_v.cell(target_row, 14).value or ''):
-                    ws_v.cell(target_row, 14, f"{curr_km} (FINALIZADO)")
-                ws_v.cell(target_row, 21, 'En Facturación')
-                ws_v.cell(target_row, 22, ingreso_id)
+            conn.execute(text("""
+                INSERT INTO ingresos (
+                    id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
+                    nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
+                    neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
+                    saldo, observaciones, created_at, updated_at
+                ) VALUES (
+                    :id_ingreso, CAST(:fecha_emision AS date), :tipo_comprobante, :punto_venta,
+                    :nro_factura_arca, :cliente, :cuit_cuil, :actividad, :chofer, :unidad,
+                    :neto, :iva_pct, :iva, :total, :estado_cobro, :importe_cobrado,
+                    :saldo, :observaciones, NOW(), NOW()
+                )
+                ON CONFLICT (id_ingreso) DO UPDATE SET
+                    cliente = EXCLUDED.cliente,
+                    cuit_cuil = EXCLUDED.cuit_cuil,
+                    actividad = EXCLUDED.actividad,
+                    chofer = EXCLUDED.chofer,
+                    unidad = EXCLUDED.unidad,
+                    neto = EXCLUDED.neto,
+                    iva_pct = EXCLUDED.iva_pct,
+                    iva = EXCLUDED.iva,
+                    total = EXCLUDED.total,
+                    saldo = GREATEST(0.0, EXCLUDED.total - COALESCE(ingresos.importe_cobrado, 0.0) - :tot_adel),
+                    observaciones = EXCLUDED.observaciones,
+                    updated_at = NOW()
+            """), {
+                'id_ingreso': ingreso_id,
+                'fecha_emision': datetime.now().strftime('%Y-%m-%d'),
+                'tipo_comprobante': 'Factura A',
+                'punto_venta': '0001',
+                'nro_factura_arca': 'PENDIENTE DE FACTURA',
+                'cliente': cliente,
+                'cuit_cuil': cuit_val,
+                'actividad': str(v_res.get('actividad') or 'Viaje').strip(),
+                'chofer': str(v_res.get('chofer') or '').strip(),
+                'unidad': str(v_res.get('unidad') or '').strip(),
+                'neto': neto,
+                'iva_pct': iva_pct,
+                'iva': iva_amt,
+                'total': total,
+                'estado_cobro': 'PENDIENTE DE FACTURA',
+                'importe_cobrado': 0.0,
+                'saldo': saldo_pendiente,
+                'tot_adel': tot_adelantos,
+                'observaciones': obs_ingreso
+            })
 
-                if 'INGRESOS' in wb.sheetnames:
-                    ws_i = wb['INGRESOS']
-                    target_i_row = None
-                    for r in range(5, ws_i.max_row + 1):
-                        if str(ws_i.cell(r, 1).value or '').strip() == ingreso_id:
-                            target_i_row = r
-                            break
-                    if not target_i_row:
-                        target_i_row = ws_i.max_row + 1
+            return {"status": "success", "id": v_id_clean, "ingreso_id": ingreso_id}
 
-                    row_i_dict = {
-                        1: ingreso_id,
-                        2: datetime.now().strftime('%Y-%m-%d'),
-                        3: 'Factura A',
-                        4: '0001',
-                        5: ws_i.cell(target_i_row, 5).value or 'PENDIENTE DE FACTURA',
-                        6: cliente,
-                        7: assoc_pdata.get('cuit', ''),
-                        8: v_data.get('actividad', ''),
-                        9: v_data.get('chofer', ''),
-                        10: v_data.get('unidad', ''),
-                        13: neto,
-                        14: iva_pct,
-                        15: iva_amt,
-                        16: total,
-                        17: ws_i.cell(target_i_row, 17).value or 'PENDIENTE DE FACTURA',
-                        18: ws_i.cell(target_i_row, 18).value or 0,
-                        21: saldo_pendiente,
-                        28: obs_ingreso
-                    }
-                    for col_idx, col_val in row_i_dict.items():
-                        ws_i.cell(target_i_row, col_idx, col_val)
-
-                wb.save(self.excel_path)
-                self._invalidate_cache()
-            except Exception as excel_err:
-                print(f"[finalizar_viaje Excel mirror warning] {excel_err}")
-
-        return {"status": "success", "id": v_id_clean, "ingreso_id": ingreso_id}
+        return self._run_tx("finalizar_viaje", _tx)
 
     def add_ingreso_factura(self, idata):
-        """Creates a new ARCA invoice / income directly in Supabase and mirrors to Excel, supporting direct historical entry, linked trips, and optional payment with treasury protection."""
-        from datetime import datetime
-        import re
-        
-        # 1. Generate Next ID
-        ingreso_id = None
-        if self.supabase_service and self.supabase_service.is_connected():
-            ingreso_id = self.supabase_service.get_next_id('ingresos', 'ING', 'id_ingreso')
-        
-        if not ingreso_id:
-            try:
-                wb = self.load_wb(data_only=True)
-                ws_i = wb['INGRESOS']
-                max_n = 0
-                for r in range(5, ws_i.max_row + 1):
-                    val = str(ws_i.cell(r, 1).value or '').strip()
-                    if val.startswith('ING-'):
-                        try:
-                            n = int(val.split('-')[-1])
-                            if n > max_n:
-                                max_n = n
-                        except:
-                            pass
-                ingreso_id = f"ING-{max_n + 1:06d}"
-            except Exception:
-                ingreso_id = f"ING-{int(datetime.now().timestamp()):06d}"
-
+        """Creates a new ARCA invoice / income atomically in Supabase (optionally creating a linked Viaje)."""
         nro = str(idata.get('nro_factura', '')).strip().upper()
         tipo = str(idata.get('tipo_comprobante', '')).strip() or 'Factura A'
         cliente = str(idata.get('cliente', '')).strip()
@@ -1791,233 +1006,131 @@ class DataManager:
             if pv_part:
                 punto_venta = pv_part.zfill(4)
 
-        cuit = str(idata.get('cuit_cuil', '')).strip() or None
-        if not cuit and cliente and self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    res = conn.execute(text("SELECT cuit_cuil FROM clientes WHERE LOWER(TRIM(razon_social)) = LOWER(TRIM(:cli)) LIMIT 1"), {'cli': cliente}).fetchone()
-                    if res and res[0]:
-                        cuit = res[0]
-            except Exception as e:
-                print(f"[add_ingreso_factura client CUIT lookup error] {e}")
-
-        # Cobro resolution
         ya_cobrado = bool(idata.get('ya_cobrado', False)) or str(idata.get('estado_cobro', '')).upper() in ['COBRADO', 'YA COBRADA']
-        recibo_id = None
-        if ya_cobrado:
-            est_cobro = 'COBRADO'
-            imp_cobrado = total_val
-            saldo_val = 0.0
-            fecha_cobro = sanitize_date_str(idata.get('fecha_cobro')) if idata.get('fecha_cobro') else fecha_emision
-            medio_cuenta = str(idata.get('medio_cobro', '')).strip() or 'Banco Córdoba'
-            impacta_tesoreria = bool(idata.get('impacta_tesoreria', False))
-            if not impacta_tesoreria:
-                # Flagged so _extract_income_for_account knows NOT to add this to current treasury balances
-                medio_cobro = f"Cobro Histórico (Pre-saldo) - {medio_cuenta}"
+
+        def _tx(conn):
+            ingreso_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
+
+            cuit = str(idata.get('cuit_cuil', '')).strip() or None
+            if not cuit and cliente:
+                res_c = conn.execute(
+                    text("SELECT cuit_cuil FROM clientes WHERE LOWER(TRIM(razon_social)) = LOWER(TRIM(:cli)) LIMIT 1"),
+                    {'cli': cliente}
+                ).fetchone()
+                if res_c and res_c[0]:
+                    cuit = res_c[0]
+
+            nro_eff = nro
+            if ya_cobrado:
+                est_cobro = 'COBRADO'
+                imp_cobrado = total_val
+                saldo_val = 0.0
+                fecha_cobro = sanitize_date_str(idata.get('fecha_cobro')) if idata.get('fecha_cobro') else fecha_emision
+                medio_cuenta = str(idata.get('medio_cobro', '')).strip() or 'Banco Córdoba'
+                impacta_tesoreria = bool(idata.get('impacta_tesoreria', False))
+                medio_cobro = medio_cuenta if impacta_tesoreria else f"Cobro Histórico (Pre-saldo) - {medio_cuenta}"
+                recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
             else:
-                medio_cobro = medio_cuenta
+                if nro_eff == 'COMPROBANTE-INTERNO' or 'No Fiscal' in tipo or 'Sin Factura' in tipo:
+                    est_cobro = 'PENDIENTE MEDIO DE PAGO'
+                    nro_eff = 'COMPROBANTE-INTERNO'
+                else:
+                    est_cobro = 'Pendiente de Cobro' if (nro_eff and 'PENDIENTE' not in nro_eff) else 'PENDIENTE DE FACTURA'
+                imp_cobrado = 0.0
+                saldo_val = total_val
+                fecha_cobro = None
+                medio_cobro = None
+                recibo_id = None
 
-            if self.supabase_service and self.supabase_service.is_connected():
-                recibo_id = self.supabase_service.get_next_id('ingresos', 'REC', 'id_acuerdo')
-            else:
-                recibo_id = f"REC-{int(datetime.now().timestamp()):06d}"
-        else:
-            if nro == 'COMPROBANTE-INTERNO' or 'No Fiscal' in tipo or 'Sin Factura' in tipo:
-                est_cobro = 'PENDIENTE MEDIO DE PAGO'
-                nro = 'COMPROBANTE-INTERNO'
-            else:
-                est_cobro = 'Pendiente de Cobro' if (nro and 'PENDIENTE' not in nro) else 'PENDIENTE DE FACTURA'
-            imp_cobrado = 0.0
-            saldo_val = total_val
-            fecha_cobro = None
-            medio_cobro = None
-            recibo_id = None
+            viaje_id_created = None
+            obs_final = obs_input or 'Factura creada directamente'
+            unidad_v = ''
 
-        viaje_id_created = None
-        obs_final = obs_input or 'Factura creada directamente'
+            if crear_viaje:
+                prefix_v = "SRV" if "servicio" in actividad.lower() else "VIA"
+                viaje_id_created = self._db().next_id_in_tx(conn, 'viajes', prefix_v, 'id_viaje')
+                origen_v = str(idata.get('origen', '')).strip() or 'POR DEFINIR'
+                destino_v = str(idata.get('destino', '')).strip() or 'POR DEFINIR'
+                carga_v = str(idata.get('carga', '')).strip() or actividad
+                km_hs_raw = str(idata.get('km_hs', 'COMPLETADO')).replace('(FINALIZADO)', '').strip()
+                km_txt_v = f"{km_hs_raw} (FINALIZADO)" if km_hs_raw else 'COMPLETADO (FINALIZADO)'
 
-        # Optional: Create associated Viaje
-        if crear_viaje:
-            prefix_v = "SRV" if "servicio" in actividad.lower() else "VIA"
-            if self.supabase_service and self.supabase_service.is_connected():
-                viaje_id_created = self.supabase_service.get_next_id('viajes', prefix_v, 'id_viaje')
-            else:
-                viaje_id_created = f"{prefix_v}-{int(datetime.now().timestamp()):06d}"
-            
-            origen_v = str(idata.get('origen', '')).strip() or 'POR DEFINIR'
-            destino_v = str(idata.get('destino', '')).strip() or 'POR DEFINIR'
-            carga_v = str(idata.get('carga', '')).strip() or actividad
-            km_hs_raw = str(idata.get('km_hs', 'COMPLETADO')).replace('(FINALIZADO)', '').strip()
-            km_recorridos_v = f"{km_hs_raw} (FINALIZADO)" if km_hs_raw else 'COMPLETADO (FINALIZADO)'
+                chofer_v = chofer or 'POR ASIGNAR'
+                unidad_raw = str(idata.get('unidad', '')).strip()
+                if unidad_raw and unidad_raw.upper() != 'POR ASIGNAR':
+                    unidad_v = unidad_raw
+                else:
+                    unidad_v = 'Sin Unidad' if (chofer_v and chofer_v != 'POR ASIGNAR') else 'POR ASIGNAR'
 
-            chofer_v = chofer or 'POR ASIGNAR'
-            unidad_raw = str(idata.get('unidad', '')).strip()
-            if unidad_raw and unidad_raw.upper() != 'POR ASIGNAR':
-                unidad_v = unidad_raw
-            else:
-                unidad_v = 'Sin Unidad' if (chofer_v and chofer_v != 'POR ASIGNAR') else 'POR ASIGNAR'
+                obs_final = f"Operación origen: {viaje_id_created} | {obs_final}".strip(' |')
+                km_num = None
+                km_digits = re.findall(r'[\d\.]+', km_hs_raw.replace(',', '.'))
+                if km_digits:
+                    try:
+                        km_num = float(km_digits[0])
+                    except Exception:
+                        km_num = None
 
-            obs_final = f"Operación origen: {viaje_id_created} | {obs_final}".strip(' |')
+                conn.execute(text("""
+                    INSERT INTO viajes (
+                        id_viaje, fecha_salida, chofer, unidad, origen, destino,
+                        cliente, actividad, carga, nro_remito, cpe,
+                        km_inicial, km_recorridos, km_hs_texto, adelanto, adicionales_json, valor_servicio,
+                        estado_facturacion, id_ingreso_factura, observaciones,
+                        created_at, updated_at
+                    ) VALUES (
+                        :vid, CAST(:fecha AS date), :chofer, :unidad, :origen, :destino,
+                        :cliente, :actividad, :carga, :remito, :cpe,
+                        0, :km, :km_txt, 0, '[]'::jsonb, :valor,
+                        'Facturado', :ing_id, :obs_v,
+                        NOW(), NOW()
+                    )
+                """), {
+                    'vid': viaje_id_created, 'fecha': fecha_emision, 'chofer': chofer_v, 'unidad': unidad_v,
+                    'origen': origen_v, 'destino': destino_v, 'cliente': cliente, 'actividad': actividad,
+                    'carga': carga_v, 'remito': str(idata.get('remito', '')).strip(),
+                    'cpe': str(idata.get('cpe', '')).strip() or 'COMPLETADO',
+                    'km': km_num, 'km_txt': km_txt_v, 'valor': neto_val, 'ing_id': ingreso_id,
+                    'obs_v': f"Factura vinculada: {nro_eff} ({ingreso_id})"
+                })
 
-            km_num = None
-            km_digits = re.findall(r'[\d\.]+', km_hs_raw.replace(',', '.'))
-            if km_digits:
-                try:
-                    km_num = float(km_digits[0])
-                except:
-                    km_num = None
+            unidad_ing = unidad_v if (crear_viaje and unidad_v != 'POR ASIGNAR') else (unidad if (unidad and unidad.upper() != 'POR ASIGNAR') else ('Sin Unidad' if chofer else ''))
 
-            # Insert Viaje in Supabase
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text("""
-                            INSERT INTO viajes (
-                                id_viaje, fecha_salida, chofer, unidad, origen, destino,
-                                cliente, actividad, carga, nro_remito, cpe,
-                                km_inicial, km_recorridos, adelanto, valor_servicio,
-                                estado_facturacion, id_ingreso_factura, observaciones,
-                                created_at, updated_at
-                            ) VALUES (
-                                :vid, CAST(:fecha AS date), :chofer, :unidad, :origen, :destino,
-                                :cliente, :actividad, :carga, :remito, :cpe,
-                                0, :km, 0, :valor,
-                                'Facturado', :ing_id, :obs_v,
-                                NOW(), NOW()
-                            )
-                        """), {
-                            'vid': viaje_id_created,
-                            'fecha': fecha_emision,
-                            'chofer': chofer_v,
-                            'unidad': unidad_v,
-                            'origen': origen_v,
-                            'destino': destino_v,
-                            'cliente': cliente,
-                            'actividad': actividad,
-                            'carga': carga_v,
-                            'remito': str(idata.get('remito', '')).strip(),
-                            'cpe': str(idata.get('cpe', '')).strip() or 'COMPLETADO',
-                            'km': km_num,
-                            'valor': neto_val,
-                            'ing_id': ingreso_id,
-                            'obs_v': f"Factura vinculada: {nro} ({ingreso_id})"
-                        })
-                except Exception as e:
-                    print(f"[add_ingreso_factura create viaje Supabase error] {e}")
+            conn.execute(text("""
+                INSERT INTO ingresos (
+                    id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
+                    nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
+                    neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
+                    saldo, fecha_cobro, medio_cobro, id_acuerdo, observaciones,
+                    created_at, updated_at
+                ) VALUES (
+                    :iid, CAST(:fecha AS date), :tipo, :punto_venta,
+                    :nro, :cliente, :cuit, :actividad, :chofer, :unidad,
+                    :neto, :iva_pct, :iva, :total, :est_cobro, :imp_cobrado,
+                    :saldo, CAST(NULLIF(:f_cobro, '') AS date), :medio, :recibo, :obs,
+                    NOW(), NOW()
+                )
+            """), {
+                'iid': ingreso_id, 'fecha': fecha_emision, 'tipo': tipo, 'punto_venta': punto_venta,
+                'nro': nro_eff, 'cliente': cliente, 'cuit': cuit, 'actividad': actividad,
+                'chofer': chofer or '', 'unidad': unidad_ing, 'neto': neto_val, 'iva_pct': pct_val,
+                'iva': iva_amt, 'total': total_val, 'est_cobro': est_cobro, 'imp_cobrado': imp_cobrado,
+                'saldo': saldo_val, 'f_cobro': fecha_cobro or '', 'medio': medio_cobro or '',
+                'recibo': recibo_id or '', 'obs': obs_final
+            })
 
-            # Mirror Viaje to Excel
-            try:
-                wb_v = self.load_wb(data_only=False)
-                if 'VIAJES' in wb_v.sheetnames:
-                    ws_v = wb_v['VIAJES']
-                    row_v = [
-                        viaje_id_created, fecha_emision, '', chofer_v, unidad_v,
-                        origen_v, destino_v, cliente, actividad, carga_v,
-                        str(idata.get('remito', '')).strip(), str(idata.get('cpe', '')).strip() or 'COMPLETADO',
-                        0, km_recorridos_v, None, None, 0, 0, 0, neto_val, 'Facturado', ingreso_id,
-                        f"Factura vinculada: {nro} ({ingreso_id})"
-                    ]
-                    ws_v.append(row_v)
-                    wb_v.save(self.excel_path)
-            except Exception as e:
-                print(f"[add_ingreso_factura create viaje Excel error] {e}")
+            return {
+                "status": "success",
+                "id": ingreso_id,
+                "viaje_id": viaje_id_created,
+                "message": f"Factura {nro_eff} ({ingreso_id}) guardada exitosamente."
+            }
 
-        # 1. Supabase Master Insert
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO ingresos (
-                            id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
-                            nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
-                            neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
-                            saldo, fecha_cobro, medio_cobro, id_acuerdo, observaciones,
-                            created_at, updated_at
-                        ) VALUES (
-                            :iid, CAST(:fecha AS date), :tipo, :punto_venta,
-                            :nro, :cliente, :cuit, :actividad, :chofer, :unidad,
-                            :neto, :iva_pct, :iva, :total, :est_cobro, :imp_cobrado,
-                            :saldo, CAST(NULLIF(:f_cobro, '') AS date), :medio, :recibo, :obs,
-                            NOW(), NOW()
-                        );
-                    """), {
-                        'iid': ingreso_id,
-                        'fecha': fecha_emision,
-                        'tipo': tipo,
-                        'punto_venta': punto_venta,
-                        'nro': nro,
-                        'cliente': cliente,
-                        'cuit': cuit,
-                        'actividad': actividad,
-                        'chofer': chofer or '',
-                        'unidad': (unidad_v if (crear_viaje and unidad_v != 'POR ASIGNAR') else (unidad if (unidad and unidad.upper() != 'POR ASIGNAR') else ('Sin Unidad' if chofer else ''))),
-                        'neto': neto_val,
-                        'iva_pct': pct_val,
-                        'iva': iva_amt,
-                        'total': total_val,
-                        'est_cobro': est_cobro,
-                        'imp_cobrado': imp_cobrado,
-                        'saldo': saldo_val,
-                        'f_cobro': fecha_cobro or '',
-                        'medio': medio_cobro or '',
-                        'recibo': recibo_id or '',
-                        'obs': obs_final
-                    })
-            except Exception as e:
-                print(f"[add_ingreso_factura Supabase Error] {e}")
-                return {"status": "error", "message": f"Error al guardar en base de datos: {e}"}
-
-        # 2. Mirror to Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            for sheet_name in ['INGRESOS', 'FACTURACION']:
-                if sheet_name in wb.sheetnames:
-                    ws = wb[sheet_name]
-                    target_row = ws.max_row + 1
-                    row_dict = {
-                        1: ingreso_id,
-                        2: fecha_emision,
-                        3: tipo,
-                        4: punto_venta,
-                        5: nro,
-                        6: cliente,
-                        7: cuit or '',
-                        8: actividad,
-                        9: chofer or '',
-                        10: (unidad_v if (crear_viaje and unidad_v != 'POR ASIGNAR') else (unidad if (unidad and unidad.upper() != 'POR ASIGNAR') else ('Sin Unidad' if chofer else ''))),
-                        13: neto_val,
-                        14: pct_val,
-                        15: iva_amt,
-                        16: total_val,
-                        17: est_cobro,
-                        18: imp_cobrado,
-                        19: fecha_cobro or '',
-                        20: medio_cobro or '',
-                        21: saldo_val,
-                        22: recibo_id or '',
-                        28: obs_final
-                    }
-                    for col_idx, col_val in row_dict.items():
-                        ws.cell(target_row, col_idx, col_val)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as excel_err:
-            print(f"[add_ingreso_factura Excel warning] {excel_err}")
-
-        return {
-            "status": "success",
-            "id": ingreso_id,
-            "viaje_id": viaje_id_created,
-            "message": f"Factura {nro} ({ingreso_id}) guardada exitosamente."
-        }
+        return self._run_tx("add_ingreso_factura", _tx)
 
     def update_ingreso_factura(self, i_id, idata):
-        """Updates ARCA invoice details for an INGRESOS row directly in Supabase."""
-        i_id_clean = str(i_id).strip()
-        
+        """Updates ARCA invoice details for an INGRESOS row atomically in Supabase."""
+        i_id_clean = str(i_id or '').strip()
         nro = str(idata.get('nro_factura', '')).strip().upper()
         tipo = str(idata.get('tipo_comprobante', '')).strip()
         if nro == 'COMPROBANTE-INTERNO' or 'No Fiscal' in tipo or 'Sin Factura' in tipo:
@@ -2030,109 +1143,52 @@ class DataManager:
         iva_amt = (neto_val * (pct_val / 100.0)) if neto_val is not None else None
         total_val = (neto_val + iva_amt) if neto_val is not None else None
 
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE ingresos SET
-                            nro_factura_arca = COALESCE(NULLIF(:nro, ''), nro_factura_arca),
-                            tipo_comprobante = COALESCE(NULLIF(:tipo, ''), tipo_comprobante),
-                            cliente = COALESCE(NULLIF(:cliente, ''), cliente),
-                            fecha_emision = COALESCE(CAST(NULLIF(:fecha, '') AS date), fecha_emision),
-                            neto = COALESCE(:neto, neto),
-                            iva_pct = COALESCE(:iva_pct, iva_pct),
-                            iva = COALESCE(:iva, iva),
-                            total = COALESCE(:total, total),
-                            saldo = COALESCE(:total, saldo),
-                            estado_cobro = :est_cobro,
-                            updated_at = NOW()
-                        WHERE id_ingreso = :iid;
-                    """), {
-                        'iid': i_id_clean,
-                        'nro': idata.get('nro_factura'),
-                        'tipo': idata.get('tipo_comprobante'),
-                        'cliente': idata.get('cliente'),
-                        'fecha': sanitize_date_str(idata.get('fecha_emision')) if idata.get('fecha_emision') else None,
-                        'neto': neto_val,
-                        'iva_pct': pct_val,
-                        'iva': iva_amt,
-                        'total': total_val,
-                        'est_cobro': est_cobro
-                    })
-            except Exception as e:
-                print(f"[update_ingreso_factura Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE ingresos SET
+                    nro_factura_arca = COALESCE(NULLIF(:nro, ''), nro_factura_arca),
+                    tipo_comprobante = COALESCE(NULLIF(:tipo, ''), tipo_comprobante),
+                    cliente = COALESCE(NULLIF(:cliente, ''), cliente),
+                    fecha_emision = COALESCE(CAST(NULLIF(:fecha, '') AS date), fecha_emision),
+                    neto = COALESCE(:neto, neto),
+                    iva_pct = COALESCE(:iva_pct, iva_pct),
+                    iva = COALESCE(:iva, iva),
+                    total = COALESCE(:total, total),
+                    saldo = GREATEST(0.0, COALESCE(:total, total) - COALESCE(importe_cobrado, 0.0)),
+                    estado_cobro = :est_cobro,
+                    updated_at = NOW()
+                WHERE id_ingreso = :iid
+            """), {
+                'iid': i_id_clean,
+                'nro': idata.get('nro_factura'),
+                'tipo': idata.get('tipo_comprobante'),
+                'cliente': idata.get('cliente'),
+                'fecha': sanitize_date_str(idata.get('fecha_emision')) if idata.get('fecha_emision') else None,
+                'neto': neto_val, 'iva_pct': pct_val, 'iva': iva_amt, 'total': total_val,
+                'est_cobro': est_cobro
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Factura {i_id_clean} no encontrada."}
+            return {"status": "success", "id": i_id_clean}
 
-        # 2. Mirror to Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            for sheet_name in ['INGRESOS', 'FACTURACION']:
-                if sheet_name in wb.sheetnames:
-                    ws_i = wb[sheet_name]
-                    target_row = None
-                    for r in range(5, ws_i.max_row + 1):
-                        if str(ws_i.cell(r, 1).value or '').strip() == i_id_clean:
-                            target_row = r
-                            break
-
-                    if target_row:
-                        if idata.get('nro_factura'):
-                            ws_i.cell(target_row, 5, idata['nro_factura'])
-                        if idata.get('fecha_emision'):
-                            ws_i.cell(target_row, 2, idata['fecha_emision'])
-                        if idata.get('tipo_comprobante'):
-                            ws_i.cell(target_row, 3, idata['tipo_comprobante'])
-                        if idata.get('cliente'):
-                            ws_i.cell(target_row, 6, idata['cliente'])
-                        if neto_val is not None:
-                            ws_i.cell(target_row, 13, neto_val)
-                            ws_i.cell(target_row, 14, pct_val)
-                            ws_i.cell(target_row, 15, iva_amt)
-                            ws_i.cell(target_row, 16, total_val)
-                            ws_i.cell(target_row, 21, total_val)
-                        ws_i.cell(target_row, 17, est_cobro)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as excel_err:
-            print(f"[update_ingreso_factura Excel warning] {excel_err}")
-
-        return {"status": "success", "id": i_id_clean}
+        return self._run_tx("update_ingreso_factura", _tx)
 
     def pasar_a_ingresos(self, i_id):
-        """Transfers a billed operation from Facturación to Ingresos (state: PENDIENTE MEDIO DE PAGO)."""
-        i_id_clean = str(i_id).strip()
+        """Transfers a billed operation from Facturación to Ingresos (state: PENDIENTE MEDIO DE PAGO) in Supabase."""
+        i_id_clean = str(i_id or '').strip()
 
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE ingresos SET
-                            estado_cobro = 'PENDIENTE MEDIO DE PAGO',
-                            updated_at = NOW()
-                        WHERE id_ingreso = :iid;
-                    """), {'iid': i_id_clean})
-            except Exception as e:
-                print(f"[pasar_a_ingresos Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE ingresos SET
+                    estado_cobro = 'PENDIENTE MEDIO DE PAGO',
+                    updated_at = NOW()
+                WHERE id_ingreso = :iid
+            """), {'iid': i_id_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Factura {i_id_clean} no encontrada."}
+            return {"status": "success", "id": i_id_clean}
 
-        # 2. Mirror to Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            for sheet_name in ['INGRESOS', 'FACTURACION']:
-                if sheet_name in wb.sheetnames:
-                    ws_i = wb[sheet_name]
-                    for r in range(5, ws_i.max_row + 1):
-                        if str(ws_i.cell(r, 1).value or '').strip() == i_id_clean:
-                            ws_i.cell(r, 17, 'PENDIENTE MEDIO DE PAGO')
-                            break
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as excel_err:
-            print(f"[pasar_a_ingresos Excel warning] {excel_err}")
-
-        return {"status": "success", "id": i_id_clean}
+        return self._run_tx("pasar_a_ingresos", _tx)
 
     @staticmethod
     def _to_float(v, default=0.0):
@@ -2198,20 +1254,435 @@ class DataManager:
             return True
         return False
 
-    def registrar_cobro_ingreso(self, i_id, cdata):
-        """Registers payment for an invoice in INGRESOS with support for combined payment methods and direct Supabase sync."""
-        i_id_clean = str(i_id).strip()
-        wb = self.load_wb(data_only=False)
-        ws_i = wb['INGRESOS']
-        
-        target_row = None
-        for r in range(5, ws_i.max_row + 1):
-            if str(ws_i.cell(r, 1).value or '').strip() == i_id_clean:
-                target_row = r
-                break
+    @staticmethod
+    def _strip_recibo_prefix(medio_str):
+        """Removes leading '[Recibo REC-...]' tag from a payment breakdown string."""
+        s = str(medio_str or '').strip()
+        return re.sub(r'^\[Recibo\s+REC-[^\]]+\]\s*', '', s, flags=re.IGNORECASE).strip()
 
-        fecha_cobro = cdata.get('fecha_cobro') or datetime.now().strftime('%Y-%m-%d')
-        
+    def _extract_recibo_ref(self, row):
+        """
+        Extracts (recibo_id, has_batch_tag, medio_str) from an ingresos row.
+        Supports both Supabase snake_case keys and Spanish Excel headers, plus
+        all historical REC- formats (sequential, timestamp, microsecond, row-based).
+        """
+        id_ac = str(self._get_row_prop(row, ['ID acuerdo', 'id_acuerdo', 'ID recibo', 'Recibo']) or '').strip()
+        medio_str = str(self._get_row_prop(row, ['Medios de pago aplicados', 'Medio cobro', 'Medio de cobro', 'Medio de pago', 'Medio', 'Forma de pago']) or '').strip()
+        rec_from_col = id_ac if id_ac.upper().startswith('REC-') else ''
+        m_tag = re.search(r'\[Recibo\s+(REC-[^\]]+)\]', medio_str, re.IGNORECASE)
+        rec_from_medio = m_tag.group(1).strip() if m_tag else ''
+        has_batch_tag = bool(rec_from_medio)
+        recibo_id = rec_from_medio or rec_from_col
+        return recibo_id, has_batch_tag, medio_str
+
+    def _split_chained_medio_parts(self, medio_str):
+        """
+        Splits a payment string into independent top-level payment events when a
+        subsequent partial payment was concatenated with ' + ' (e.g. 'Efectivo: $20k - Caja + [Recibo REC-000002] ...').
+        """
+        s = str(medio_str or '').strip()
+        if not s:
+            return []
+        if ' + ' not in s:
+            return [s]
+        raw_chunks = s.split(' + ')
+        merged = [raw_chunks[0].strip()]
+        for chunk in raw_chunks[1:]:
+            c = chunk.strip()
+            if not c:
+                continue
+            if (':' in c) or re.match(r'^\[Recibo\s+REC-', c, re.IGNORECASE) or (' - ' in c):
+                merged.append(c)
+            else:
+                merged[-1] = f"{merged[-1]} + {c}"
+        return [m for m in merged if m]
+
+    def _parse_medio_segments(self, medio_str, fallback_total=0.0):
+        """
+        Parses a single payment breakdown (with or without '|') into structured segments.
+        Explicit amounts are separated cleanly from account labels so names with digits (e.g. 'AL2')
+        never corrupt parsed numbers.
+        """
+        clean_s = self._strip_recibo_prefix(medio_str)
+        if not clean_s:
+            return []
+
+        raw_parts = [p.strip() for p in clean_s.split('|') if p.strip()] if '|' in clean_s else [clean_s]
+        segments = []
+        for part in raw_parts:
+            part_clean = self._strip_recibo_prefix(part)
+            match = re.match(r'^(.*?):\s*\$?\s*([\d\.,]+)(?:\s*-\s*(.*))?$', part_clean)
+            if match:
+                label = match.group(1).strip()
+                amt_val = self._to_float(match.group(2).strip())
+                account = (match.group(3) or '').strip()
+                has_explicit_amt = True
+            else:
+                if ' - ' in part_clean:
+                    p_parts = part_clean.split(' - ', 1)
+                    label = p_parts[0].strip()
+                    account = p_parts[1].strip()
+                else:
+                    label = part_clean
+                    account = ''
+                amt_val = float(fallback_total or 0.0) if len(raw_parts) == 1 else 0.0
+                has_explicit_amt = False
+
+            lbl_l = label.lower()
+            part_l = part_clean.lower()
+            segments.append({
+                'label': label,
+                'amount': amt_val,
+                'has_explicit_amount': has_explicit_amt,
+                'account': account,
+                'raw': part_clean,
+                'is_excedente': 'excedente' in lbl_l,
+                'is_saldo_favor': ('saldo a favor' in lbl_l) or ('saldo a favor' in part_l and 'excedente' not in lbl_l),
+                'is_retencion': any(k in lbl_l for k in ['retenci', 'retencion', 'retención', 'ganancias', 'iibb', 'suss']),
+                'is_cheque': any(k in lbl_l for k in ['cheque', 'echeq', 'e-cheq', 'chq']),
+            })
+        return segments
+
+    def _extract_imputado_for_recibo(self, row_item, recibo_id):
+        """
+        Extracts the exact amount imputed to `row_item` by a specific `recibo_id` (e.g. REC-000001),
+        even after subsequent partial payments increased the row's cumulative `importe_cobrado`.
+        """
+        rec_clean = str(recibo_id or '').strip()
+        obs = str(self._get_row_prop(row_item, ['Observaciones', 'observaciones']) or '').strip()
+        if rec_clean and obs:
+            pat = re.compile(
+                rf'\[(?:Cobranza\s+M[uú]ltiple|Cobro)\s+{re.escape(rec_clean)}:\s*Imputado\s*\$?\s*([\d\.,]+)',
+                re.IGNORECASE
+            )
+            matches = pat.findall(obs)
+            if matches:
+                return round(sum(self._to_float(m) for m in matches), 2)
+
+        medio_str = str(self._get_row_prop(row_item, ['Medios de pago aplicados', 'Medio cobro', 'Medio de cobro', 'Medio de pago', 'Medio', 'Forma de pago']) or '').strip()
+        if rec_clean and medio_str:
+            parts = self._split_chained_medio_parts(medio_str)
+            if len(parts) > 1:
+                tag_pat = re.compile(rf'^\[Recibo\s+{re.escape(rec_clean)}\]', re.IGNORECASE)
+                rec_parts = [p for p in parts if tag_pat.search(p)]
+                if rec_parts:
+                    seg_sum = 0.0
+                    for rp in rec_parts:
+                        for seg in self._parse_medio_segments(rp, fallback_total=0.0):
+                            if not seg['is_excedente'] and seg['amount'] > 0:
+                                seg_sum += seg['amount']
+                    if seg_sum > 0:
+                        return round(seg_sum, 2)
+
+        return round(self._to_float(self._get_row_prop(row_item, ['Importe cobrado', 'importe_cobrado'])), 2)
+
+    def _extract_fecha_for_recibo(self, row_item, recibo_id):
+        """Extracts payment date recorded for a specific recibo_id in observaciones, if available."""
+        rec_clean = str(recibo_id or '').strip()
+        obs = str(self._get_row_prop(row_item, ['Observaciones', 'observaciones']) or '').strip()
+        if rec_clean and obs:
+            m = re.search(
+                rf'\[(?:Cobranza\s+M[uú]ltiple|Cobro)\s+{re.escape(rec_clean)}:[^\]]*Fecha:\s*(\d{{4}}-\d{{2}}-\d{{2}})',
+                obs,
+                re.IGNORECASE
+            )
+            if m:
+                return m.group(1)
+        return str(self._get_row_prop(row_item, ['Fecha cobro', 'fecha_cobro', 'Fecha emisión', 'fecha_emision']) or datetime.now().strftime('%Y-%m-%d'))
+
+    def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None):
+        """
+        Groups ingresos rows sharing a Cobranza Múltiple reference (REC-...) so the shared
+        payment breakdown is counted once per receipt while preserving individual cobros,
+        independent payments on the same date/amount with different REC- IDs, and chained
+        partial payments (each tagged part grouped under its own REC-... ID).
+        """
+        entries = []
+        ambiguous_recibos = []
+        rec_order = []
+        rec_buckets = {}
+
+        def _row_monto(r):
+            m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'importe_cobrado']))
+            st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
+            if m_cob <= 0 and 'COBRADO' in st:
+                m_cob = self._to_float(self._get_row_prop(r, ['Total', 'total', 'Importe total']))
+            return m_cob
+
+        def _row_id(r):
+            return str(self._get_row_prop(r, ['ID ingreso', 'id_ingreso', 'ID']) or '').strip()
+
+        def _add_to_bucket(bucket_rec_id, item_dict):
+            if bucket_rec_id not in rec_buckets:
+                rec_order.append(bucket_rec_id)
+                rec_buckets[bucket_rec_id] = []
+            rec_buckets[bucket_rec_id].append(item_dict)
+
+        for r in (rows or []):
+            rec_id_row, has_batch_tag_row, medio_str = self._extract_recibo_ref(r)
+            monto_r = _row_monto(r)
+            iid = _row_id(r)
+            st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
+            cli = str(self._get_row_prop(r, ['Cliente', 'cliente', 'Nombre']) or '').strip()
+            obs = str(self._get_row_prop(r, ['Observaciones', 'observaciones']) or '').strip()
+
+            chained_parts = self._split_chained_medio_parts(medio_str)
+            tagged_parts = []
+            untagged_parts = []
+            for p in chained_parts:
+                m_p = re.match(r'^\[Recibo\s+(REC-[^\]]+)\]\s*(.*)$', p, re.IGNORECASE)
+                if m_p:
+                    tagged_parts.append((m_p.group(1).strip(), p))
+                else:
+                    untagged_parts.append(p)
+
+            if tagged_parts:
+                # Bucket each tagged payment event under its OWN REC-... ID so chained partial payments
+                # (e.g. REC-000001 Cobranza Múltiple + REC-000002 Cobrar Saldo) stay cleanly separated!
+                for part_rec_id, part_str in tagged_parts:
+                    part_monto = self._extract_imputado_for_recibo(r, part_rec_id) if len(chained_parts) > 1 else monto_r
+                    _add_to_bucket(part_rec_id, {
+                        'row': r,
+                        'iid': iid,
+                        'monto': part_monto,
+                        'medio': part_str,
+                        'has_batch_tag': True,
+                        'cliente': cli,
+                        'estado': st,
+                        'observaciones': obs,
+                    })
+                for up in untagged_parts:
+                    entries.append({
+                        'recibo_id': '',
+                        'is_batch': False,
+                        'monto': monto_r,
+                        'medio': up,
+                        'cliente': cli,
+                        'estado': st,
+                        'observaciones': obs,
+                        'rows': [r],
+                        'ingreso_ids': [iid] if iid else [],
+                    })
+                continue
+
+            if not rec_id_row:
+                entries.append({
+                    'recibo_id': '',
+                    'is_batch': False,
+                    'monto': monto_r,
+                    'medio': medio_str,
+                    'cliente': cli,
+                    'estado': st,
+                    'observaciones': obs,
+                    'rows': [r],
+                    'ingreso_ids': [iid] if iid else [],
+                })
+                continue
+
+            _add_to_bucket(rec_id_row, {
+                'row': r,
+                'iid': iid,
+                'monto': monto_r,
+                'medio': medio_str,
+                'has_batch_tag': has_batch_tag_row,
+                'cliente': cli,
+                'estado': st,
+                'observaciones': obs,
+            })
+
+        def _extract_batch_and_extras(item, target_rec_id):
+            """Splits chained ' + ' parts into (batch_part_for_rec, extra_parts_list)."""
+            parts = self._split_chained_medio_parts(item['medio'])
+            if not parts:
+                return '', []
+            tag_pat = re.compile(rf'^\[Recibo\s+{re.escape(target_rec_id)}\]\s*', re.IGNORECASE)
+            batch_parts = []
+            extras = []
+            for p in parts:
+                if tag_pat.search(p):
+                    batch_parts.append(tag_pat.sub('', p).strip())
+                else:
+                    extras.append(p)
+            if batch_parts:
+                return batch_parts[-1], extras
+            return self._strip_recibo_prefix(item['medio']), []
+
+        for rec_id in rec_order:
+            group = rec_buckets[rec_id]
+            if len(group) == 1:
+                it = group[0]
+                entries.append({
+                    'recibo_id': rec_id,
+                    'is_batch': it['has_batch_tag'],
+                    'monto': it['monto'],
+                    'medio': it['medio'],
+                    'cliente': it['cliente'],
+                    'estado': it['estado'],
+                    'observaciones': it['observaciones'],
+                    'rows': [it['row']],
+                    'ingreso_ids': [it['iid']] if it['iid'] else [],
+                })
+                continue
+
+            # Multiple rows share the same REC-...
+            batch_tagged_count = sum(1 for it in group if it['has_batch_tag'])
+            extracted = []
+            for it in group:
+                b_part, extra_parts = _extract_batch_and_extras(it, rec_id)
+                extracted.append((it, b_part, extra_parts))
+
+            non_empty_bases = []
+            for _, b_part, _ in extracted:
+                if b_part and b_part not in non_empty_bases:
+                    non_empty_bases.append(b_part)
+
+            total_group_monto = sum(it['monto'] for it in group)
+            group_iids = [it['iid'] for it in group if it['iid']]
+            group_obs = " | ".join(it['observaciones'] for it in group if it['observaciones'])
+
+            # Case 1: Consistent breakdown across all rows (including verifiable chained extras via ' + ')
+            if len(non_empty_bases) <= 1:
+                canonical_base = non_empty_bases[0] if non_empty_bases else ''
+                entries.append({
+                    'recibo_id': rec_id,
+                    'is_batch': True,
+                    'monto': total_group_monto,
+                    'medio': f"[Recibo {rec_id}] {canonical_base}" if canonical_base else '',
+                    'cliente': group[0]['cliente'],
+                    'estado': group[0]['estado'],
+                    'observaciones': group_obs,
+                    'rows': [it['row'] for it in group],
+                    'ingreso_ids': group_iids,
+                })
+                # Emit any verifiable extra partial payment parts chained via ' + ' on individual rows
+                for it, _, extra_parts in extracted:
+                    for ep in extra_parts:
+                        entries.append({
+                            'recibo_id': '',
+                            'is_batch': False,
+                            'monto': it['monto'],
+                            'medio': ep,
+                            'cliente': it['cliente'],
+                            'estado': it['estado'],
+                            'observaciones': it['observaciones'],
+                            'rows': [it['row']],
+                            'ingreso_ids': [it['iid']] if it['iid'] else [],
+                        })
+                continue
+
+            # Case 2: Contradictory breakdowns on the same REC-...
+            # Subcase 2a: Not batch-tagged (e.g. legacy Excel REC- ID collision between single cobros)
+            if batch_tagged_count < 2:
+                info = {
+                    'recibo_id': rec_id,
+                    'tipo': 'colision_recibo_cobros_individuales',
+                    'ingresos': group_iids,
+                    'medios_distintos': non_empty_bases,
+                    'resolucion': 'procesados_individualmente',
+                }
+                ambiguous_recibos.append(info)
+                print(f"[Cobranza Ambigua] Colisión de {rec_id} entre cobros sin marca de lote ({group_iids}); se procesan individualmente.")
+                for it in group:
+                    entries.append({
+                        'recibo_id': rec_id,
+                        'is_batch': False,
+                        'monto': it['monto'],
+                        'medio': it['medio'],
+                        'cliente': it['cliente'],
+                        'estado': it['estado'],
+                        'observaciones': it['observaciones'],
+                        'rows': [it['row']],
+                        'ingreso_ids': [it['iid']] if it['iid'] else [],
+                    })
+                continue
+
+            # Subcase 2b: Multiple rows carry [Recibo REC-...] with contradictory breakdowns.
+            # Never silently pick row 0 — check verifiable sources (imputations + CC excedente + linked cheques).
+            if cc_rows is None:
+                try:
+                    _, cc_rows = self.get_sheet_data('CUENTAS_CORRIENTES')
+                except Exception:
+                    cc_rows = []
+            if chq_rows is None:
+                try:
+                    _, chq_rows = self.get_sheet_data('CHEQUES')
+                except Exception:
+                    chq_rows = []
+
+            excedente_cc = 0.0
+            for ccr in (cc_rows or []):
+                ref_cc = str(self._get_row_prop(ccr, ['Referencia ID', 'referencia_id', 'Referencia']) or '').strip()
+                t_cc = str(self._get_row_prop(ccr, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip().lower()
+                if ref_cc == rec_id and 'saldo a favor' in t_cc and 'aplicaci' not in t_cc:
+                    excedente_cc += self._to_float(self._get_row_prop(ccr, ['Haber', 'haber']))
+
+            linked_chq_sum = 0.0
+            has_linked_chq = False
+            for chqr in (chq_rows or []):
+                obs_chq = str(self._get_row_prop(chqr, ['Observaciones', 'observaciones']) or '')
+                if rec_id in obs_chq:
+                    has_linked_chq = True
+                    linked_chq_sum += self._to_float(self._get_row_prop(chqr, ['Monto', 'monto']))
+
+            expected_total = round(total_group_monto + excedente_cc, 2)
+            verified_candidates = []
+            for cand in non_empty_bases:
+                segs = self._parse_medio_segments(cand, fallback_total=0.0)
+                if not segs or not all(s['has_explicit_amount'] for s in segs):
+                    continue
+                cand_total = round(sum(s['amount'] for s in segs if not s['is_excedente']), 2)
+                cand_chq = round(sum(s['amount'] for s in segs if s['is_cheque']), 2)
+                total_ok = abs(cand_total - expected_total) <= 0.15
+                chq_ok = (not has_linked_chq) or (abs(cand_chq - linked_chq_sum) <= 0.15)
+                if total_ok and chq_ok:
+                    verified_candidates.append(cand)
+
+            if len(verified_candidates) == 1:
+                chosen = verified_candidates[0]
+                info = {
+                    'recibo_id': rec_id,
+                    'tipo': 'desglose_contradictorio',
+                    'ingresos': group_iids,
+                    'medios_distintos': non_empty_bases,
+                    'resolucion': 'resuelto_por_fuente_verificable',
+                    'desglose_verificado': chosen,
+                    'total_esperado': expected_total,
+                }
+                ambiguous_recibos.append(info)
+                print(f"[Cobranza Ambigua] {rec_id} tenía desgloses contradictorios ({group_iids}); resuelto por fuente verificable (total esperado ${expected_total:,.2f}).")
+                entries.append({
+                    'recibo_id': rec_id,
+                    'is_batch': True,
+                    'monto': total_group_monto,
+                    'medio': f"[Recibo {rec_id}] {chosen}",
+                    'cliente': group[0]['cliente'],
+                    'estado': group[0]['estado'],
+                    'observaciones': group_obs,
+                    'rows': [it['row'] for it in group],
+                    'ingreso_ids': group_iids,
+                    'ambiguous': True,
+                    'ambiguous_info': info,
+                })
+            else:
+                info = {
+                    'recibo_id': rec_id,
+                    'tipo': 'desglose_contradictorio',
+                    'ingresos': group_iids,
+                    'medios_distintos': non_empty_bases,
+                    'resolucion': 'ambiguo_sin_resolucion_automatica',
+                    'total_esperado': expected_total,
+                }
+                ambiguous_recibos.append(info)
+                print(f"[Cobranza Ambigua] {rec_id} tiene desgloses contradictorios sin resolución verificable ({group_iids}): {non_empty_bases}")
+                # Do NOT silently pick the first row; omit from automatic attribution until manually resolved.
+
+        return entries, ambiguous_recibos
+
+    def registrar_cobro_ingreso(self, i_id, cdata):
+        """Registers payment for an invoice in INGRESOS atomically in Supabase."""
+        i_id_clean = str(i_id or '').strip()
+        fecha_cobro = sanitize_date_str(cdata.get('fecha_cobro'))
+
         m_transf = self._to_float(cdata.get('monto_transferencia'))
         m_echeq = self._to_float(cdata.get('monto_echeq'))
         m_cheque = self._to_float(cdata.get('monto_cheque'))
@@ -2225,7 +1696,6 @@ class DataManager:
         m_retenciones = m_ret_ganancias + m_ret_iva
         m_saldo_favor = self._to_float(cdata.get('monto_saldo_favor'))
 
-        # Normalize cheques list (support multiple cheques / e-cheqs)
         cheques_raw = cdata.get('cheques')
         processed_cheques_input = []
         if isinstance(cheques_raw, list) and len(cheques_raw) > 0:
@@ -2233,41 +1703,33 @@ class DataManager:
                 m = self._to_float(ch.get('monto'))
                 if m > 0:
                     t = str(ch.get('tipo') or 'Cheque Físico').strip()
-                    if 'e-cheq' in t.lower() or 'echeq' in t.lower():
-                        t = 'E-Cheq'
-                    else:
-                        t = 'Cheque Físico'
+                    t = 'E-Cheq' if ('e-cheq' in t.lower() or 'echeq' in t.lower()) else 'Cheque Físico'
                     processed_cheques_input.append({
-                        'tipo': t,
-                        'monto': m,
+                        'tipo': t, 'monto': m,
                         'nro': str(ch.get('nro') or ch.get('nro_cheque') or '').strip(),
                         'banco': str(ch.get('banco') or ch.get('banco_cheque') or 'A completar').strip(),
-                        'fecha_venc': str(ch.get('fecha_venc') or ch.get('vencimiento') or fecha_cobro).strip()
+                        'fecha_venc': sanitize_date_str(ch.get('fecha_venc') or ch.get('vencimiento') or fecha_cobro)
                     })
         else:
-            # Legacy fallback: single cheque / e-cheq
             if m_cheque > 0:
                 processed_cheques_input.append({
-                    'tipo': 'Cheque Físico',
-                    'monto': m_cheque,
+                    'tipo': 'Cheque Físico', 'monto': m_cheque,
                     'nro': str(cdata.get('nro_cheque') or '').strip(),
                     'banco': str(cdata.get('banco_cheque') or cdata.get('banco') or 'A completar').strip(),
-                    'fecha_venc': str(cdata.get('fecha_venc_cheque') or cdata.get('vencimiento') or fecha_cobro).strip()
+                    'fecha_venc': sanitize_date_str(cdata.get('fecha_venc_cheque') or cdata.get('vencimiento') or fecha_cobro)
                 })
             if m_echeq > 0:
                 processed_cheques_input.append({
-                    'tipo': 'E-Cheq',
-                    'monto': m_echeq,
+                    'tipo': 'E-Cheq', 'monto': m_echeq,
                     'nro': str(cdata.get('nro_echeq') or cdata.get('nro_cheque') or '').strip(),
                     'banco': str(cdata.get('banco_echeq') or cdata.get('banco') or 'A completar').strip(),
-                    'fecha_venc': str(cdata.get('fecha_venc_echeq') or cdata.get('vencimiento') or fecha_cobro).strip()
+                    'fecha_venc': sanitize_date_str(cdata.get('fecha_venc_echeq') or cdata.get('vencimiento') or fecha_cobro)
                 })
 
         total_cheques = sum(ch['monto'] for ch in processed_cheques_input)
         total_dinero_nuevo = m_transf + m_efectivo + m_tarjeta + total_cheques + m_retenciones
         total_cobrado_ingresado = total_dinero_nuevo + m_saldo_favor
-        
-        # Build description of combined payment methods
+
         medios_list = []
         if m_saldo_favor > 0: medios_list.append(f"Saldo a Favor C/C: ${m_saldo_favor:,.2f}")
         if m_transf > 0: medios_list.append(f"Transferencia: ${m_transf:,.2f}")
@@ -2276,433 +1738,233 @@ class DataManager:
         if m_ret_ganancias > 0: medios_list.append(f"Retención Ganancias: ${m_ret_ganancias:,.2f}")
         if m_ret_iva > 0: medios_list.append(f"Retención IVA: ${m_ret_iva:,.2f}")
         for ch in processed_cheques_input:
-            ch_tipo = ch['tipo']
-            ch_monto = ch['monto']
-            ch_nro = ch['nro']
-            ch_banco = ch['banco']
             detalles = []
-            if ch_nro: detalles.append(f"N° {ch_nro}")
-            if ch_banco and ch_banco != 'A completar': detalles.append(ch_banco)
+            if ch['nro']: detalles.append(f"N° {ch['nro']}")
+            if ch['banco'] and ch['banco'] != 'A completar': detalles.append(ch['banco'])
             det_str = f" ({', '.join(detalles)})" if detalles else ""
-            medios_list.append(f"{ch_tipo}{det_str}: ${ch_monto:,.2f}")
-        
+            medios_list.append(f"{ch['tipo']}{det_str}: ${ch['monto']:,.2f}")
+
         medio_str = " | ".join(medios_list) if medios_list else cdata.get('medio_cobro', 'Transferencia')
         cuenta_dest = cdata.get('cuenta_destino') or cdata.get('cuenta_tesoreria') or ''
         if cuenta_dest and (m_transf > 0 or total_cheques > 0 or m_efectivo > 0 or m_tarjeta > 0):
             medio_str = f"{medio_str} - {cuenta_dest}" if cuenta_dest.lower() not in medio_str.lower() else medio_str
-        
-        # Fetch current record values from Supabase or Excel
-        total_factura = 0.0
-        prev_cobrado = 0.0
-        prev_estado = ''
-        prev_medio = ''
-        obs_current = ''
-        existing_rec = ''
 
-        cliente_actual = ''
-        cuit_actual = ''
+        def _tx(conn):
+            s_row = conn.execute(
+                text("SELECT cliente, cuit_cuil, total, importe_cobrado, estado_cobro, medio_cobro, observaciones, id_acuerdo FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
+                {'iid': i_id_clean}
+            ).mappings().fetchone()
+            if not s_row:
+                return {"status": "error", "message": f"Factura / Ingreso {i_id_clean} no encontrado."}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    s_row = conn.execute(text("SELECT cliente, cuit_cuil, total, importe_cobrado, estado_cobro, medio_cobro, observaciones, id_acuerdo FROM ingresos WHERE id_ingreso = :iid"), {'iid': i_id_clean}).fetchone()
-                    if s_row:
-                        sm = dict(s_row._mapping)
-                        cliente_actual = str(sm.get('cliente') or '').strip()
-                        cuit_actual = str(sm.get('cuit_cuil') or '').strip()
-                        total_factura = float(sm.get('total') or 0.0)
-                        prev_cobrado = float(sm.get('importe_cobrado') or 0.0)
-                        prev_estado = str(sm.get('estado_cobro') or '').strip()
-                        prev_medio = str(sm.get('medio_cobro') or '').strip()
-                        obs_current = str(sm.get('observaciones') or '').strip()
-                        existing_rec = str(sm.get('id_acuerdo') or '').strip()
-            except Exception as e:
-                print(f"[registrar_cobro_ingreso Supabase fetch error] {e}")
+            cliente_actual = str(s_row.get('cliente') or '').strip()
+            cuit_actual = str(s_row.get('cuit_cuil') or '').strip()
+            total_factura = float(s_row.get('total') or 0.0)
+            prev_cobrado = float(s_row.get('importe_cobrado') or 0.0)
+            prev_estado = str(s_row.get('estado_cobro') or '').strip()
+            prev_medio = str(s_row.get('medio_cobro') or '').strip()
+            obs_current = str(s_row.get('observaciones') or '').strip()
+            existing_rec = str(s_row.get('id_acuerdo') or '').strip()
 
-        if not total_factura and target_row:
-            cliente_actual = cliente_actual or str(ws_i.cell(target_row, 6).value or '').strip()
-            cuit_actual = cuit_actual or str(ws_i.cell(target_row, 7).value or '').strip()
-            total_factura = self._to_float(ws_i.cell(target_row, 16).value)
-            prev_cobrado = self._to_float(ws_i.cell(target_row, 18).value)
-            prev_estado = str(ws_i.cell(target_row, 17).value or '').strip()
-            prev_medio = str(ws_i.cell(target_row, 20).value or '').strip()
-            obs_current = str(ws_i.cell(target_row, 28).value or '').strip()
-            existing_rec = str(ws_i.cell(target_row, 22).value or '').strip()
+            cliente_final = str(cdata.get('cliente') or cliente_actual).strip()
+            cuit_final = str(cdata.get('cuit') or cuit_actual).strip()
 
-        cliente_final = str(cdata.get('cliente') or cliente_actual).strip()
-        cuit_final = str(cdata.get('cuit') or cuit_actual).strip()
+            tot_adelantos = 0.0
+            if 'Señas/Adelantos cobrados previamente:' in obs_current:
+                match = re.search(r'Señas\/Adelantos cobrados previamente:\s*\$?([\d\.,]+)', obs_current)
+                if match:
+                    tot_adelantos = self._to_float(match.group(1))
 
-        tot_adelantos = 0.0
-        if 'Señas/Adelantos cobrados previamente:' in obs_current:
-            match = re.search(r'Señas\/Adelantos cobrados previamente:\s*\$?([\d\.,]+)', obs_current)
-            if match:
-                raw_str = match.group(1).strip()
-                if ',' in raw_str and '.' in raw_str:
-                    if raw_str.rfind('.') > raw_str.rfind(','):
-                        raw_str = raw_str.replace(',', '')
-                    else:
-                        raw_str = raw_str.replace('.', '').replace(',', '.')
-                elif ',' in raw_str:
-                    raw_str = raw_str.replace(',', '.')
-                try:
-                    tot_adelantos = float(raw_str)
-                except Exception:
-                    tot_adelantos = 0.0
-
-        if 'parcial' in prev_estado.lower() and total_cobrado_ingresado > 0:
-            # If prev_cobrado already contains this amount or adding would overshoot total_factura, do not double-add
-            if abs(total_dinero_nuevo - prev_cobrado) < 0.01 or (prev_cobrado + total_dinero_nuevo > total_factura + 0.01):
-                importe_final = total_dinero_nuevo
+            if 'parcial' in prev_estado.lower() and total_cobrado_ingresado > 0:
+                if abs(total_dinero_nuevo - prev_cobrado) < 0.01 or (prev_cobrado + total_dinero_nuevo > total_factura + 0.01):
+                    importe_final = total_dinero_nuevo
+                else:
+                    importe_final = prev_cobrado + total_dinero_nuevo
             else:
-                importe_final = prev_cobrado + total_dinero_nuevo
-        else:
-            importe_final = total_dinero_nuevo if total_cobrado_ingresado > 0 else self._to_float(cdata.get('importe_cobrado'), total_factura)
+                importe_final = total_dinero_nuevo if total_cobrado_ingresado > 0 else self._to_float(cdata.get('importe_cobrado'), total_factura)
 
-        total_cobrado_acumulado = importe_final + m_saldo_favor + tot_adelantos
-        if total_factura > 0 and total_cobrado_acumulado > total_factura:
-            total_cobrado_acumulado = total_factura
-        saldo = max(0.0, total_factura - total_cobrado_acumulado)
+            total_cobrado_acumulado = importe_final + m_saldo_favor + tot_adelantos
+            if total_factura > 0 and total_cobrado_acumulado > total_factura:
+                total_cobrado_acumulado = total_factura
+            saldo = max(0.0, total_factura - total_cobrado_acumulado)
 
-        if prev_medio and 'parcial' in prev_estado.lower() and medio_str not in prev_medio:
-            combined_medio = f"{prev_medio} + {medio_str}"
-        else:
-            combined_medio = medio_str
+            # Cada evento de cobro genera un REC-... propio para preservar recibos anteriores intactos
+            recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
+            tagged_medio = f"[Recibo {recibo_id}] {medio_str}"
 
-        # Recibo ID resolution
-        recibo_id = existing_rec if existing_rec and existing_rec.startswith('REC-') else None
-        if not recibo_id:
-            if self.supabase_service and self.supabase_service.is_connected():
-                recibo_id = self.supabase_service.get_next_id('ingresos', 'REC', 'id_acuerdo')
-            elif target_row:
-                recibo_id = f"REC-{target_row - 4:06d}"
+            if prev_medio and 'parcial' in prev_estado.lower():
+                prev_medio_tagged = prev_medio
+                if existing_rec and existing_rec.startswith('REC-') and not re.search(r'\[Recibo\s+REC-', prev_medio_tagged, re.IGNORECASE):
+                    prev_medio_tagged = f"[Recibo {existing_rec}] {prev_medio_tagged}"
+                combined_medio = f"{prev_medio_tagged} + {tagged_medio}"
             else:
-                recibo_id = f"REC-{datetime.now().strftime('%f')[:6]}"
+                combined_medio = tagged_medio
 
-        nuevo_estado = 'COBRADO' if saldo <= 0.01 else 'Cobrado Parcial'
-        new_obs = obs_current
-        if cdata.get('observaciones'):
-            cobro_note = f"Cobro: {cdata['observaciones']}".strip()
-            if cobro_note not in new_obs:
-                new_obs = f"{new_obs} | {cobro_note}".strip(' |')
+            monto_este_cobro = round(
+                min(total_cobrado_ingresado, max(0.0, total_factura - prev_cobrado))
+                if (total_cobrado_ingresado > 0 and total_factura > 0)
+                else (total_cobrado_ingresado if total_cobrado_ingresado > 0 else max(0.0, total_cobrado_acumulado - prev_cobrado)),
+                2
+            )
 
-        created_cheques = []
-        cc_mov_id = None
+            nuevo_estado = 'COBRADO' if saldo <= 0.01 else 'Cobrado Parcial'
+            new_obs = obs_current
+            cobro_imp_note = f"[Cobro {recibo_id}: Imputado ${monto_este_cobro:,.2f} | Fecha: {fecha_cobro}]"
+            if cobro_imp_note not in new_obs:
+                new_obs = f"{new_obs} | {cobro_imp_note}".strip(' |')
+            if cdata.get('observaciones'):
+                cobro_note = f"Cobro: {cdata['observaciones']}".strip()
+                if cobro_note not in new_obs:
+                    new_obs = f"{new_obs} | {cobro_note}".strip(' |')
 
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE ingresos SET
-                            importe_cobrado = :imp_cobrado,
-                            fecha_cobro = CAST(:fecha_cobro AS date),
-                            medio_cobro = :medio_cobro,
-                            saldo = :saldo,
-                            estado_cobro = :estado_cobro,
-                            id_acuerdo = :recibo_id,
-                            observaciones = :observaciones,
-                            updated_at = NOW()
-                        WHERE id_ingreso = :iid;
-                    """), {
-                        'iid': i_id_clean,
-                        'imp_cobrado': total_cobrado_acumulado,
-                        'fecha_cobro': fecha_cobro,
-                        'medio_cobro': combined_medio,
-                        'saldo': saldo,
-                        'estado_cobro': nuevo_estado,
-                        'recibo_id': recibo_id,
-                        'observaciones': new_obs
-                    })
+            conn.execute(text("""
+                UPDATE ingresos SET
+                    importe_cobrado = :imp_cobrado,
+                    fecha_cobro = CAST(:fecha_cobro AS date),
+                    medio_cobro = :medio_cobro,
+                    saldo = :saldo,
+                    estado_cobro = :estado_cobro,
+                    id_acuerdo = :recibo_id,
+                    observaciones = :observaciones,
+                    updated_at = NOW()
+                WHERE id_ingreso = :iid
+            """), {
+                'iid': i_id_clean, 'imp_cobrado': total_cobrado_acumulado, 'fecha_cobro': fecha_cobro,
+                'medio_cobro': combined_medio, 'saldo': saldo, 'estado_cobro': nuevo_estado,
+                'recibo_id': recibo_id, 'observaciones': new_obs
+            })
 
-                    # If Saldo a Favor applied, deduct/debit from cuentas_corrientes in Supabase
-                    if m_saldo_favor > 0 and cliente_final:
-                        cc_mov_id = self.supabase_service.get_next_id('cuentas_corrientes', 'CC', 'id_movimiento')
-                        conn.execute(text("""
-                            INSERT INTO cuentas_corrientes (
-                                id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
-                                tipo_comprobante, referencia_id, concepto, debe, haber,
-                                observaciones, created_at
-                            ) VALUES (
-                                :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
-                                'Aplicación Saldo a Favor', :iid, :concepto, :monto, 0.0,
-                                :obs, NOW()
-                            )
-                        """), {
-                            'cc_id': cc_mov_id,
-                            'fecha': fecha_cobro,
-                            'cliente': cliente_final,
-                            'cuit': cuit_final or None,
-                            'iid': i_id_clean,
-                            'concepto': f"Imputación de Saldo a Favor a Cobro de Factura {i_id_clean}",
-                            'monto': m_saldo_favor,
-                            'obs': f"Cancelación de saldo de Factura {i_id_clean} aplicando Saldo a Favor de C/C"
-                        })
-
-                    # Insert each cheque into cheques table in Supabase
-                    base_chq_id = self.supabase_service.get_next_id('cheques', 'CHQ', 'id_cheque')
-                    try:
-                        next_chq_num = int(base_chq_id.split('-')[-1])
-                    except Exception:
-                        next_chq_num = 1
-
-                    for ch in processed_cheques_input:
-                        ch_tipo = ch['tipo']
-                        ch_monto = ch['monto']
-                        ch_nro = ch['nro']
-                        ch_banco = ch['banco']
-                        ch_venc = ch['fecha_venc']
-                        cuit_chq = cdata.get('cuit_emisor_cheque') or cuit_final or None
-
-                        if ch_nro and ch_banco:
-                            chk_dup = conn.execute(text("""
-                                SELECT id_cheque FROM cheques 
-                                WHERE id_ingreso_origen = :iid AND nro_cheque = :nro AND banco = :banco AND monto = :monto
-                                LIMIT 1
-                            """), {'iid': i_id_clean, 'nro': ch_nro, 'banco': ch_banco, 'monto': ch_monto}).fetchone()
-                            if chk_dup:
-                                continue
-
-                        cid = f"CHQ-{next_chq_num:06d}"
-                        next_chq_num += 1
-
-                        conn.execute(text("""
-                            INSERT INTO cheques (
-                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
-                                cuit_emisor, banco, nro_cheque, fecha_cobro,
-                                endosado_tenedor, estado, id_ingreso_origen, observaciones,
-                                created_at, updated_at
-                            ) VALUES (
-                                :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
-                                :cuit, :banco, :nro, CAST(NULLIF(:venc, '') AS date),
-                                'ECONCATIVO S.A.S.', 'Disponible', :iid, :obs,
-                                NOW(), NOW()
-                            ) ON CONFLICT (id_cheque) DO NOTHING;
-                        """), {
-                            'cid': cid,
-                            'fecha': fecha_cobro,
-                            'tipo': ch_tipo,
-                            'monto': ch_monto,
-                            'cliente': cliente_final,
-                            'cuit': cuit_chq,
-                            'banco': ch_banco,
-                            'nro': ch_nro,
-                            'venc': ch_venc,
-                            'iid': i_id_clean,
-                            'obs': f"Cobro de Ingreso {i_id_clean} - {cliente_final}"
-                        })
-                        created_cheques.append({
-                            'cid': cid,
-                            'fecha': fecha_cobro,
-                            'tipo': ch_tipo,
-                            'monto': ch_monto,
-                            'cliente': cliente_final,
-                            'cuit': cuit_chq,
-                            'banco': ch_banco,
-                            'nro': ch_nro,
-                            'venc': ch_venc,
-                            'iid': i_id_clean
-                        })
-            except Exception as e:
-                print(f"[registrar_cobro_ingreso Supabase Error] {e}")
-                raise e
-        else:
-            for ch in processed_cheques_input:
-                created_cheques.append({
-                    'cid': None,
-                    'fecha': fecha_cobro,
-                    'tipo': ch['tipo'],
-                    'monto': ch['monto'],
-                    'cliente': cliente_final,
-                    'cuit': cuit_final or None,
-                    'banco': ch['banco'],
-                    'nro': ch['nro'],
-                    'venc': ch['fecha_venc'],
-                    'iid': i_id_clean
+            if m_saldo_favor > 0 and cliente_final:
+                cc_mov_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
+                conn.execute(text("""
+                    INSERT INTO cuentas_corrientes (
+                        id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
+                        tipo_comprobante, referencia_id, concepto, debe, haber,
+                        observaciones, created_at
+                    ) VALUES (
+                        :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
+                        'Aplicación Saldo a Favor', :iid, :concepto, :monto, 0.0,
+                        :obs, NOW()
+                    )
+                """), {
+                    'cc_id': cc_mov_id, 'fecha': fecha_cobro, 'cliente': cliente_final,
+                    'cuit': cuit_final or None, 'iid': i_id_clean,
+                    'concepto': f"Imputación de Saldo a Favor a Cobro de Factura {i_id_clean}",
+                    'monto': m_saldo_favor,
+                    'obs': f"Cancelación de saldo de Factura {i_id_clean} aplicando Saldo a Favor de C/C"
                 })
 
-        # 2. Mirror to Excel gracefully
-        try:
-            ws_c = self._ensure_cheques_sheet(wb)
-            base_chq_excel = self._get_next_cheque_id(ws_c)
-            try:
-                next_excel_num = int(base_chq_excel.split('-')[-1])
-            except Exception:
-                next_excel_num = 1
+            created_chq_ids = []
+            for ch in processed_cheques_input:
+                cuit_chq = cdata.get('cuit_emisor_cheque') or cuit_final or None
+                if ch['nro'] and ch['banco']:
+                    chk_dup = conn.execute(text("""
+                        SELECT id_cheque FROM cheques
+                        WHERE id_ingreso_origen = :iid AND nro_cheque = :nro AND banco = :banco AND monto = :monto
+                        LIMIT 1
+                    """), {'iid': i_id_clean, 'nro': ch['nro'], 'banco': ch['banco'], 'monto': ch['monto']}).fetchone()
+                    if chk_dup:
+                        continue
 
-            for ch in created_cheques:
-                cid = ch.get('cid')
-                if not cid:
-                    cid = f"CHQ-{next_excel_num:06d}"
-                    next_excel_num += 1
-                    ch['cid'] = cid
-                ws_c.append([
-                    cid, ch['fecha'], ch['tipo'], ch['monto'], ch['cliente'], ch['cuit'] or '',
-                    ch['banco'], ch['nro'], ch['venc'], 'ECONCATIVO S.A.S.', 'Disponible',
-                    '', '', '', ch['iid'], f"Cobro de Ingreso {ch['iid']} - {ch['cliente']}"
-                ])
-            if m_saldo_favor > 0 and cliente_final:
-                ws_cc = self._ensure_cuentas_corrientes_sheet(wb)
-                if not cc_mov_id:
-                    cc_mov_id = self._get_next_entity_id(ws_cc, 'CC')
-                ws_cc.append([
-                    cc_mov_id, fecha_cobro, fecha_cobro, cliente_final, cuit_final or '',
-                    'Aplicación Saldo a Favor', i_id_clean,
-                    f"Imputación de Saldo a Favor a Cobro de Factura {i_id_clean}",
-                    m_saldo_favor, 0.0,
-                    f"Cancelación de saldo de Factura {i_id_clean} aplicando Saldo a Favor de C/C"
-                ])
-            if target_row:
-                ws_i.cell(target_row, 18, total_cobrado_acumulado)
-                ws_i.cell(target_row, 19, fecha_cobro)
-                ws_i.cell(target_row, 20, combined_medio)
-                ws_i.cell(target_row, 21, saldo)
-                ws_i.cell(target_row, 17, nuevo_estado)
-                ws_i.cell(target_row, 22, recibo_id)
-                ws_i.cell(target_row, 28, new_obs)
-            wb.save(self.excel_path)
-        except Exception as excel_err:
-            print(f"[registrar_cobro_ingreso Excel mirror warning] {excel_err}")
+                cid = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
+                conn.execute(text("""
+                    INSERT INTO cheques (
+                        id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
+                        cuit_emisor, banco, nro_cheque, fecha_cobro,
+                        endosado_tenedor, estado, id_ingreso_origen, observaciones,
+                        created_at, updated_at
+                    ) VALUES (
+                        :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
+                        :cuit, :banco, :nro, CAST(NULLIF(:venc, '') AS date),
+                        'ECONCATIVO S.A.S.', 'Disponible', :iid, :obs,
+                        NOW(), NOW()
+                    )
+                """), {
+                    'cid': cid, 'fecha': fecha_cobro, 'tipo': ch['tipo'], 'monto': ch['monto'],
+                    'cliente': cliente_final, 'cuit': cuit_chq, 'banco': ch['banco'], 'nro': ch['nro'],
+                    'venc': ch['fecha_venc'], 'iid': i_id_clean,
+                    'obs': f"Cobro de Ingreso {i_id_clean} - {cliente_final}"
+                })
+                created_chq_ids.append(cid)
 
-        self._invalidate_cache()
-        return {"status": "success", "id": i_id_clean, "recibo_id": recibo_id, "estado": nuevo_estado, "cobrado": importe_final}
+            return {
+                "status": "success",
+                "id": i_id_clean,
+                "recibo_id": recibo_id,
+                "estado": nuevo_estado,
+                "cobrado": importe_final,
+                "cheques_ids": created_chq_ids
+            }
+
+        return self._run_tx("registrar_cobro_ingreso", _tx)
 
     def get_clientes_con_facturas_pendientes(self):
-        """Returns list of clients that have at least one unpaid or partially paid invoice with positive pending balance."""
+        """Returns list of clients with unpaid or partially paid invoices (100% Supabase)."""
         clientes = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    rows = conn.execute(text("""
-                        SELECT cliente,
-                               COUNT(*) as cant_facturas,
-                               SUM(COALESCE(saldo, total - COALESCE(importe_cobrado, 0))) as total_deuda
-                        FROM ingresos
-                        WHERE (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
-                          AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
-                          AND cliente IS NOT NULL AND TRIM(cliente) != ''
-                          AND (tipo_comprobante IS NULL OR (
-                              LOWER(tipo_comprobante) NOT LIKE '%vuelto%' 
-                              AND LOWER(tipo_comprobante) NOT LIKE '%adelanto%'
-                              AND LOWER(tipo_comprobante) NOT LIKE '%seña%'
-                          ))
-                        GROUP BY cliente
-                        ORDER BY cliente ASC
-                    """)).mappings().fetchall()
-                    for r in rows:
-                        clientes.append({
-                            'cliente': r['cliente'],
-                            'cant_facturas': int(r['cant_facturas'] or 0),
-                            'total_deuda': float(r['total_deuda'] or 0.0)
-                        })
-                    return clientes
-            except Exception as e:
-                print(f"[get_clientes_con_facturas_pendientes Supabase Error] {e}")
-
-        from collections import defaultdict
-        wb = self.load_wb(data_only=True)
-        if 'INGRESOS' in wb.sheetnames:
-            ws = wb['INGRESOS']
-            _, rows = self._read_sheet_rows(ws, start_row=5)
-            grouped = defaultdict(lambda: {'cant': 0, 'deuda': 0.0})
+        with self._read_conn() as conn:
+            rows = conn.execute(text("""
+                SELECT TRIM(cliente) as cliente,
+                       COUNT(*) as cant_facturas,
+                       SUM(COALESCE(saldo, total - COALESCE(importe_cobrado, 0))) as total_deuda
+                FROM ingresos
+                WHERE (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
+                  AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
+                  AND cliente IS NOT NULL AND TRIM(cliente) != ''
+                  AND (tipo_comprobante IS NULL OR (
+                      LOWER(tipo_comprobante) NOT LIKE '%vuelto%'
+                      AND LOWER(tipo_comprobante) NOT LIKE '%adelanto%'
+                      AND LOWER(tipo_comprobante) NOT LIKE '%seña%'
+                  ))
+                GROUP BY TRIM(cliente)
+                ORDER BY TRIM(cliente) ASC
+            """)).mappings().fetchall()
             for r in rows:
-                cli = str(self._get_row_prop(r, ['Cliente', 'cliente']) or '').strip()
-                st = str(self._get_row_prop(r, ['Estado cobro', 'Estado']) or '').strip().upper()
-                tipo = str(self._get_row_prop(r, ['Tipo comprobante']) or '').strip().lower()
-                if cli and st not in ('COBRADO', 'ANULADO') and not any(k in tipo for k in ['vuelto', 'adelanto', 'seña']):
-                    tot = self._to_float(self._get_row_prop(r, ['Total', 'Importe total']))
-                    cob = self._to_float(self._get_row_prop(r, ['Importe cobrado']))
-                    raw_s = self._get_row_prop(r, ['Saldo'])
-                    saldo = self._to_float(raw_s) if raw_s is not None and str(raw_s).strip() != '' else max(0.0, tot - cob)
-                    if saldo > 0.01:
-                        grouped[cli]['cant'] += 1
-                        grouped[cli]['deuda'] += saldo
-            for cli in sorted(grouped.keys()):
                 clientes.append({
-                    'cliente': cli,
-                    'cant_facturas': grouped[cli]['cant'],
-                    'total_deuda': grouped[cli]['deuda']
+                    'cliente': r['cliente'],
+                    'cant_facturas': int(r['cant_facturas'] or 0),
+                    'total_deuda': float(r['total_deuda'] or 0.0)
                 })
         return clientes
 
     def get_facturas_pendientes_cliente(self, cliente_name):
-        """Returns all open/pending invoices for a given client."""
+        """Returns all open/pending invoices for a given client (100% Supabase)."""
         cli_clean = str(cliente_name or '').strip()
         if not cli_clean:
             return []
         facturas = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    rows = conn.execute(text("""
-                        SELECT id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca,
-                               cliente, cuit_cuil, actividad, total, importe_cobrado, saldo, estado_cobro, observaciones
-                        FROM ingresos
-                        WHERE LOWER(TRIM(cliente)) = LOWER(TRIM(:cli))
-                          AND (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
-                          AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
-                          AND (tipo_comprobante IS NULL OR (
-                              LOWER(tipo_comprobante) NOT LIKE '%vuelto%' 
-                              AND LOWER(tipo_comprobante) NOT LIKE '%adelanto%'
-                              AND LOWER(tipo_comprobante) NOT LIKE '%seña%'
-                          ))
-                        ORDER BY fecha_emision ASC, id_ingreso ASC
-                    """), {'cli': cli_clean}).mappings().fetchall()
-                    for r in rows:
-                        tot = float(r['total'] or 0.0)
-                        cob = float(r['importe_cobrado'] or 0.0)
-                        s = float(r['saldo']) if r['saldo'] is not None else max(0.0, tot - cob)
-                        facturas.append({
-                            'id_ingreso': r['id_ingreso'],
-                            'fecha_emision': str(r['fecha_emision'] or '-'),
-                            'tipo_comprobante': r['tipo_comprobante'] or 'Factura',
-                            'nro_factura_arca': r['nro_factura_arca'] or r['id_ingreso'],
-                            'cliente': r['cliente'],
-                            'cuit': r['cuit_cuil'] or '',
-                            'actividad': r['actividad'] or '',
-                            'total': tot,
-                            'importe_cobrado': cob,
-                            'saldo': s,
-                            'estado_cobro': r['estado_cobro'] or 'Pendiente de Cobro',
-                            'observaciones': r['observaciones'] or ''
-                        })
-                    return facturas
-            except Exception as e:
-                print(f"[get_facturas_pendientes_cliente Supabase Error] {e}")
-
-        wb = self.load_wb(data_only=True)
-        if 'INGRESOS' in wb.sheetnames:
-            ws = wb['INGRESOS']
-            _, rows = self._read_sheet_rows(ws, start_row=5)
+        with self._read_conn() as conn:
+            rows = conn.execute(text("""
+                SELECT id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca,
+                       cliente, cuit_cuil, actividad, total, importe_cobrado, saldo, estado_cobro, observaciones
+                FROM ingresos
+                WHERE LOWER(TRIM(cliente)) = LOWER(TRIM(:cli))
+                  AND (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
+                  AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
+                  AND (tipo_comprobante IS NULL OR (
+                      LOWER(tipo_comprobante) NOT LIKE '%vuelto%'
+                      AND LOWER(tipo_comprobante) NOT LIKE '%adelanto%'
+                      AND LOWER(tipo_comprobante) NOT LIKE '%seña%'
+                  ))
+                ORDER BY fecha_emision ASC, id_ingreso ASC
+            """), {'cli': cli_clean}).mappings().fetchall()
             for r in rows:
-                cli = str(self._get_row_prop(r, ['Cliente', 'cliente']) or '').strip()
-                if cli.lower() == cli_clean.lower():
-                    st = str(self._get_row_prop(r, ['Estado cobro', 'Estado']) or '').strip().upper()
-                    tipo = str(self._get_row_prop(r, ['Tipo comprobante']) or '').strip().lower()
-                    if st not in ('COBRADO', 'ANULADO') and not any(k in tipo for k in ['vuelto', 'adelanto', 'seña']):
-                        tot = self._to_float(self._get_row_prop(r, ['Total', 'Importe total']))
-                        cob = self._to_float(self._get_row_prop(r, ['Importe cobrado']))
-                        raw_s = self._get_row_prop(r, ['Saldo'])
-                        s = self._to_float(raw_s) if raw_s is not None and str(raw_s).strip() != '' else max(0.0, tot - cob)
-                        if s > 0.01:
-                            iid = str(self._get_row_prop(r, ['ID ingreso', 'ID']) or '').strip()
-                            facturas.append({
-                                'id_ingreso': iid,
-                                'fecha_emision': str(self._get_row_prop(r, ['Fecha emisión', 'Fecha']) or '-'),
-                                'tipo_comprobante': str(self._get_row_prop(r, ['Tipo comprobante']) or 'Factura'),
-                                'nro_factura_arca': str(self._get_row_prop(r, ['N° factura ARCA', 'Factura']) or iid),
-                                'cliente': cli,
-                                'cuit': str(self._get_row_prop(r, ['CUIT/CUIL', 'CUIT']) or ''),
-                                'actividad': str(self._get_row_prop(r, ['Actividad']) or ''),
-                                'total': tot,
-                                'importe_cobrado': cob,
-                                'saldo': s,
-                                'estado_cobro': st or 'Pendiente de Cobro',
-                                'observaciones': str(self._get_row_prop(r, ['Observaciones']) or '')
-                            })
+                tot = float(r['total'] or 0.0)
+                cob = float(r['importe_cobrado'] or 0.0)
+                s = float(r['saldo']) if r['saldo'] is not None else max(0.0, tot - cob)
+                facturas.append({
+                    'id_ingreso': r['id_ingreso'],
+                    'fecha_emision': str(r['fecha_emision'] or '-'),
+                    'tipo_comprobante': r['tipo_comprobante'] or 'Factura',
+                    'nro_factura_arca': r['nro_factura_arca'] or r['id_ingreso'],
+                    'cliente': r['cliente'],
+                    'cuit': r['cuit_cuil'] or '',
+                    'actividad': r['actividad'] or '',
+                    'total': tot,
+                    'importe_cobrado': cob,
+                    'saldo': s,
+                    'estado_cobro': r['estado_cobro'] or 'Pendiente de Cobro',
+                    'observaciones': r['observaciones'] or ''
+                })
         return facturas
 
     def registrar_cobranza_multiple(self, cdata):
@@ -2806,618 +2068,460 @@ class DataManager:
 
         desglose_medios_str = " | ".join(medios_list)
 
-        # Generate unique Recibo ID
-        if self.supabase_service and self.supabase_service.is_connected():
-            recibo_id = self.supabase_service.get_next_id('ingresos', 'REC', 'id_acuerdo')
-        else:
-            recibo_id = f"REC-{datetime.now().strftime('%f')[:6]}"
+        def _next_seq_from_values(vals, prefix):
+            max_num = 0
+            p_tag = f"{prefix}-"
+            for v in vals:
+                s = str(v or '').strip()
+                if s.upper().startswith(p_tag):
+                    last_part = s.split('-')[-1]
+                    if last_part.isdigit():
+                        num = int(last_part)
+                        if num > max_num:
+                            max_num = num
+            return max_num + 1
 
         user_obs = str(cdata.get('observaciones') or '').strip()
+        fecha_cobro_clean = sanitize_date_str(fecha_cobro)
 
-        # 1. Supabase Atomic Execution
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # A) Insert Cheques in table cheques
-                    first_iid = imputaciones_validas[0]['id_ingreso']
-                    for ch in processed_cheques:
-                        cid = self.supabase_service.get_next_id('cheques', 'CHQ', 'id_cheque')
-                        conn.execute(text("""
-                            INSERT INTO cheques (
-                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
-                                cuit_emisor, banco, nro_cheque, fecha_cobro, endosado_tenedor,
-                                estado, id_ingreso_origen, observaciones, created_at, updated_at
-                            ) VALUES (
-                                :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
-                                :cuit, :banco, :nro, CAST(:f_cobro AS date), 'ECONCATIVO S.A.S.',
-                                'Disponible', :iid, :obs, NOW(), NOW()
-                            ) ON CONFLICT (id_cheque) DO NOTHING;
-                        """), {
-                            'cid': cid,
-                            'fecha': fecha_cobro,
-                            'tipo': ch['tipo'],
-                            'monto': ch['monto'],
-                            'cliente': cliente_name,
-                            'cuit': cdata.get('cuit') or None,
-                            'banco': ch['banco'],
-                            'nro': ch['nro'],
-                            'f_cobro': ch['fecha_venc'],
-                            'iid': first_iid,
-                            'obs': f"Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas) - {cliente_name}"
-                        })
+        def _tx(conn):
+            recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
 
-                    # B) Update each invoice
-                    for imp in imputaciones_validas:
-                        iid = imp['id_ingreso']
-                        m_imp = imp['monto_imputar']
-                        row_curr = conn.execute(text("SELECT total, importe_cobrado, saldo, observaciones FROM ingresos WHERE id_ingreso = :iid"), {'iid': iid}).fetchone()
-                        if row_curr:
-                            curr_tot = float(row_curr[0] or 0.0)
-                            curr_cob = float(row_curr[1] or 0.0)
-                            new_cob = curr_cob + m_imp
-                            new_saldo = max(0.0, curr_tot - new_cob)
-                            new_est = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
-                            curr_obs = str(row_curr[3] or '')
-                            note_extra = f" | [Cobranza Múltiple {recibo_id}: Imputado ${m_imp:,.2f}]"
-                            if user_obs: note_extra += f" Obs: {user_obs}"
-                            new_obs_row = f"{curr_obs}{note_extra}".strip(' |')
+            target_rows = {}
+            for imp in imputaciones_validas:
+                iid = imp['id_ingreso']
+                row_curr = conn.execute(
+                    text("SELECT total, importe_cobrado, saldo, observaciones, medio_cobro FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
+                    {'iid': iid}
+                ).fetchone()
+                if not row_curr:
+                    return {"status": "error", "message": f"Factura {iid} no encontrada en ingresos."}
+                target_rows[iid] = row_curr
 
-                            conn.execute(text("""
-                                UPDATE ingresos SET
-                                    importe_cobrado = :cob,
-                                    saldo = :saldo,
-                                    estado_cobro = :estado,
-                                    fecha_cobro = CAST(:f_cobro AS date),
-                                    medio_cobro = :medio,
-                                    id_acuerdo = :rec_id,
-                                    observaciones = :obs,
-                                    updated_at = NOW()
-                                WHERE id_ingreso = :iid
-                            """), {
-                                'iid': iid,
-                                'cob': new_cob,
-                                'saldo': new_saldo,
-                                'estado': new_est,
-                                'f_cobro': fecha_cobro,
-                                'medio': f"[Recibo {recibo_id}] {desglose_medios_str}",
-                                'rec_id': recibo_id,
-                                'obs': new_obs_row
-                            })
+            created_chq_ids = []
+            first_iid = imputaciones_validas[0]['id_ingreso']
+            for ch in processed_cheques:
+                cid = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
+                created_chq_ids.append(cid)
+                conn.execute(text("""
+                    INSERT INTO cheques (
+                        id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
+                        cuit_emisor, banco, nro_cheque, fecha_cobro, endosado_tenedor,
+                        estado, id_ingreso_origen, observaciones, created_at, updated_at
+                    ) VALUES (
+                        :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
+                        :cuit, :banco, :nro, CAST(:f_cobro AS date), 'ECONCATIVO S.A.S.',
+                        'Disponible', :iid, :obs, NOW(), NOW()
+                    )
+                """), {
+                    'cid': cid, 'fecha': fecha_cobro_clean, 'tipo': ch['tipo'], 'monto': ch['monto'],
+                    'cliente': cliente_name, 'cuit': cdata.get('cuit') or None, 'banco': ch['banco'],
+                    'nro': ch['nro'], 'f_cobro': sanitize_date_str(ch['fecha_venc']), 'iid': first_iid,
+                    'obs': f"Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas) - {cliente_name}"
+                })
 
-                    # C) Deduct applied Saldo a Favor if used (Debe)
-                    if m_saldo_favor > 0.01:
-                        cc_sf_id = self.supabase_service.get_next_id('cuentas_corrientes', 'CC', 'id_movimiento')
-                        conn.execute(text("""
-                            INSERT INTO cuentas_corrientes (
-                                id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
-                                tipo_comprobante, referencia_id, concepto, debe, haber,
-                                observaciones, created_at
-                            ) VALUES (
-                                :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
-                                'Aplicación Saldo a Favor', :ref_id, :concepto, :monto, 0.0,
-                                :obs, NOW()
-                            )
-                        """), {
-                            'cc_id': cc_sf_id,
-                            'fecha': fecha_cobro,
-                            'cliente': cliente_name,
-                            'cuit': cdata.get('cuit') or None,
-                            'ref_id': recibo_id,
-                            'concepto': f"Imputación de Saldo a Favor a Cobranza Múltiple {recibo_id}",
-                            'monto': m_saldo_favor,
-                            'obs': f"Cancelación de facturas aplicando Saldo a Favor preexistente en C/C vía Recibo {recibo_id}"
-                        })
+            batch_medio_tag = f"[Recibo {recibo_id}] {desglose_medios_str}"
+            for imp in imputaciones_validas:
+                iid = imp['id_ingreso']
+                m_imp = imp['monto_imputar']
+                row_curr = target_rows[iid]
+                curr_tot = float(row_curr[0] or 0.0)
+                curr_cob = float(row_curr[1] or 0.0)
+                new_cob = curr_cob + m_imp
+                new_saldo = max(0.0, curr_tot - new_cob)
+                new_est = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
+                curr_obs = str(row_curr[3] or '')
+                prev_medio = str(row_curr[4] or '').strip()
+                if curr_cob > 0.01 and prev_medio and batch_medio_tag not in prev_medio:
+                    new_medio_row = f"{prev_medio} + {batch_medio_tag}"
+                else:
+                    new_medio_row = batch_medio_tag
+                note_extra = f" | [Cobranza Múltiple {recibo_id}: Imputado ${m_imp:,.2f} | Fecha: {fecha_cobro_clean}]"
+                if user_obs:
+                    note_extra += f" Obs: {user_obs}"
+                new_obs_row = f"{curr_obs}{note_extra}".strip(' |')
 
-                    # D) Credit excess payment as Saldo a Favor for the client (Haber)
-                    if excedente_saldo_favor > 0.05:
-                        cc_exc_id = self.supabase_service.get_next_id('cuentas_corrientes', 'CC', 'id_movimiento')
-                        conn.execute(text("""
-                            INSERT INTO cuentas_corrientes (
-                                id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
-                                tipo_comprobante, referencia_id, concepto, debe, haber,
-                                observaciones, created_at
-                            ) VALUES (
-                                :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
-                                'Saldo a Favor', :ref_id, :concepto, 0.0, :monto,
-                                :obs, NOW()
-                            )
-                        """), {
-                            'cc_id': cc_exc_id,
-                            'fecha': fecha_cobro,
-                            'cliente': cliente_name,
-                            'cuit': cdata.get('cuit') or None,
-                            'ref_id': recibo_id,
-                            'concepto': f"Excedente Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas canceladas)",
-                            'monto': excedente_saldo_favor,
-                            'obs': f"Pago en exceso al saldo de facturas. Excedente acreditado en C/C a favor del cliente vía Recibo {recibo_id}."
-                        })
-            except Exception as e:
-                print(f"[registrar_cobranza_multiple Supabase Error] {e}")
-                return {"status": "error", "message": f"Error al procesar cobranza múltiple: {e}"}
+                conn.execute(text("""
+                    UPDATE ingresos SET
+                        importe_cobrado = :cob,
+                        saldo = :saldo,
+                        estado_cobro = :estado,
+                        fecha_cobro = CAST(:f_cobro AS date),
+                        medio_cobro = :medio,
+                        id_acuerdo = :rec_id,
+                        observaciones = :obs,
+                        updated_at = NOW()
+                    WHERE id_ingreso = :iid
+                """), {
+                    'iid': iid, 'cob': new_cob, 'saldo': new_saldo, 'estado': new_est,
+                    'f_cobro': fecha_cobro_clean, 'medio': new_medio_row,
+                    'rec_id': recibo_id, 'obs': new_obs_row
+                })
 
-        # 2. Mirror to Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            if processed_cheques and 'CHEQUES' in wb.sheetnames:
-                ws_c = self._ensure_cheques_sheet(wb)
-                for ch in processed_cheques:
-                    cid = f"CHQ-{datetime.now().strftime('%f')[:6]}"
-                    ws_c.append([
-                        cid, fecha_cobro, ch['tipo'], ch['monto'], cliente_name, cdata.get('cuit', ''),
-                        ch['banco'], ch['nro'], ch['fecha_venc'], 'ECONCATIVO S.A.S.', 'Disponible',
-                        '', '', '', imputaciones_validas[0]['id_ingreso'],
-                        f"Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas) - {cliente_name}"
-                    ])
+            if m_saldo_favor > 0.01:
+                cc_sf_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
+                conn.execute(text("""
+                    INSERT INTO cuentas_corrientes (
+                        id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
+                        tipo_comprobante, referencia_id, concepto, debe, haber,
+                        observaciones, created_at
+                    ) VALUES (
+                        :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
+                        'Aplicación Saldo a Favor', :ref_id, :concepto, :monto, 0.0,
+                        :obs, NOW()
+                    )
+                """), {
+                    'cc_id': cc_sf_id, 'fecha': fecha_cobro_clean, 'cliente': cliente_name,
+                    'cuit': cdata.get('cuit') or None, 'ref_id': recibo_id,
+                    'concepto': f"Imputación de Saldo a Favor a Cobranza Múltiple {recibo_id}",
+                    'monto': m_saldo_favor,
+                    'obs': f"Cancelación de facturas aplicando Saldo a Favor preexistente en C/C vía Recibo {recibo_id}"
+                })
 
-            if 'INGRESOS' in wb.sheetnames:
-                ws_i = wb['INGRESOS']
-                for imp in imputaciones_validas:
-                    iid = imp['id_ingreso']
-                    m_imp = imp['monto_imputar']
-                    for r in range(5, ws_i.max_row + 1):
-                        if str(ws_i.cell(r, 1).value or '').strip() == iid:
-                            tot_val = self._to_float(ws_i.cell(r, 16).value)
-                            cob_prev = self._to_float(ws_i.cell(r, 18).value)
-                            new_c = cob_prev + m_imp
-                            new_s = max(0.0, tot_val - new_c)
-                            new_st = 'COBRADO' if new_s <= 0.01 else 'Cobrado Parcial'
-                            ws_i.cell(r, 18, new_c)
-                            ws_i.cell(r, 19, fecha_cobro)
-                            ws_i.cell(r, 20, f"[Recibo {recibo_id}] {desglose_medios_str}")
-                            ws_i.cell(r, 21, new_s)
-                            ws_i.cell(r, 17, new_st)
-                            ws_i.cell(r, 22, recibo_id)
-                            break
+            if excedente_saldo_favor > 0.05:
+                cc_exc_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
+                conn.execute(text("""
+                    INSERT INTO cuentas_corrientes (
+                        id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
+                        tipo_comprobante, referencia_id, concepto, debe, haber,
+                        observaciones, created_at
+                    ) VALUES (
+                        :cc_id, CAST(:fecha AS date), CAST(:fecha AS date), :cliente, :cuit,
+                        'Saldo a Favor', :ref_id, :concepto, 0.0, :monto,
+                        :obs, NOW()
+                    )
+                """), {
+                    'cc_id': cc_exc_id, 'fecha': fecha_cobro_clean, 'cliente': cliente_name,
+                    'cuit': cdata.get('cuit') or None, 'ref_id': recibo_id,
+                    'concepto': f"Excedente Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas canceladas)",
+                    'monto': excedente_saldo_favor,
+                    'obs': f"Pago en exceso al saldo de facturas. Excedente acreditado en C/C a favor del cliente vía Recibo {recibo_id}."
+                })
 
-            if ('CUENTAS_CORRIENTES' in wb.sheetnames or 'CUENTAS CORRIENTES' in wb.sheetnames) and (m_saldo_favor > 0.01 or excedente_saldo_favor > 0.05):
-                ws_cc = self._ensure_cuentas_corrientes_sheet(wb)
-                if m_saldo_favor > 0.01:
-                    cc_sf_id = f"CC-{datetime.now().strftime('%f')[:6]}"
-                    ws_cc.append([
-                        cc_sf_id, fecha_cobro, fecha_cobro, cliente_name, cdata.get('cuit', ''),
-                        'Aplicación Saldo a Favor', recibo_id,
-                        f"Imputación de Saldo a Favor a Cobranza Múltiple {recibo_id}",
-                        m_saldo_favor, 0.0,
-                        f"Cancelación de facturas aplicando Saldo a Favor preexistente en C/C vía Recibo {recibo_id}"
-                    ])
-                if excedente_saldo_favor > 0.05:
-                    cc_exc_id = f"CC-{datetime.now().strftime('%f')[:6]}"
-                    ws_cc.append([
-                        cc_exc_id, fecha_cobro, fecha_cobro, cliente_name, cdata.get('cuit', ''),
-                        'Saldo a Favor', recibo_id,
-                        f"Excedente Cobranza Múltiple {recibo_id} ({len(imputaciones_validas)} facturas canceladas)",
-                        0.0, excedente_saldo_favor,
-                        f"Pago en exceso al saldo de facturas. Excedente acreditado en C/C a favor del cliente vía Recibo {recibo_id}."
-                    ])
+            return {
+                "status": "success",
+                "id": recibo_id,
+                "recibo_id": recibo_id,
+                "facturas_count": len(imputaciones_validas),
+                "total_cobrado": total_imputado_facturas,
+                "excedente_saldo_favor": excedente_saldo_favor,
+                "saldo_favor_aplicado": m_saldo_favor,
+                "cheques_ids": created_chq_ids,
+                "cliente": cliente_name
+            }
 
-            wb.save(self.excel_path)
-        except Exception as excel_err:
-            print(f"[registrar_cobranza_multiple Excel Mirror Warning] {excel_err}")
-
-        self._invalidate_cache()
-        return {
-            "status": "success",
-            "recibo_id": recibo_id,
-            "facturas_count": len(imputaciones_validas),
-            "total_cobrado": total_imputado_facturas,
-            "excedente_saldo_favor": excedente_saldo_favor,
-            "saldo_favor_aplicado": m_saldo_favor,
-            "cliente": cliente_name
-        }
+        return self._run_tx("registrar_cobranza_multiple", _tx)
 
     def delete_ingreso_factura(self, i_id, delete_viaje_cascade=False):
-        """
-        Deletes an invoice / income (ING-XXXXXX) and cascades/reverses all movements:
-        1. Checks related cheques (id_ingreso_origen = i_id):
-           - If any cheque is not in ('Disponible', 'DISPONIBLE', 'en cartera'), blocks deletion with informative message.
-           - Deletes cheques from Supabase and Excel sheet 'CHEQUES'.
-        2. Deletes applied customer credit from 'cuentas_corrientes' (referencia_id = i_id) in Supabase and Excel sheet 'CUENTAS CORRIENTES'.
-        3. Identifies associated viaje (viajes.id_ingreso_factura == i_id or from ingresos.observaciones regex 'VIA-\\d+'):
-           - If delete_viaje_cascade is False (default):
-             Resets viaje to 'Pendiente' (estado_facturacion = 'Pendiente', id_ingreso_factura = NULL) in Supabase and Excel.
-           - If delete_viaje_cascade is True:
-             Deletes the associated viaje (and associated presupuesto if exists) completely.
-        4. Deletes the invoice from Supabase 'ingresos' table and Excel sheet 'INGRESOS'.
-        5. Invalidates cache so Tesorería (dynamic) and all listings are updated instantly.
-        """
-        i_id_clean = str(i_id).strip()
+        """Deletes an invoice / income (ING-XXXXXX) atomically in Supabase and reverses linked movements."""
+        i_id_clean = str(i_id or '').strip()
         if not i_id_clean:
             return {"status": "error", "message": "ID de factura no válido."}
 
-        # 1. Fetch info about this invoice
-        inv_data = None
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    row = conn.execute(text("SELECT * FROM ingresos WHERE id_ingreso = :iid"), {'iid': i_id_clean}).fetchone()
-                    if row:
-                        inv_data = dict(row._mapping)
-            except Exception as e:
-                print(f"[delete_ingreso_factura Supabase fetch error] {e}")
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT * FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
+                {'iid': i_id_clean}
+            ).mappings().fetchone()
+            if not row:
+                return {"status": "error", "message": f"Factura / Ingreso {i_id_clean} no encontrado."}
 
-        # Excel fallback / cross-check
-        wb = self.load_wb(data_only=False)
-        ws_i = wb['INGRESOS'] if 'INGRESOS' in wb.sheetnames else None
-        target_i_row = None
-        if ws_i:
-            for r in range(5, ws_i.max_row + 1):
-                if str(ws_i.cell(r, 1).value or '').strip() == i_id_clean:
-                    target_i_row = r
-                    if not inv_data:
-                        inv_data = {
-                            'id_ingreso': i_id_clean,
-                            'cliente': ws_i.cell(r, 6).value,
-                            'observaciones': ws_i.cell(r, 28).value
-                        }
-                    break
+            obs_text = str(row.get('observaciones') or '')
+            rec_id_linked = str(row.get('id_acuerdo') or '').strip()
 
-        if not inv_data and not target_i_row:
-            return {"status": "error", "message": f"Factura / Ingreso {i_id_clean} no encontrado."}
+            chq_rows = conn.execute(
+                text("SELECT id_cheque, estado, monto, nro_cheque FROM cheques WHERE id_ingreso_origen = :iid"),
+                {'iid': i_id_clean}
+            ).mappings().fetchall()
+            for cm in chq_rows:
+                st = str(cm.get('estado') or '').strip().lower()
+                if st not in ('disponible', 'en cartera'):
+                    return {
+                        "status": "error",
+                        "message": f"No se puede eliminar la factura: el cheque {cm.get('id_cheque')} (N° {cm.get('nro_cheque')}) ya no está disponible (Estado: {cm.get('estado')}). Debe revertir o anular ese uso primero."
+                    }
 
-        obs_text = str(inv_data.get('observaciones') or '') if inv_data else ''
+            v_row = conn.execute(
+                text("SELECT id_viaje FROM viajes WHERE id_ingreso_factura = :iid LIMIT 1"),
+                {'iid': i_id_clean}
+            ).fetchone()
+            assoc_viaje_id = str(v_row[0]).strip() if (v_row and v_row[0]) else None
+            if not assoc_viaje_id and obs_text:
+                m_v = re.search(r'\b((?:VIA|SRV)-\d+)\b', obs_text)
+                if m_v:
+                    assoc_viaje_id = m_v.group(1).strip()
 
-        # 2. Check related cheques
-        # If any cheque was already Cobrado, Entregado, etc., we cannot safely delete
-        cheques_to_delete = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    chq_rows = conn.execute(text("SELECT id_cheque, estado, monto, nro_cheque FROM cheques WHERE id_ingreso_origen = :iid"), {'iid': i_id_clean}).fetchall()
-                    for cr in chq_rows:
-                        cm = dict(cr._mapping)
-                        st = str(cm.get('estado') or '').strip().lower()
-                        if st not in ('disponible', 'en cartera'):
-                            return {
-                                "status": "error",
-                                "message": f"No se puede eliminar la factura: el cheque {cm.get('id_cheque')} (N° {cm.get('nro_cheque')}) ya no está disponible (Estado: {cm.get('estado')}). Debe revertir o anular ese uso primero."
-                            }
-                        cheques_to_delete.append(cm.get('id_cheque'))
-            except Exception as e:
-                print(f"[delete_ingreso_factura check cheques error] {e}")
+            assoc_presupuesto_id = None
+            if assoc_viaje_id:
+                p_row = conn.execute(
+                    text("SELECT id_presupuesto FROM presupuestos WHERE id_viaje_asociado = :vid LIMIT 1"),
+                    {'vid': assoc_viaje_id}
+                ).fetchone()
+                if p_row and p_row[0]:
+                    assoc_presupuesto_id = str(p_row[0]).strip()
 
-        if 'CHEQUES' in wb.sheetnames:
-            ws_c = wb['CHEQUES']
-            for r in range(5, ws_c.max_row + 1):
-                orig_id = str(ws_c.cell(r, 15).value or '').strip()
-                if orig_id == i_id_clean:
-                    chq_id = str(ws_c.cell(r, 1).value or '').strip()
-                    st = str(ws_c.cell(r, 11).value or '').strip().lower()
-                    if st not in ('disponible', 'en cartera'):
-                        return {
-                            "status": "error",
-                            "message": f"No se puede eliminar la factura: el cheque {chq_id} ya no está disponible (Estado: {ws_c.cell(r, 11).value}). Debe revertir o anular ese uso primero."
-                        }
-                    if chq_id not in cheques_to_delete:
-                        cheques_to_delete.append(chq_id)
+            conn.execute(text("DELETE FROM cheques WHERE id_ingreso_origen = :iid"), {'iid': i_id_clean})
+            conn.execute(text("DELETE FROM cuentas_corrientes WHERE referencia_id = :iid"), {'iid': i_id_clean})
 
-        # 3. Find associated Viaje (if any)
-        assoc_viaje_id = None
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v_row = conn.execute(text("SELECT id_viaje FROM viajes WHERE id_ingreso_factura = :iid LIMIT 1"), {'iid': i_id_clean}).fetchone()
-                    if v_row and v_row[0]:
-                        assoc_viaje_id = str(v_row[0]).strip()
-            except Exception as e:
-                print(f"[delete_ingreso_factura find viaje error] {e}")
+            if assoc_viaje_id:
+                if delete_viaje_cascade:
+                    conn.execute(text("DELETE FROM viajes WHERE id_viaje = :vid"), {'vid': assoc_viaje_id})
+                    if assoc_presupuesto_id:
+                        conn.execute(text("DELETE FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': assoc_presupuesto_id})
+                else:
+                    conn.execute(text("""
+                        UPDATE viajes SET
+                            estado_facturacion = 'Pendiente',
+                            id_ingreso_factura = NULL,
+                            km_hs_texto = REGEXP_REPLACE(COALESCE(km_hs_texto, ''), '\\s*\\(FINALIZADO\\)', '', 'i'),
+                            updated_at = NOW()
+                        WHERE id_viaje = :vid
+                    """), {'vid': assoc_viaje_id})
 
-        if not assoc_viaje_id and 'VIAJES' in wb.sheetnames:
-            ws_v = wb['VIAJES']
-            for r in range(5, ws_v.max_row + 1):
-                if str(ws_v.cell(r, 22).value or '').strip() == i_id_clean:
-                    assoc_viaje_id = str(ws_v.cell(r, 1).value or '').strip()
-                    break
+            conn.execute(text("DELETE FROM ingresos WHERE id_ingreso = :iid"), {'iid': i_id_clean})
 
-        if not assoc_viaje_id and obs_text:
-            match = re.search(r'\b(VIA-\d+)\b', obs_text)
-            if match:
-                assoc_viaje_id = match.group(1).strip()
+            # If this invoice was the last one referencing a REC-XXXXXX in CC, clean up orphan CC rows for that REC
+            if rec_id_linked.startswith('REC-'):
+                rem_sibs = conn.execute(
+                    text("SELECT count(*) FROM ingresos WHERE id_acuerdo = :rid"),
+                    {'rid': rec_id_linked}
+                ).scalar() or 0
+                if rem_sibs == 0:
+                    conn.execute(text("DELETE FROM cuentas_corrientes WHERE referencia_id = :rid"), {'rid': rec_id_linked})
 
-        # 4. Check associated Presupuesto (if assoc_viaje_id exists)
-        assoc_presupuesto_id = None
-        if assoc_viaje_id:
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        p_row = conn.execute(text("SELECT id_presupuesto FROM presupuestos WHERE id_viaje_asociado = :vid LIMIT 1"), {'vid': assoc_viaje_id}).fetchone()
-                        if p_row and p_row[0]:
-                            assoc_presupuesto_id = str(p_row[0]).strip()
-                except Exception as e:
-                    print(f"[delete_ingreso_factura find presupuesto error] {e}")
-            if not assoc_presupuesto_id and 'PRESUPUESTOS' in wb.sheetnames:
-                ws_p = wb['PRESUPUESTOS']
-                for r in range(5, ws_p.max_row + 1):
-                    if str(ws_p.cell(r, 12).value or '').strip() == assoc_viaje_id:
-                        assoc_presupuesto_id = str(ws_p.cell(r, 1).value or '').strip()
-                        break
+            msg = f"Factura {i_id_clean} eliminada correctamente. Movimientos y cheques asociados revertidos."
+            if assoc_viaje_id:
+                if delete_viaje_cascade:
+                    msg += f" Se eliminó también el viaje {assoc_viaje_id} y su presupuesto."
+                else:
+                    msg += f" El viaje {assoc_viaje_id} volvió a estado 'Pendiente de Facturar'."
 
-        # 5. Database operations (Supabase)
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # A. Delete cheques created by this invoice
-                    conn.execute(text("DELETE FROM cheques WHERE id_ingreso_origen = :iid"), {'iid': i_id_clean})
+            return {"status": "success", "id": i_id_clean, "message": msg}
 
-                    # B. Delete applied Saldo a Favor / CC movements
-                    conn.execute(text("DELETE FROM cuentas_corrientes WHERE referencia_id = :iid"), {'iid': i_id_clean})
+        return self._run_tx("delete_ingreso_factura", _tx)
 
-                    # C. Handle associated Viaje and Presupuesto
-                    if assoc_viaje_id:
-                        if delete_viaje_cascade:
-                            conn.execute(text("DELETE FROM viajes WHERE id_viaje = :vid"), {'vid': assoc_viaje_id})
-                            if assoc_presupuesto_id:
-                                conn.execute(text("DELETE FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': assoc_presupuesto_id})
+    def _build_recibo_data_from_rows(self, rows_list, target_clean, fallback_rec_id=None):
+        """Builds a unified receipt payload (used by both Supabase and Excel paths) without duplicate keys."""
+        if not rows_list:
+            return None
+
+        r0 = rows_list[0]
+        rec_from_r0, _, _ = self._extract_recibo_ref(r0)
+        if target_clean.upper().startswith('REC-'):
+            recibo_id = target_clean
+        elif rec_from_r0:
+            recibo_id = rec_from_r0
+        elif fallback_rec_id:
+            recibo_id = fallback_rec_id
+        else:
+            recibo_id = f"REC-{self._get_row_prop(r0, ['ID ingreso', 'id_ingreso']) or target_clean}"
+
+        facturas_detalle = []
+        total_acum = 0.0
+        neto_acum = 0.0
+        cobrado_acum = 0.0
+        for row_item in rows_list:
+            tot_i = self._to_float(self._get_row_prop(row_item, ['Total', 'total']))
+            neto_i = self._to_float(self._get_row_prop(row_item, ['Neto', 'neto']))
+            cob_i = self._extract_imputado_for_recibo(row_item, recibo_id)
+            saldo_i = self._to_float(self._get_row_prop(row_item, ['Saldo', 'saldo']))
+            iid_i = self._get_row_prop(row_item, ['ID ingreso', 'id_ingreso'])
+            nro_i = self._get_row_prop(row_item, ['Nº factura ARCA', 'N° factura ARCA', 'nro_factura_arca']) or iid_i
+            tipo_i = self._get_row_prop(row_item, ['Tipo comprobante', 'tipo_comprobante']) or 'Factura A'
+            fem_i = str(self._get_row_prop(row_item, ['Fecha emisión', 'Fecha emision', 'fecha_emision']) or '-')
+            total_acum += tot_i
+            neto_acum += neto_i
+            cobrado_acum += cob_i
+            facturas_detalle.append({
+                'id_ingreso': iid_i,
+                'nro_factura': nro_i,
+                'tipo_comprobante': tipo_i,
+                'fecha_emision': fem_i,
+                'total': round(tot_i, 2),
+                'importe_cobrado': round(cob_i, 2),
+                'saldo': round(saldo_i, 2),
+            })
+
+        is_mult = len(rows_list) > 1
+        grouped_entries, ambiguous_list = self._group_ingresos_by_recibo(rows_list)
+        matching_amb = [a for a in ambiguous_list if a.get('recibo_id') == recibo_id]
+        ambiguous_info = matching_amb[0] if matching_amb else (ambiguous_list[0] if ambiguous_list and not any(e.get('recibo_id') == recibo_id for e in grouped_entries) else None)
+        is_unresolved_ambiguity = bool(
+            ambiguous_info and ambiguous_info.get('resolucion') == 'ambiguo_sin_resolucion_automatica'
+        )
+
+        medios_dict = {}
+        excedente_amt = 0.0
+        canonical_medio = ''
+
+        if not is_unresolved_ambiguity:
+            # Always isolate the exact entry/segment matching this recibo_id (both multi-invoice and single-invoice!)
+            matching_entries = [e for e in grouped_entries if e.get('recibo_id') == recibo_id] or grouped_entries
+            chosen_entry = matching_entries[0] if matching_entries else None
+            if chosen_entry:
+                canonical_medio = str(chosen_entry.get('medio') or '').strip()
+                chained_parts = self._split_chained_medio_parts(canonical_medio)
+                if len(chained_parts) > 1:
+                    tag_pat = re.compile(rf'^\[Recibo\s+{re.escape(recibo_id)}\]', re.IGNORECASE)
+                    rec_parts = [p for p in chained_parts if tag_pat.search(p)]
+                    if rec_parts:
+                        chained_parts = rec_parts
+
+                for ch_part in chained_parts:
+                    fallback_amt = cobrado_acum if len(chained_parts) == 1 else 0.0
+                    segs = self._parse_medio_segments(ch_part, fallback_total=fallback_amt)
+                    for seg in segs:
+                        if seg['is_excedente']:
+                            excedente_amt += seg['amount']
+                            continue
+                        if seg['amount'] <= 0:
+                            continue
+                        lbl = seg['label']
+                        acc = seg['account']
+                        if acc and acc.lower() not in lbl.lower():
+                            disp_key = f"{lbl} ({acc})"
                         else:
-                            conn.execute(text("""
-                                UPDATE viajes SET
-                                    estado_facturacion = 'Pendiente',
-                                    id_ingreso_factura = NULL,
-                                    km_recorridos = REGEXP_REPLACE(COALESCE(km_recorridos, ''), '\\s*\\(FINALIZADO\\)', '', 'i'),
-                                    updated_at = NOW()
-                                WHERE id_viaje = :vid;
-                            """), {'vid': assoc_viaje_id})
+                            disp_key = lbl
+                        medios_dict[disp_key] = round(medios_dict.get(disp_key, 0.0) + seg['amount'], 2)
 
-                    # D. Delete ingreso
-                    conn.execute(text("DELETE FROM ingresos WHERE id_ingreso = :iid"), {'iid': i_id_clean})
-            except Exception as e:
-                print(f"[delete_ingreso_factura Supabase error] {e}")
-                return {"status": "error", "message": f"Error al eliminar en Supabase: {e}"}
-
-        # 6. Mirror to Excel
-        try:
-            # A. Delete cheques in Excel
-            if 'CHEQUES' in wb.sheetnames:
-                ws_c = wb['CHEQUES']
-                rows_to_del_c = []
-                for r in range(5, ws_c.max_row + 1):
-                    if str(ws_c.cell(r, 15).value or '').strip() == i_id_clean:
-                        rows_to_del_c.append(r)
-                for r in reversed(rows_to_del_c):
-                    ws_c.delete_rows(r)
-
-            # B. Delete CC movements in Excel
-            if 'CUENTAS CORRIENTES' in wb.sheetnames:
-                ws_cc = wb['CUENTAS CORRIENTES']
-                rows_to_del_cc = []
-                for r in range(5, ws_cc.max_row + 1):
-                    if str(ws_cc.cell(r, 7).value or '').strip() == i_id_clean:
-                        rows_to_del_cc.append(r)
-                for r in reversed(rows_to_del_cc):
-                    ws_cc.delete_rows(r)
-
-            # C. Handle associated Viaje and Presupuesto in Excel
-            if assoc_viaje_id and 'VIAJES' in wb.sheetnames:
-                ws_v = wb['VIAJES']
-                for r in range(5, ws_v.max_row + 1):
-                    if str(ws_v.cell(r, 1).value or '').strip() == assoc_viaje_id:
-                        if delete_viaje_cascade:
-                            ws_v.delete_rows(r)
-                        else:
-                            curr_km = str(ws_v.cell(r, 14).value or '').replace('(FINALIZADO)', '').strip()
-                            ws_v.cell(r, 14, curr_km)
-                            ws_v.cell(r, 21, 'Pendiente')
-                            ws_v.cell(r, 22, '')
-                        break
-
-            if assoc_presupuesto_id and 'PRESUPUESTOS' in wb.sheetnames:
-                ws_p = wb['PRESUPUESTOS']
-                for r in range(5, ws_p.max_row + 1):
-                    if str(ws_p.cell(r, 1).value or '').strip() == assoc_presupuesto_id:
-                        if delete_viaje_cascade:
-                            ws_p.delete_rows(r)
-                        break
-
-            # D. Delete ingreso in Excel
-            if target_i_row and ws_i:
-                ws_i.delete_rows(target_i_row)
-
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[delete_ingreso_factura Excel error] {e}")
-
-        msg = f"Factura {i_id_clean} eliminada correctamente. Movimientos y cheques asociados revertidos."
-        if assoc_viaje_id:
-            if delete_viaje_cascade:
-                msg += f" Se eliminó también el viaje {assoc_viaje_id} y su presupuesto."
-            else:
-                msg += f" El viaje {assoc_viaje_id} volvió a estado 'Pendiente de Facturar'."
-
-        return {"status": "success", "id": i_id_clean, "message": msg}
-
-    def get_recibo_data(self, target_id):
-        """Fetches all operational, billing, and payment method details for generating the PDF receipt (Supabase First)."""
-        target_clean = str(target_id).strip()
-
-        # 1. Supabase First Lookup
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    all_rows = conn.execute(text("""
-                        SELECT * FROM ingresos
-                        WHERE id_ingreso = :tid OR id_acuerdo = :tid
-                        ORDER BY id_ingreso ASC
-                    """), {'tid': target_clean}).fetchall()
-                    if all_rows:
-                        rows_list = [dict(row._mapping) for row in all_rows]
-                        r = rows_list[0]
-                        recibo_id = str(r.get('id_acuerdo') or '').strip()
-                        if not recibo_id or not recibo_id.startswith('REC-'):
-                            recibo_id = f"REC-{r.get('id_ingreso')}"
-                        medio_str = str(r.get('medio_cobro') or '')
-                        medios_dict = {}
-                        if '|' in medio_str:
-                            for part in medio_str.split('|'):
-                                if ':' in part:
-                                    k, v = part.split(':', 1)
-                                    v_clean = v.split(' - ')[0] if ' - ' in v else v
-                                    medios_dict[k.strip()] = self._to_float(v_clean)
-                        elif medio_str:
-                            medios_dict[medio_str.strip()] = float(r.get('importe_cobrado') or 0)
-                        
-                        # Parse retenciones from observaciones if not present in medios_dict
-                        if r.get('observaciones'):
-                            obs_txt = str(r.get('observaciones') or '')
-                            if 'ganancia' not in str(medios_dict).lower():
-                                m_gan = re.search(r'RETENCI[OÓ]N\s+GANANCIAS?[:\$]?\s*\$?([\d\.,]+)', obs_txt, re.IGNORECASE)
-                                if m_gan:
-                                    v_g = self._to_float(m_gan.group(1).strip())
-                                    if v_g > 0: medios_dict['Retención Ganancias'] = v_g
-                            if 'iva' not in str(medios_dict).lower():
-                                m_iva = re.search(r'RETENCI[OÓ]N\s+IVA[:\$]?\s*\$?([\d\.,]+)', obs_txt, re.IGNORECASE)
-                                if m_iva:
-                                    v_i = self._to_float(m_iva.group(1).strip())
-                                    if v_i > 0: medios_dict['Retención IVA'] = v_i
-                            if 'retenci' not in str(medios_dict).lower():
-                                m_ret = re.search(r'RETENCI[OÓ]N\s*([A-Za-z\s]+)?[:\$]?\s*\$?([\d\.,]+)', obs_txt, re.IGNORECASE)
-                                if m_ret:
-                                    concept_raw = m_ret.group(1).strip() if m_ret.group(1) else 'Fiscal'
-                                    amt_val = self._to_float(m_ret.group(2).strip())
-                                    if amt_val > 0:
-                                        medios_dict[f"Retención {concept_raw.title()}"] = amt_val
-
-                        facturas_detalle = []
-                        total_acum = 0.0
-                        cobrado_acum = 0.0
-                        for row_item in rows_list:
-                            tot_i = float(row_item.get('total') or 0.0)
-                            cob_i = float(row_item.get('importe_cobrado') or 0.0)
-                            total_acum += tot_i
-                            cobrado_acum += cob_i
-                            facturas_detalle.append({
-                                'id_ingreso': row_item.get('id_ingreso'),
-                                'nro_factura': row_item.get('nro_factura_arca') or row_item.get('id_ingreso'),
-                                'tipo_comprobante': row_item.get('tipo_comprobante') or 'Factura A',
-                                'fecha_emision': str(row_item.get('fecha_emision') or '-'),
-                                'total': tot_i,
-                                'importe_cobrado': cob_i,
-                                'saldo': float(row_item.get('saldo') or 0.0)
-                            })
-
-                        is_mult = len(rows_list) > 1
-                        nro_factura_str = f"Múltiples ({len(rows_list)} Facturas)" if is_mult else (r.get('nro_factura_arca') or '-')
-                        tipo_comp_str = "Cobranza Múltiple" if is_mult else (r.get('tipo_comprobante') or 'Factura A')
-                        total_final = total_acum if is_mult else float(r.get('total') or 0)
-                        cobrado_final = sum(medios_dict.values()) if (is_mult and medios_dict) else (cobrado_acum if is_mult else float(r.get('importe_cobrado') or 0))
-
-                        return {
-                            'recibo_id': recibo_id,
-                            'tipo_comprobante': tipo_comp_str,
-                            'nro_factura': nro_factura_str,
-                            'facturas_detalle': facturas_detalle,
-                            'ingreso_id': r.get('id_ingreso'),
-                            'fecha_cobro': str(r.get('fecha_cobro') or r.get('fecha_emision') or datetime.now().strftime('%Y-%m-%d')),
-                            'fecha_emision': str(r.get('fecha_emision') or ''),
-                            'tipo_comprobante': r.get('tipo_comprobante') or 'Factura A',
-                            'nro_factura': r.get('nro_factura_arca') or '-',
-                            'cliente': r.get('cliente') or 'Cliente',
-                            'cuit': r.get('cuit_cuil') or '-',
-                            'actividad': r.get('actividad') or 'Servicio Operativo',
-                            'chofer': r.get('chofer') or '-',
-                            'unidad': r.get('unidad') or '-',
-                            'neto': float(r.get('neto') or 0),
-                            'iva_pct': float(r.get('iva_pct') or 21),
-                            'total': float(r.get('total') or 0),
-                            'importe_cobrado': float(r.get('importe_cobrado') or 0),
-                            'medio_cobro': medio_str,
-                            'medios_pago_dict': medios_dict,
-                            'observaciones': r.get('observaciones') or ''
-                        }
-            except Exception as e:
-                print(f"[get_recibo_data Supabase Error] {e}")
-
-        # 2. Fallback to Excel
-        try:
-            wb = self.load_wb(data_only=True)
-            ws_i = wb['INGRESOS']
-            target_row = None
-            for r in range(5, ws_i.max_row + 1):
-                val_id = str(ws_i.cell(r, 1).value or '').strip()
-                val_rec = str(ws_i.cell(r, 22).value or '').strip()
-                if val_id == target_clean or val_rec == target_clean:
-                    target_row = r
-                    break
-            
-            if not target_row:
-                return None
-
-            recibo_id = str(ws_i.cell(target_row, 22).value or '').strip()
-            if not recibo_id or not recibo_id.startswith('REC-'):
-                recibo_id = f"REC-{target_row - 4:06d}"
-
-            medio_str = str(ws_i.cell(target_row, 20).value or '')
-            medios_dict = {}
-            if '|' in medio_str:
-                for part in medio_str.split('|'):
-                    if ':' in part:
-                        k, v = part.split(':', 1)
-                        v_clean = v.split(' - ')[0] if ' - ' in v else v
-                        medios_dict[k.strip()] = self._to_float(v_clean)
-            elif medio_str:
-                medios_dict[medio_str.strip()] = float(ws_i.cell(target_row, 18).value or 0)
-
+        obs_raw = str(self._get_row_prop(r0, ['Observaciones', 'observaciones']) or '').strip()
+        # Filtrar etiquetas internas de otros recibos encadenados para que el PDF solo muestre referencias de ESTE recibo
+        if obs_raw and recibo_id:
+            obs_segments = [s.strip() for s in obs_raw.split('|') if s.strip()]
+            filtered_obs_segments = []
+            for seg in obs_segments:
+                m_other = re.search(r'\[(?:Cobranza\s+M[uú]ltiple|Cobro)\s+(REC-[^\]:\s]+):', seg, re.IGNORECASE)
+                if m_other and m_other.group(1).strip().upper() != recibo_id.upper():
+                    continue
+                filtered_obs_segments.append(seg)
+            obs_base = " | ".join(filtered_obs_segments)
+        else:
+            obs_base = obs_raw
+        # Parse retenciones from observaciones if not already present in medios_dict
+        if obs_base and not is_unresolved_ambiguity:
+            medios_lower_dump = str(medios_dict).lower()
+            if 'ganancia' not in medios_lower_dump:
+                m_gan = re.search(r'RETENCI[OÓ]N\s+GANANCIAS?[:\$]?\s*\$?([\d\.,]+)', obs_base, re.IGNORECASE)
+                if m_gan:
+                    v_g = self._to_float(m_gan.group(1).strip())
+                    if v_g > 0:
+                        medios_dict['Retención Ganancias'] = v_g
+            if 'iva' not in str(medios_dict).lower():
+                m_iva = re.search(r'RETENCI[OÓ]N\s+IVA[:\$]?\s*\$?([\d\.,]+)', obs_base, re.IGNORECASE)
+                if m_iva:
+                    v_i = self._to_float(m_iva.group(1).strip())
+                    if v_i > 0:
+                        medios_dict['Retención IVA'] = v_i
             if 'retenci' not in str(medios_dict).lower():
-                obs_txt = str(ws_i.cell(target_row, 28).value or '')
-                m_ret = re.search(r'RETENCI[OÓ]N\s*([A-Za-z\s]+)?[:\$]?\s*\$?([\d\.,]+)', obs_txt, re.IGNORECASE)
+                m_ret = re.search(r'RETENCI[OÓ]N\s*([A-Za-z\s]+)?[:\$]?\s*\$?([\d\.,]+)', obs_base, re.IGNORECASE)
                 if m_ret:
                     concept_raw = m_ret.group(1).strip() if m_ret.group(1) else 'Fiscal'
                     amt_val = self._to_float(m_ret.group(2).strip())
                     if amt_val > 0:
                         medios_dict[f"Retención {concept_raw.title()}"] = amt_val
 
-            return {
-                'recibo_id': recibo_id,
-                'ingreso_id': ws_i.cell(target_row, 1).value,
-                'fecha_cobro': ws_i.cell(target_row, 19).value or datetime.now().strftime('%Y-%m-%d'),
-                'fecha_emision': ws_i.cell(target_row, 2).value,
-                'tipo_comprobante': ws_i.cell(target_row, 3).value or 'Factura A',
-                'nro_factura': ws_i.cell(target_row, 5).value or '-',
-                'cliente': ws_i.cell(target_row, 6).value or 'Cliente',
-                'cuit': ws_i.cell(target_row, 7).value or '-',
-                'actividad': ws_i.cell(target_row, 8).value or 'Servicio Operativo',
-                'chofer': ws_i.cell(target_row, 9).value or '-',
-                'unidad': ws_i.cell(target_row, 10).value or '-',
-                'neto': float(ws_i.cell(target_row, 13).value or 0),
-                'iva_pct': float(ws_i.cell(target_row, 14).value or 21),
-                'total': float(ws_i.cell(target_row, 16).value or 0),
-                'importe_cobrado': float(ws_i.cell(target_row, 18).value or 0),
-                'medio_cobro': medio_str,
-                'medios_pago_dict': medios_dict,
-                'observaciones': ws_i.cell(target_row, 28).value or ''
-            }
-        except Exception as excel_err:
-            print(f"[get_recibo_data Excel fallback error] {excel_err}")
+        obs_final = obs_base
+        if excedente_amt > 0.05 and 'excedente' not in obs_final.lower():
+            exc_note = f"Excedente acreditado en C/C: ${excedente_amt:,.2f}"
+            obs_final = f"{obs_final} | {exc_note}".strip(' |')
+        if is_unresolved_ambiguity:
+            warn_note = f"[ADVERTENCIA: Desglose ambiguo/contradictorio en {recibo_id}; verificar manualmente]"
+            obs_final = f"{obs_final} | {warn_note}".strip(' |')
+
+        nro_factura_str = f"Múltiples ({len(rows_list)} Facturas)" if is_mult else (facturas_detalle[0]['nro_factura'] or '-')
+        tipo_comp_str = "Cobranza Múltiple" if is_mult else facturas_detalle[0]['tipo_comprobante']
+        total_final = round(total_acum, 2)
+        if medios_dict:
+            cobrado_final = round(sum(v for v in medios_dict.values() if v > 0), 2)
+        else:
+            cobrado_final = round(cobrado_acum, 2)
+
+        return {
+            'recibo_id': recibo_id,
+            'tipo_comprobante': tipo_comp_str,
+            'nro_factura': nro_factura_str,
+            'facturas_detalle': facturas_detalle,
+            'ingreso_id': facturas_detalle[0]['id_ingreso'],
+            'fecha_cobro': self._extract_fecha_for_recibo(r0, recibo_id),
+            'fecha_emision': facturas_detalle[0]['fecha_emision'],
+            'cliente': self._get_row_prop(r0, ['Cliente', 'cliente']) or 'Cliente',
+            'cuit': self._get_row_prop(r0, ['CUIT/CUIL', 'CUIT', 'cuit_cuil']) or '-',
+            'actividad': self._get_row_prop(r0, ['Actividad', 'actividad']) or 'Servicio Operativo',
+            'chofer': self._get_row_prop(r0, ['Chofer', 'chofer']) or '-',
+            'unidad': self._get_row_prop(r0, ['Unidad', 'unidad']) or '-',
+            'neto': round(neto_acum if is_mult else self._to_float(self._get_row_prop(r0, ['Neto', 'neto'])), 2),
+            'iva_pct': self._to_float(self._get_row_prop(r0, ['IVA %', 'iva_pct']), 21),
+            'total': total_final,
+            'importe_cobrado': cobrado_final,
+            'medio_cobro': self._strip_recibo_prefix(canonical_medio) if canonical_medio else '',
+            'medios_pago_dict': medios_dict,
+            'excedente_saldo_favor': round(excedente_amt, 2),
+            'observaciones': obs_final,
+            'ambiguous': bool(ambiguous_info),
+            'ambiguous_info': ambiguous_info,
+        }
+
+    def get_recibo_data(self, target_id):
+        """Fetches all operational, billing, and payment method details for generating the PDF receipt (100% Supabase)."""
+        target_clean = str(target_id or '').strip()
+        if not target_clean:
             return None
 
-    def _get_next_entity_id(self, ws, prefix):
-        max_num = 0
-        for r in range(5, ws.max_row + 1):
-            val = str(ws.cell(r, 1).value or '').strip()
-            if val.startswith(f"{prefix}-"):
-                try:
-                    num = int(val.split('-')[-1])
-                    if num > max_num:
-                        max_num = num
-                except:
-                    pass
-        return f"{prefix}-{max_num + 1:06d}"
+        resolved_target = target_clean
+        with self._read_conn() as conn:
+            if target_clean.upper().startswith('REC-'):
+                all_rows = conn.execute(text("""
+                    SELECT * FROM ingresos
+                    WHERE id_acuerdo = :tid
+                       OR medio_cobro ILIKE :rec_pat
+                       OR observaciones ILIKE :obs_pat
+                    ORDER BY id_ingreso ASC
+                """), {
+                    'tid': target_clean,
+                    'rec_pat': f"%[Recibo {target_clean}]%",
+                    'obs_pat': f"% {target_clean}:%"
+                }).mappings().fetchall()
+                rows_list = [dict(row) for row in all_rows]
+            else:
+                first_rows = conn.execute(text("""
+                    SELECT * FROM ingresos
+                    WHERE id_ingreso = :tid OR id_acuerdo = :tid
+                    ORDER BY id_ingreso ASC
+                """), {'tid': target_clean}).mappings().fetchall()
+                rows_list = [dict(row) for row in first_rows]
+                if len(rows_list) == 1:
+                    # Prefer the latest receipt (id_acuerdo) when opening from an invoice ID
+                    id_ac = str(rows_list[0].get('id_acuerdo') or '').strip()
+                    rec_id_tag, has_tag, _ = self._extract_recibo_ref(rows_list[0])
+                    chosen_rec = id_ac if id_ac.upper().startswith('REC-') else (rec_id_tag if has_tag else '')
+                    if chosen_rec:
+                        resolved_target = chosen_rec
+                        sib_rows = conn.execute(text("""
+                            SELECT * FROM ingresos
+                            WHERE id_acuerdo = :rid
+                               OR medio_cobro ILIKE :rec_pat
+                               OR observaciones ILIKE :obs_pat
+                            ORDER BY id_ingreso ASC
+                        """), {
+                            'rid': chosen_rec,
+                            'rec_pat': f"%[Recibo {chosen_rec}]%",
+                            'obs_pat': f"% {chosen_rec}:%"
+                        }).mappings().fetchall()
+                        if sib_rows:
+                            rows_list = [dict(row) for row in sib_rows]
 
-    # MASTER ENTITIES ADDERS & VALIDATION
+        if not rows_list:
+            return None
+        return self._build_recibo_data_from_rows(rows_list, resolved_target)
+
+    # MASTER ENTITIES ADDERS & VALIDATION (100% SUPABASE)
     def validate_cliente(self, cdata, exclude_id=None):
         """
-        Valida que los datos del cliente cumplan con los requisitos de negocio:
+        Valida que los datos del cliente cumplan con los requisitos de negocio (100% Supabase):
         - Razón Social obligatoria y no duplicada.
-        - CUIT/CUIL obligatorio, con formato válido y no repetido (compara dígitos numéricos).
-        - Correo Electrónico con formato válido y único (no repetido).
+        - CUIT/CUIL obligatorio, con formato válido y no repetido.
+        - Correo Electrónico con formato válido y único (si se informó).
         """
-        import re
         c_id = str(exclude_id or '').strip()
         c_nombre = str(cdata.get('nombre') or cdata.get('razon_social') or '').strip()
         c_cuit = str(cdata.get('cuit') or '').strip()
@@ -3425,89 +2529,45 @@ class DataManager:
 
         if not c_nombre:
             return {"valid": False, "field": "nombre", "message": "La Razón Social o Nombre Completo es obligatorio."}
-
         if not c_cuit:
             return {"valid": False, "field": "cuit", "message": "El CUIT / CUIL es obligatorio."}
-
-        # Validación de formato de email si se ingresó
         if c_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", c_email):
             return {"valid": False, "field": "email", "message": f"El correo electrónico '{c_email}' no tiene un formato válido."}
 
         cuit_digits = re.sub(r'\D', '', c_cuit)
-
-        # 1. Obtener registros existentes desde Supabase si está disponible
         existing_clients = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    query = text("SELECT id_cliente, razon_social, cuit_cuil, correo, estado FROM clientes")
-                    rows = conn.execute(query).fetchall()
-                    for r in rows:
-                        existing_clients.append({
-                            'id': str(r[0] or '').strip(),
-                            'nombre': str(r[1] or '').strip(),
-                            'cuit': str(r[2] or '').strip(),
-                            'email': str(r[3] or '').strip().lower(),
-                            'estado': str(r[4] or '').strip().lower()
-                        })
-            except Exception as e:
-                print(f"[validate_cliente Supabase Error] {e}")
+        with self._read_conn() as conn:
+            rows = conn.execute(text("SELECT id_cliente, razon_social, cuit_cuil, correo, estado FROM clientes")).fetchall()
+            for r in rows:
+                existing_clients.append({
+                    'id': str(r[0] or '').strip(),
+                    'nombre': str(r[1] or '').strip(),
+                    'cuit': str(r[2] or '').strip(),
+                    'email': str(r[3] or '').strip().lower(),
+                    'estado': str(r[4] or '').strip().lower()
+                })
 
-        # Si no se obtuvieron de Supabase, leer de Excel
-        if not existing_clients:
-            wb = self.load_wb(data_only=True)
-            if 'CLIENTES' in wb.sheetnames:
-                _, rows = self._read_sheet_rows(wb['CLIENTES'])
-                for r in rows:
-                    existing_clients.append({
-                        'id': str(r.get('ID cliente') or r.get('ID') or '').strip(),
-                        'nombre': str(r.get('Razón social / Nombre') or r.get('Nombre') or '').strip(),
-                        'cuit': str(r.get('CUIT/CUIL') or r.get('CUIT') or '').strip(),
-                        'email': str(r.get('Correo') or r.get('Email') or '').strip().lower(),
-                        'estado': str(r.get('Estado') or '').strip().lower()
-                    })
-
-        # Evaluar unicidad
         for ec in existing_clients:
-            # Omitir si es el mismo cliente en edición
             if c_id and ec['id'] == c_id:
                 continue
-
-            # Omitir si está marcado como eliminado
             if ec['estado'] == 'eliminado':
                 continue
-
             ec_nombre = ec['nombre'] or ec['id']
-
-            # Validar CUIT/CUIL duplicado
             ec_cuit = ec['cuit']
             if ec_cuit and c_cuit:
                 ec_cuit_digits = re.sub(r'\D', '', ec_cuit)
-                is_cuit_dup = False
-                if len(cuit_digits) >= 8 and len(ec_cuit_digits) >= 8 and cuit_digits == ec_cuit_digits:
-                    is_cuit_dup = True
-                elif c_cuit.lower() == ec_cuit.lower():
-                    is_cuit_dup = True
-
-                if is_cuit_dup:
+                if (len(cuit_digits) >= 8 and len(ec_cuit_digits) >= 8 and cuit_digits == ec_cuit_digits) or (c_cuit.lower() == ec_cuit.lower()):
                     return {
                         "valid": False,
                         "field": "cuit",
                         "message": f"Ya existe un cliente registrado con el CUIT/CUIL '{c_cuit}' ({ec_nombre}, ID: {ec['id']})."
                     }
-
-            # Validar Email duplicado
-            ec_email = ec['email']
-            if ec_email and c_email:
-                if c_email == ec_email:
-                    return {
-                        "valid": False,
-                        "field": "email",
-                        "message": f"Ya existe un cliente registrado con el correo electrónico '{c_email}' ({ec_nombre}, ID: {ec['id']})."
-                    }
-
-            # Validar Razón Social duplicada (case-insensitive)
+            if ec['email'] and c_email and c_email == ec['email']:
+                return {
+                    "valid": False,
+                    "field": "email",
+                    "message": f"Ya existe un cliente registrado con el correo electrónico '{c_email}' ({ec_nombre}, ID: {ec['id']})."
+                }
             if ec['nombre'] and c_nombre.lower() == ec['nombre'].lower():
                 return {
                     "valid": False,
@@ -3522,309 +2582,154 @@ class DataManager:
         if not validation['valid']:
             return {"status": "error", "message": validation['message'], "field": validation.get('field')}
 
-        wb = self.load_wb(data_only=False)
-        ws = wb['CLIENTES']
-        new_id = self._get_next_entity_id(ws, 'CLI')
-
-        # Si está conectado a Supabase, verificar el número máximo en Supabase también
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_cliente FROM clientes WHERE id_cliente LIKE 'CLI-%'")).fetchall()
-                    max_num = 0
-                    for (cid_val,) in max_id_rows:
-                        try:
-                            num = int(str(cid_val).split('-')[-1])
-                            if num > max_num:
-                                max_num = num
-                        except:
-                            pass
-                    wb_num = int(new_id.split('-')[-1]) if '-' in new_id else 0
-                    if max_num >= wb_num:
-                        new_id = f"CLI-{max_num + 1:06d}"
-            except Exception as e:
-                print(f"[add_cliente Supabase ID Error] {e}")
-
         c_nombre = str(cdata.get('nombre') or cdata.get('razon_social', '')).strip()
         c_cuit = str(cdata.get('cuit', '')).strip()
-        c_tipo = cdata.get('tipo', 'Empresa')
-        c_iva = cdata.get('condicion_iva', 'Responsable Inscripto')
+        c_tipo = str(cdata.get('tipo', 'Empresa') or 'Empresa').strip()
+        c_iva = str(cdata.get('condicion_iva', 'Responsable Inscripto') or 'Responsable Inscripto').strip()
         c_tel = str(cdata.get('telefono', '')).strip()
         c_email = str(cdata.get('email') or cdata.get('correo', '')).strip()
         c_dom = str(cdata.get('domicilio', '')).strip()
         c_obs = str(cdata.get('observaciones', '')).strip()
 
-        # Inserción directa en Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO clientes (id_cliente, razon_social, cuit_cuil, tipo_cliente, condicion_iva, telefono, correo, domicilio, estado, observaciones)
-                        VALUES (:id, :nom, :cuit, :tipo, :iva, :tel, :correo, :dom, 'Activo', :obs)
-                        ON CONFLICT (id_cliente) DO UPDATE SET
-                            razon_social = EXCLUDED.razon_social,
-                            cuit_cuil = EXCLUDED.cuit_cuil,
-                            tipo_cliente = EXCLUDED.tipo_cliente,
-                            condicion_iva = EXCLUDED.condicion_iva,
-                            telefono = EXCLUDED.telefono,
-                            correo = EXCLUDED.correo,
-                            domicilio = EXCLUDED.domicilio,
-                            estado = 'Activo',
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id': new_id,
-                        'nom': c_nombre,
-                        'cuit': c_cuit,
-                        'tipo': c_tipo,
-                        'iva': c_iva,
-                        'tel': c_tel,
-                        'correo': c_email,
-                        'dom': c_dom,
-                        'obs': c_obs
-                    })
-            except Exception as e:
-                print(f"[add_cliente Supabase Direct Insert Error] {e}")
-                return {"status": "error", "message": f"Error al guardar cliente en base de datos: {str(e)}"}
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'clientes', 'CLI', 'id_cliente')
+            conn.execute(text("""
+                INSERT INTO clientes (id_cliente, razon_social, cuit_cuil, tipo_cliente, condicion_iva, telefono, correo, domicilio, estado, observaciones, updated_at)
+                VALUES (:id, :nom, :cuit, :tipo, :iva, :tel, :correo, :dom, 'Activo', :obs, NOW())
+            """), {
+                'id': new_id, 'nom': c_nombre, 'cuit': c_cuit, 'tipo': c_tipo,
+                'iva': c_iva, 'tel': c_tel, 'correo': c_email, 'dom': c_dom, 'obs': c_obs
+            })
+            return {"status": "success", "id": new_id, "nombre": c_nombre, "cuit": c_cuit, "email": c_email}
 
-        row_vals = [
-            new_id,
-            c_nombre,
-            c_cuit,
-            c_tipo,
-            c_iva,
-            c_tel,
-            c_email,
-            c_dom,
-            'Activo',
-            c_obs
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
-        return {"status": "success", "id": new_id, "nombre": c_nombre, "cuit": c_cuit, "email": c_email}
+        return self._run_tx("add_cliente", _tx)
 
     def update_cliente(self, c_id, cdata):
         validation = self.validate_cliente(cdata, exclude_id=c_id)
         if not validation['valid']:
             return {"status": "error", "message": validation['message'], "field": validation.get('field')}
 
-        wb = self.load_wb(data_only=False)
-        ws = wb['CLIENTES']
-        
-        headers, rows = self._read_sheet_rows(ws)
-        target_row_idx = None
-        for r in rows:
-            if str(r.get('ID cliente') or r.get('ID')).strip() == str(c_id).strip():
-                target_row_idx = r['_row_idx']
-                break
-
-        nom_val = cdata.get('nombre') or cdata.get('razon_social')
+        nom_val = cdata.get('nombre') if 'nombre' in cdata else cdata.get('razon_social')
         cuit_val = cdata.get('cuit')
         tipo_val = cdata.get('tipo')
-        iva_val = cdata.get('condicion_iva') or cdata.get('iva')
+        iva_val = cdata.get('condicion_iva') if 'condicion_iva' in cdata else cdata.get('iva')
         tel_val = cdata.get('telefono')
-        mail_val = cdata.get('email') or cdata.get('correo')
+        mail_val = cdata.get('email') if 'email' in cdata else cdata.get('correo')
         dom_val = cdata.get('domicilio')
         est_val = cdata.get('estado')
         obs_val = cdata.get('observaciones')
 
-        if target_row_idx:
-            if nom_val is not None: ws.cell(target_row_idx, 2, nom_val)
-            if cuit_val is not None: ws.cell(target_row_idx, 3, cuit_val)
-            if tipo_val is not None: ws.cell(target_row_idx, 4, tipo_val)
-            if iva_val is not None: ws.cell(target_row_idx, 5, iva_val)
-            if tel_val is not None: ws.cell(target_row_idx, 6, tel_val)
-            if mail_val is not None: ws.cell(target_row_idx, 7, mail_val)
-            if dom_val is not None: ws.cell(target_row_idx, 8, dom_val)
-            if est_val is not None: ws.cell(target_row_idx, 9, est_val)
-            if obs_val is not None: ws.cell(target_row_idx, 10, obs_val)
-            wb.save(self.excel_path)
+        def _tx(conn):
+            update_fields = []
+            params = {'cid': str(c_id).strip()}
+            if nom_val is not None:
+                update_fields.append("razon_social = :nom")
+                params['nom'] = str(nom_val).strip()
+            if cuit_val is not None:
+                update_fields.append("cuit_cuil = :cuit")
+                params['cuit'] = str(cuit_val).strip()
+            if tipo_val is not None:
+                update_fields.append("tipo_cliente = :tipo")
+                params['tipo'] = str(tipo_val).strip()
+            if iva_val is not None:
+                update_fields.append("condicion_iva = :iva")
+                params['iva'] = str(iva_val).strip()
+            if tel_val is not None:
+                update_fields.append("telefono = :tel")
+                params['tel'] = str(tel_val).strip()
+            if mail_val is not None:
+                update_fields.append("correo = :correo")
+                params['correo'] = str(mail_val).strip()
+            if dom_val is not None:
+                update_fields.append("domicilio = :dom")
+                params['dom'] = str(dom_val).strip()
+            if est_val is not None:
+                update_fields.append("estado = :estado")
+                params['estado'] = str(est_val).strip()
+            if obs_val is not None:
+                update_fields.append("observaciones = :obs")
+                params['obs'] = str(obs_val).strip()
 
-        # Actualización directa en Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                update_fields = []
-                params = {'cid': c_id}
-                if nom_val is not None:
-                    update_fields.append("razon_social = :nom")
-                    params['nom'] = str(nom_val).strip()
-                if cuit_val is not None:
-                    update_fields.append("cuit_cuil = :cuit")
-                    params['cuit'] = str(cuit_val).strip()
-                if tipo_val is not None:
-                    update_fields.append("tipo_cliente = :tipo")
-                    params['tipo'] = str(tipo_val).strip()
-                if iva_val is not None:
-                    update_fields.append("condicion_iva = :iva")
-                    params['iva'] = str(iva_val).strip()
-                if tel_val is not None:
-                    update_fields.append("telefono = :tel")
-                    params['tel'] = str(tel_val).strip()
-                if mail_val is not None:
-                    update_fields.append("correo = :correo")
-                    params['correo'] = str(mail_val).strip()
-                if dom_val is not None:
-                    update_fields.append("domicilio = :dom")
-                    params['dom'] = str(dom_val).strip()
-                if est_val is not None:
-                    update_fields.append("estado = :estado")
-                    params['estado'] = str(est_val).strip()
-                if obs_val is not None:
-                    update_fields.append("observaciones = :obs")
-                    params['obs'] = str(obs_val).strip()
+            if update_fields:
+                update_fields.append("updated_at = NOW()")
+                sql = f"UPDATE clientes SET {', '.join(update_fields)} WHERE id_cliente = :cid RETURNING razon_social"
+                row = conn.execute(text(sql), params).fetchone()
+                if not row:
+                    return {"status": "error", "message": f"Cliente {c_id} no encontrado."}
+                final_nom = row[0]
+            else:
+                row = conn.execute(text("SELECT razon_social FROM clientes WHERE id_cliente = :cid"), {'cid': str(c_id).strip()}).fetchone()
+                if not row:
+                    return {"status": "error", "message": f"Cliente {c_id} no encontrado."}
+                final_nom = row[0]
+            return {"status": "success", "id": str(c_id).strip(), "nombre": final_nom}
 
-                if update_fields:
-                    update_fields.append("updated_at = NOW()")
-                    sql = f"UPDATE clientes SET {', '.join(update_fields)} WHERE id_cliente = :cid"
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text(sql), params)
-            except Exception as e:
-                print(f"[update_cliente Supabase Direct Update Error] {e}")
-                return {"status": "error", "message": f"Error al actualizar cliente en base de datos: {str(e)}"}
-
-        final_nom = nom_val or (ws.cell(target_row_idx, 2).value if target_row_idx else c_id)
-        return {"status": "success", "id": c_id, "nombre": final_nom}
+        return self._run_tx("update_cliente", _tx)
 
     def check_cliente_dependencies(self, c_id, client_name="", cuit=""):
-        """Verifica si el cliente posee registros activos en VIAJES, INGRESOS, PRESUPUESTOS o CUENTAS_CORRIENTES."""
+        """Verifica en Supabase si el cliente posee registros activos en VIAJES, INGRESOS, PRESUPUESTOS o CUENTAS_CORRIENTES."""
         c_id = str(c_id or '').strip()
         client_name = str(client_name or '').strip().lower()
         cuit = str(cuit or '').strip()
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v = conn.execute(text("""
-                        SELECT count(*) FROM viajes 
-                        WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
-                    """), {'cname': client_name, 'cid': c_id}).scalar() or 0
-                    
-                    i = conn.execute(text("""
-                        SELECT count(*) FROM ingresos 
-                        WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid OR (:cuit <> '' AND cuit_cuil = :cuit)
-                    """), {'cname': client_name, 'cid': c_id, 'cuit': cuit}).scalar() or 0
-                    
-                    p = conn.execute(text("""
-                        SELECT count(*) FROM presupuestos 
-                        WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
-                    """), {'cname': client_name, 'cid': c_id}).scalar() or 0
-                    
-                    cc = conn.execute(text("""
-                        SELECT count(*) FROM cuentas_corrientes 
-                        WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
-                    """), {'cname': client_name, 'cid': c_id}).scalar() or 0
-                    
-                    return {
-                        'viajes': int(v),
-                        'ingresos': int(i),
-                        'presupuestos': int(p),
-                        'cuentas_corrientes': int(cc),
-                        'total': int(v + i + p + cc)
-                    }
-            except Exception as e:
-                print(f"[check_cliente_dependencies DB Error] {e}")
-
-        # Fallback usando las hojas de Excel
-        wb = self.load_wb(data_only=True)
-        v, i, p, cc = 0, 0, 0, 0
-        if 'VIAJES' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['VIAJES'])
-            v = sum(1 for r in rows if str(r.get('Cliente', '')).strip().lower() == client_name or str(r.get('Cliente', '')).strip() == c_id)
-        if 'INGRESOS' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['INGRESOS'])
-            i = sum(1 for r in rows if str(r.get('Cliente', '')).strip().lower() == client_name or str(r.get('Cliente', '')).strip() == c_id or (cuit and str(r.get('CUIT/CUIL', '')).strip() == cuit))
-        if 'PRESUPUESTOS' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['PRESUPUESTOS'])
-            p = sum(1 for r in rows if str(r.get('Cliente', '')).strip().lower() == client_name or str(r.get('Cliente', '')).strip() == c_id)
-        if 'CUENTAS_CORRIENTES' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['CUENTAS_CORRIENTES'])
-            cc = sum(1 for r in rows if str(r.get('Cliente', '')).strip().lower() == client_name or str(r.get('Cliente', '')).strip() == c_id)
+        with self._read_conn() as conn:
+            v = conn.execute(text("""
+                SELECT count(*) FROM viajes
+                WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
+            """), {'cname': client_name, 'cid': c_id}).scalar() or 0
+            i = conn.execute(text("""
+                SELECT count(*) FROM ingresos
+                WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid OR (:cuit <> '' AND cuit_cuil = :cuit)
+            """), {'cname': client_name, 'cid': c_id, 'cuit': cuit}).scalar() or 0
+            p = conn.execute(text("""
+                SELECT count(*) FROM presupuestos
+                WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
+            """), {'cname': client_name, 'cid': c_id}).scalar() or 0
+            cc = conn.execute(text("""
+                SELECT count(*) FROM cuentas_corrientes
+                WHERE LOWER(TRIM(cliente)) = :cname OR TRIM(cliente) = :cid
+            """), {'cname': client_name, 'cid': c_id}).scalar() or 0
 
         return {
-            'viajes': v,
-            'ingresos': i,
-            'presupuestos': p,
-            'cuentas_corrientes': cc,
-            'total': v + i + p + cc
+            'viajes': int(v),
+            'ingresos': int(i),
+            'presupuestos': int(p),
+            'cuentas_corrientes': int(cc),
+            'total': int(v + i + p + cc)
         }
 
     def delete_cliente(self, c_id):
-        wb = self.load_wb(data_only=False)
-        ws = wb['CLIENTES']
-        
-        headers, rows = self._read_sheet_rows(ws)
-        target_row_idx = None
-        client_data = None
-        for r in rows:
-            if str(r.get('ID cliente') or r.get('ID')).strip() == str(c_id).strip():
-                target_row_idx = r['_row_idx']
-                client_data = r
-                break
+        cid_clean = str(c_id or '').strip()
+        with self._read_conn() as conn:
+            row = conn.execute(
+                text("SELECT razon_social, cuit_cuil FROM clientes WHERE id_cliente = :cid"),
+                {'cid': cid_clean}
+            ).fetchone()
+        if not row:
+            return {"status": "error", "message": f"Cliente {cid_clean} no encontrado."}
 
-        if not target_row_idx:
-            # Si ya no está en Excel, asegurarse de borrarlo en Supabase
-            if self.supabase_service and self.supabase_service.is_connected():
-                from supabase_sync import delete_row_from_supabase
-                delete_row_from_supabase(self.supabase_service.engine, 'CLIENTES', c_id)
-                return {"status": "success", "id": c_id}
-            return {"status": "error", "message": f"Cliente {c_id} no encontrado."}
-
-        c_name = str(client_data.get('Razón social / Nombre') or client_data.get('Nombre') or '').strip()
-        c_cuit = str(client_data.get('CUIT/CUIL') or client_data.get('CUIT') or '').strip()
-
-        # Validación de dependencias
-        deps = self.check_cliente_dependencies(c_id, c_name, c_cuit)
+        c_name = str(row[0] or '').strip()
+        c_cuit = str(row[1] or '').strip()
+        deps = self.check_cliente_dependencies(cid_clean, c_name, c_cuit)
         if deps['total'] > 0:
             details = []
             if deps['viajes']: details.append(f"{deps['viajes']} viaje(s)")
             if deps['ingresos']: details.append(f"{deps['ingresos']} factura(s)/ingreso(s)")
             if deps['presupuestos']: details.append(f"{deps['presupuestos']} presupuesto(s)")
             if deps['cuentas_corrientes']: details.append(f"{deps['cuentas_corrientes']} movimiento(s) de cuenta corriente")
-            nombre_display = c_name if c_name else c_id
+            nombre_display = c_name if c_name else cid_clean
             return {
                 "status": "error",
-                "message": f"No se puede eliminar el cliente '{nombre_display}' ({c_id}) porque tiene operaciones asociadas: {', '.join(details)}. Elimine o reasigne sus comprobantes para preservar la integridad contable."
+                "message": f"No se puede eliminar el cliente '{nombre_display}' ({cid_clean}) porque tiene operaciones asociadas: {', '.join(details)}. Elimine o reasigne sus comprobantes para preservar la integridad contable."
             }
 
-        ws.delete_rows(target_row_idx)
-        wb.save(self.excel_path)
+        def _tx(conn):
+            conn.execute(text("DELETE FROM clientes WHERE id_cliente = :cid"), {'cid': cid_clean})
+            return {"status": "success", "id": cid_clean}
 
-        # Eliminación directa en Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from supabase_sync import delete_row_from_supabase
-            delete_row_from_supabase(self.supabase_service.engine, 'CLIENTES', c_id)
-
-        return {"status": "success", "id": c_id}
+        return self._run_tx("delete_cliente", _tx)
 
     def add_unidad(self, udata):
-        wb = self.load_wb(data_only=False)
-        ws = wb['UNIDADES']
-        new_id = self._get_next_entity_id(ws, 'UNI')
-        
-        # Sincronizar ID correlativo con Supabase si corresponde
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_unidad FROM unidades WHERE id_unidad LIKE 'UNI-%'")).fetchall()
-                    max_num = 0
-                    for (uid_val,) in max_id_rows:
-                        try:
-                            num = int(str(uid_val).split('-')[-1])
-                            if num > max_num:
-                                max_num = num
-                        except:
-                            pass
-                    wb_num = int(new_id.split('-')[-1]) if '-' in new_id else 0
-                    if max_num >= wb_num:
-                        new_id = f"UNI-{max_num + 1:06d}"
-            except Exception as e:
-                print(f"[add_unidad Supabase ID Error] {e}")
-
         u_tipo = str(udata.get('tipo', 'Camión')).strip()
         u_desc = str(udata.get('descripcion', '')).strip()
         u_pat = str(udata.get('patente') or udata.get('dominio_patente', '')).strip()
@@ -3835,217 +2740,115 @@ class DataManager:
         u_rto = self._clean_date(udata.get('rto_vence') or udata.get('rto_itv_vence'))
         u_obs = str(udata.get('observaciones', '')).strip()
 
-        # Inserción directa y síncrona en Supabase PostgreSQL
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO unidades (
-                            id_unidad, tipo, descripcion, dominio_patente, marca, modelo,
-                            anio, estado, seguro_vence, rto_itv_vence, observaciones, updated_at
-                        ) VALUES (
-                            :id, :tipo, :desc, :pat, :marca, :modelo,
-                            :anio, 'Activo', :seg, :rto, :obs, NOW()
-                        )
-                        ON CONFLICT (id_unidad) DO UPDATE SET
-                            tipo = EXCLUDED.tipo,
-                            descripcion = EXCLUDED.descripcion,
-                            dominio_patente = EXCLUDED.dominio_patente,
-                            marca = EXCLUDED.marca,
-                            modelo = EXCLUDED.modelo,
-                            anio = EXCLUDED.anio,
-                            estado = 'Activo',
-                            seguro_vence = EXCLUDED.seguro_vence,
-                            rto_itv_vence = EXCLUDED.rto_itv_vence,
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW()
-                    """), {
-                        'id': new_id,
-                        'tipo': u_tipo,
-                        'desc': u_desc,
-                        'pat': u_pat or None,
-                        'marca': u_marca,
-                        'modelo': u_modelo,
-                        'anio': u_anio,
-                        'seg': u_seg,
-                        'rto': u_rto,
-                        'obs': u_obs
-                    })
-            except Exception as e:
-                print(f"[add_unidad Supabase Direct Insert Error] {e}")
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'unidades', 'UNI', 'id_unidad')
+            conn.execute(text("""
+                INSERT INTO unidades (
+                    id_unidad, tipo, descripcion, dominio_patente, marca, modelo,
+                    anio, estado, seguro_vence, rto_itv_vence, observaciones, updated_at
+                ) VALUES (
+                    :id, :tipo, :desc, :pat, :marca, :modelo,
+                    :anio, 'Activo', :seg, :rto, :obs, NOW()
+                )
+            """), {
+                'id': new_id, 'tipo': u_tipo, 'desc': u_desc, 'pat': u_pat or None,
+                'marca': u_marca, 'modelo': u_modelo, 'anio': u_anio,
+                'seg': u_seg, 'rto': u_rto, 'obs': u_obs
+            })
+            return {"status": "success", "id": new_id, "patente": u_pat}
 
-        row_vals = [
-            new_id,
-            u_tipo,
-            u_desc,
-            u_pat,
-            u_marca,
-            u_modelo,
-            udata.get('anio', ''),
-            'Activo',
-            udata.get('seguro_vence', ''),
-            udata.get('rto_vence', ''),
-            '',
-            u_obs
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
-        return {"status": "success", "id": new_id, "patente": u_pat}
+        return self._run_tx("add_unidad", _tx)
 
     def update_unidad(self, u_id, udata):
-        wb = self.load_wb(data_only=False)
-        ws = wb['UNIDADES']
-        
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(u_id).strip():
-                target_row = r
-                break
+        uid_clean = str(u_id or '').strip()
 
-        if target_row:
-            if 'tipo' in udata: ws.cell(target_row, 2, udata['tipo'])
-            if 'descripcion' in udata: ws.cell(target_row, 3, udata['descripcion'])
-            if 'patente' in udata: ws.cell(target_row, 4, udata['patente'])
-            if 'marca' in udata: ws.cell(target_row, 5, udata['marca'])
-            if 'modelo' in udata: ws.cell(target_row, 6, udata['modelo'])
-            if 'anio' in udata: ws.cell(target_row, 7, udata['anio'])
-            if 'seguro_vence' in udata: ws.cell(target_row, 9, udata['seguro_vence'])
-            if 'rto_vence' in udata: ws.cell(target_row, 10, udata['rto_vence'])
-            if 'observaciones' in udata: ws.cell(target_row, 12, udata['observaciones'])
-            wb.save(self.excel_path)
+        def _tx(conn):
+            update_fields = []
+            params = {'uid': uid_clean}
+            if 'tipo' in udata:
+                update_fields.append("tipo = :tipo")
+                params['tipo'] = str(udata['tipo']).strip()
+            if 'descripcion' in udata:
+                update_fields.append("descripcion = :desc")
+                params['desc'] = str(udata['descripcion']).strip()
+            if 'patente' in udata or 'dominio_patente' in udata:
+                update_fields.append("dominio_patente = :pat")
+                params['pat'] = str(udata.get('patente') or udata.get('dominio_patente', '')).strip() or None
+            if 'marca' in udata:
+                update_fields.append("marca = :marca")
+                params['marca'] = str(udata['marca']).strip()
+            if 'modelo' in udata:
+                update_fields.append("modelo = :modelo")
+                params['modelo'] = str(udata['modelo']).strip()
+            if 'anio' in udata:
+                update_fields.append("anio = :anio")
+                params['anio'] = self._clean_int(udata['anio'])
+            if 'seguro_vence' in udata:
+                update_fields.append("seguro_vence = :seg")
+                params['seg'] = self._clean_date(udata['seguro_vence'])
+            if 'rto_vence' in udata or 'rto_itv_vence' in udata:
+                update_fields.append("rto_itv_vence = :rto")
+                params['rto'] = self._clean_date(udata.get('rto_vence') or udata.get('rto_itv_vence'))
+            if 'estado' in udata:
+                update_fields.append("estado = :estado")
+                params['estado'] = str(udata['estado']).strip()
+            if 'observaciones' in udata:
+                update_fields.append("observaciones = :obs")
+                params['obs'] = str(udata['observaciones']).strip()
 
-        # Actualización directa y síncrona en Supabase PostgreSQL
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                update_fields = []
-                params = {'uid': u_id}
-                if 'tipo' in udata:
-                    update_fields.append("tipo = :tipo")
-                    params['tipo'] = str(udata['tipo']).strip()
-                if 'descripcion' in udata:
-                    update_fields.append("descripcion = :desc")
-                    params['desc'] = str(udata['descripcion']).strip()
-                if 'patente' in udata or 'dominio_patente' in udata:
-                    update_fields.append("dominio_patente = :pat")
-                    params['pat'] = str(udata.get('patente') or udata.get('dominio_patente', '')).strip() or None
-                if 'marca' in udata:
-                    update_fields.append("marca = :marca")
-                    params['marca'] = str(udata['marca']).strip()
-                if 'modelo' in udata:
-                    update_fields.append("modelo = :modelo")
-                    params['modelo'] = str(udata['modelo']).strip()
-                if 'anio' in udata:
-                    update_fields.append("anio = :anio")
-                    params['anio'] = self._clean_int(udata['anio'])
-                if 'seguro_vence' in udata:
-                    update_fields.append("seguro_vence = :seg")
-                    params['seg'] = self._clean_date(udata['seguro_vence'])
-                if 'rto_vence' in udata or 'rto_itv_vence' in udata:
-                    update_fields.append("rto_itv_vence = :rto")
-                    params['rto'] = self._clean_date(udata.get('rto_vence') or udata.get('rto_itv_vence'))
-                if 'observaciones' in udata:
-                    update_fields.append("observaciones = :obs")
-                    params['obs'] = str(udata['observaciones']).strip()
+            if update_fields:
+                update_fields.append("updated_at = NOW()")
+                sql = f"UPDATE unidades SET {', '.join(update_fields)} WHERE id_unidad = :uid"
+                res = conn.execute(text(sql), params)
+                if res.rowcount == 0:
+                    return {"status": "error", "message": f"Unidad {uid_clean} no encontrada."}
+            return {"status": "success", "id": uid_clean, "patente": udata.get('patente') or udata.get('dominio_patente')}
 
-                if update_fields:
-                    update_fields.append("updated_at = NOW()")
-                    sql = f"UPDATE unidades SET {', '.join(update_fields)} WHERE id_unidad = :uid"
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text(sql), params)
-            except Exception as e:
-                print(f"[update_unidad Supabase Direct Update Error] {e}")
-
-        if not target_row and not (self.supabase_service and self.supabase_service.is_connected()):
-            return {"status": "error", "message": f"Unidad {u_id} no encontrada."}
-
-        return {"status": "success", "id": u_id, "patente": udata.get('patente')}
+        return self._run_tx("update_unidad", _tx)
 
     def check_unidad_dependencies(self, u_id, patente=""):
         u_id = str(u_id or '').strip()
         patente = str(patente or '').strip().lower()
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    pat_pattern = f"%{patente}%" if (patente and len(patente) >= 3) else "__NO_PAT__"
-                    v = conn.execute(text("""
-                        SELECT count(*) FROM viajes 
-                        WHERE LOWER(unidad) LIKE :pat OR TRIM(unidad) = :uid
-                    """), {'pat': pat_pattern, 'uid': u_id}).scalar() or 0
-                    o = conn.execute(text("""
-                        SELECT count(*) FROM ordenes_compra 
-                        WHERE LOWER(unidad) LIKE :pat OR TRIM(unidad) = :uid
-                    """), {'pat': pat_pattern, 'uid': u_id}).scalar() or 0
-                    return {'viajes': int(v), 'ordenes': int(o), 'total': int(v + o)}
-            except Exception as e:
-                print(f"[check_unidad_dependencies DB Error] {e}")
-
-        wb = self.load_wb(data_only=True)
-        v, o = 0, 0
-        if 'VIAJES' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['VIAJES'])
-            v = sum(1 for r in rows if (patente and len(patente) >= 3 and patente in str(r.get('Unidad', '')).strip().lower()) or str(r.get('Unidad', '')).strip() == u_id)
-        if 'ORDENES_COMPRA' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['ORDENES_COMPRA'])
-            o = sum(1 for r in rows if (patente and len(patente) >= 3 and patente in str(r.get('Unidad', '')).strip().lower()) or str(r.get('Unidad', '')).strip() == u_id)
-        return {'viajes': v, 'ordenes': o, 'total': v + o}
+        with self._read_conn() as conn:
+            pat_pattern = f"%{patente}%" if (patente and len(patente) >= 3) else "__NO_PAT__"
+            v = conn.execute(text("""
+                SELECT count(*) FROM viajes
+                WHERE LOWER(COALESCE(unidad, '')) LIKE :pat OR TRIM(COALESCE(unidad, '')) = :uid
+            """), {'pat': pat_pattern, 'uid': u_id}).scalar() or 0
+            o = conn.execute(text("""
+                SELECT count(*) FROM ordenes_compra
+                WHERE LOWER(COALESCE(unidad, '')) LIKE :pat OR TRIM(COALESCE(unidad, '')) = :uid
+            """), {'pat': pat_pattern, 'uid': u_id}).scalar() or 0
+        return {'viajes': int(v), 'ordenes': int(o), 'total': int(v + o)}
 
     def delete_unidad(self, u_id):
-        wb = self.load_wb(data_only=False)
-        ws = wb['UNIDADES']
-        
-        target_row = None
-        patente = ""
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(u_id).strip():
-                target_row = r
-                patente = str(ws.cell(r, 4).value or '').strip()
-                break
-        
-        if not target_row:
-            if self.supabase_service and self.supabase_service.is_connected():
-                from supabase_sync import delete_row_from_supabase
-                delete_row_from_supabase(self.supabase_service.engine, 'UNIDADES', u_id)
-                return {"status": "success", "id": u_id}
-            return {"status": "error", "message": f"Unidad {u_id} no encontrada."}
+        uid_clean = str(u_id or '').strip()
+        with self._read_conn() as conn:
+            row = conn.execute(
+                text("SELECT dominio_patente FROM unidades WHERE id_unidad = :uid"),
+                {'uid': uid_clean}
+            ).fetchone()
+        if not row:
+            return {"status": "error", "message": f"Unidad {uid_clean} no encontrada."}
 
-        deps = self.check_unidad_dependencies(u_id, patente)
+        patente = str(row[0] or '').strip()
+        deps = self.check_unidad_dependencies(uid_clean, patente)
         if deps['total'] > 0:
             details = []
             if deps['viajes']: details.append(f"{deps['viajes']} viaje(s)")
             if deps['ordenes']: details.append(f"{deps['ordenes']} orden(es) de compra")
             return {
                 "status": "error",
-                "message": f"No se puede eliminar la unidad '{patente or u_id}' porque está asignada a: {', '.join(details)}. Elimine o reasigne sus registros primero."
+                "message": f"No se puede eliminar la unidad '{patente or uid_clean}' porque está asignada a: {', '.join(details)}. Elimine o reasigne sus registros primero."
             }
 
-        ws.delete_rows(target_row)
-        wb.save(self.excel_path)
+        def _tx(conn):
+            conn.execute(text("DELETE FROM unidades WHERE id_unidad = :uid"), {'uid': uid_clean})
+            return {"status": "success", "id": uid_clean}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from supabase_sync import delete_row_from_supabase
-            delete_row_from_supabase(self.supabase_service.engine, 'UNIDADES', u_id)
-
-        return {"status": "success", "id": u_id}
+        return self._run_tx("delete_unidad", _tx)
 
     def add_empleado(self, edata):
-        import json
-        wb = self.load_wb(data_only=False)
-        ws = wb['EMPLEADOS']
-
-        max_num = 0
-        for r in range(5, ws.max_row + 1):
-            val = str(ws.cell(r, 1).value or '').strip()
-            if val.startswith('EMP-'):
-                try:
-                    num = int(val.split('-')[-1])
-                    if num > max_num: max_num = num
-                except: pass
-
-        new_id = f"EMP-{max_num + 1:06d}"
-
         licencias = edata.get('licencias', [])
         if licencias and isinstance(licencias, list):
             tipo_lic = ", ".join(l.get('tipo', '') for l in licencias if l.get('tipo'))
@@ -4063,181 +2866,84 @@ class DataManager:
         clean_dni = re.sub(r'\D', '', raw_dni)[:8] if raw_dni else ''
         raw_cbu = str(edata.get('cbu', '')).strip()
         clean_cbu = re.sub(r'\D', '', raw_cbu)[:22] if raw_cbu else ''
-        alias_cbu = str(edata.get('alias_cbu', '')).strip() # Preservar mayúsculas y minúsculas exactas
+        alias_cbu = str(edata.get('alias_cbu', '')).strip()
+        sueldo_val = self._to_float(edata.get('sueldo_fijo', 0))
+        com_pct_val = max(0.0, min(100.0, self._to_float(edata.get('comision_pct', 0))))
 
-        # Inserción directa en Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_empleado FROM empleados WHERE id_empleado LIKE 'EMP-%'")).fetchall()
-                    for (eid_val,) in max_id_rows:
-                        try:
-                            num = int(str(eid_val).split('-')[-1])
-                            if num > max_num:
-                                max_num = num
-                        except:
-                            pass
-                    new_id = f"EMP-{max_num + 1:06d}"
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO empleados (
-                            id_empleado, apellido_nombre, dni, cuil, fecha_nacimiento,
-                            estado_civil, domicilio_real_actual, barrio_zona, localidad,
-                            telefono, email, contacto_emergencia, vinculo_parentesco,
-                            domicilio_contacto, localidad_contacto, telefono_contacto,
-                            banco, titular_cuenta, cbu, alias_cbu,
-                            fecha_inicio, puesto, jornada, modalidad_trabajo,
-                            sueldo_fijo, sueldo_basico, comision_pct, modalidad_pago,
-                            seguro_art, tipo_licencia, licencia_vence,
-                            talle_remera, talle_campera, talle_pantalon, calzado,
-                            estado, observaciones, updated_at
-                        ) VALUES (
-                            :id, :nom, :dni, :cuil, :fnac,
-                            :eciv, :dom, :barr, :loc,
-                            :tel, :email, :em_nom, :em_vin,
-                            :em_dom, :em_loc, :em_tel,
-                            :banco, :titular, :cbu, :alias,
-                            :finicio, :puesto, :jornada, :mod_trab,
-                            :sueldo, :sueldo, :com_pct, :mod_pago,
-                            :art, :tipo_lic, :lic_vence,
-                            :tremera, :tcampera, :tpantalon, :calzado,
-                            :estado, :obs, NOW()
-                        )
-                        ON CONFLICT (id_empleado) DO UPDATE SET
-                            apellido_nombre = EXCLUDED.apellido_nombre,
-                            dni = EXCLUDED.dni,
-                            cuil = EXCLUDED.cuil,
-                            fecha_nacimiento = EXCLUDED.fecha_nacimiento,
-                            estado_civil = EXCLUDED.estado_civil,
-                            domicilio_real_actual = EXCLUDED.domicilio_real_actual,
-                            barrio_zona = EXCLUDED.barrio_zona,
-                            localidad = EXCLUDED.localidad,
-                            telefono = EXCLUDED.telefono,
-                            email = EXCLUDED.email,
-                            contacto_emergencia = EXCLUDED.contacto_emergencia,
-                            vinculo_parentesco = EXCLUDED.vinculo_parentesco,
-                            domicilio_contacto = EXCLUDED.domicilio_contacto,
-                            localidad_contacto = EXCLUDED.localidad_contacto,
-                            telefono_contacto = EXCLUDED.telefono_contacto,
-                            banco = EXCLUDED.banco,
-                            titular_cuenta = EXCLUDED.titular_cuenta,
-                            cbu = EXCLUDED.cbu,
-                            alias_cbu = EXCLUDED.alias_cbu,
-                            fecha_inicio = EXCLUDED.fecha_inicio,
-                            puesto = EXCLUDED.puesto,
-                            jornada = EXCLUDED.jornada,
-                            modalidad_trabajo = EXCLUDED.modalidad_trabajo,
-                            sueldo_fijo = EXCLUDED.sueldo_fijo,
-                            sueldo_basico = EXCLUDED.sueldo_basico,
-                            comision_pct = EXCLUDED.comision_pct,
-                            modalidad_pago = EXCLUDED.modalidad_pago,
-                            seguro_art = EXCLUDED.seguro_art,
-                            tipo_licencia = EXCLUDED.tipo_licencia,
-                            licencia_vence = EXCLUDED.licencia_vence,
-                            talle_remera = EXCLUDED.talle_remera,
-                            talle_campera = EXCLUDED.talle_campera,
-                            talle_pantalon = EXCLUDED.talle_pantalon,
-                            calzado = EXCLUDED.calzado,
-                            estado = EXCLUDED.estado,
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id': new_id,
-                        'nom': edata.get('nombre', ''),
-                        'dni': clean_dni,
-                        'cuil': edata.get('cuil', ''),
-                        'fnac': edata.get('fecha_nacimiento') or None,
-                        'eciv': edata.get('estado_civil', 'Soltero'),
-                        'dom': edata.get('domicilio', ''),
-                        'barr': edata.get('barrio', ''),
-                        'loc': edata.get('localidad', ''),
-                        'tel': edata.get('telefono', ''),
-                        'email': edata.get('email', ''),
-                        'em_nom': edata.get('emergencia_nombre', ''),
-                        'em_vin': edata.get('emergencia_vinculo', ''),
-                        'em_dom': edata.get('emergencia_domicilio', ''),
-                        'em_loc': edata.get('emergencia_localidad', ''),
-                        'em_tel': edata.get('emergencia_telefono', ''),
-                        'banco': edata.get('banco', ''),
-                        'titular': edata.get('titular_cuenta', ''),
-                        'cbu': clean_cbu,
-                        'alias': alias_cbu,
-                        'finicio': edata.get('fecha_inicio') or None,
-                        'puesto': edata.get('puesto', 'Chofer'),
-                        'jornada': edata.get('jornada', 'Completa'),
-                        'mod_trab': edata.get('modalidad_trabajo', ''),
-                        'sueldo': self._to_float(edata.get('sueldo_fijo', 0)),
-                        'com_pct': max(0.0, min(100.0, self._to_float(edata.get('comision_pct', 0)))),
-                        'mod_pago': edata.get('modalidad_pago', 'Transferencia'),
-                        'art': edata.get('seguro_art', ''),
-                        'tipo_lic': tipo_lic,
-                        'lic_vence': lic_vence,
-                        'tremera': edata.get('talle_remera', 'M'),
-                        'tcampera': edata.get('talle_campera', 'M'),
-                        'tpantalon': str(edata.get('talle_pantalon', '42')).strip(),
-                        'calzado': str(edata.get('calzado', '40')).strip(),
-                        'estado': str(edata.get('estado') or 'Activo').strip(),
-                        'obs': edata.get('observaciones', '')
-                    })
-            except Exception as e:
-                print(f"[add_empleado Supabase Direct Insert Error] {e}")
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'empleados', 'EMP', 'id_empleado')
+            conn.execute(text("""
+                INSERT INTO empleados (
+                    id_empleado, apellido_nombre, dni, cuil, fecha_nacimiento,
+                    estado_civil, domicilio_real_actual, barrio_zona, localidad,
+                    telefono, email, contacto_emergencia, vinculo_parentesco,
+                    domicilio_contacto, localidad_contacto, telefono_contacto,
+                    banco, titular_cuenta, cbu, alias_cbu,
+                    fecha_inicio, fecha_ingreso, puesto, jornada, modalidad_trabajo,
+                    remuneracion, sueldo_fijo, sueldo_basico, comision_pct, modalidad_pago,
+                    seguro_art, tipo_licencia, licencia_vence,
+                    talle_remera, talle_campera, talle_pantalon, calzado,
+                    estado, observaciones, updated_at
+                ) VALUES (
+                    :id, :nom, :dni, :cuil, :fnac,
+                    :eciv, :dom, :barr, :loc,
+                    :tel, :email, :em_nom, :em_vin,
+                    :em_dom, :em_loc, :em_tel,
+                    :banco, :titular, :cbu, :alias,
+                    :finicio, :finicio, :puesto, :jornada, :mod_trab,
+                    :remu, :sueldo, :sueldo, :com_pct, :mod_pago,
+                    :art, :tipo_lic, :lic_vence,
+                    :tremera, :tcampera, :tpantalon, :calzado,
+                    :estado, :obs, NOW()
+                )
+            """), {
+                'id': new_id,
+                'nom': edata.get('nombre', ''),
+                'dni': clean_dni,
+                'cuil': edata.get('cuil', ''),
+                'fnac': self._clean_date(edata.get('fecha_nacimiento')),
+                'eciv': edata.get('estado_civil', 'Soltero'),
+                'dom': edata.get('domicilio', ''),
+                'barr': edata.get('barrio', ''),
+                'loc': edata.get('localidad', ''),
+                'tel': edata.get('telefono', ''),
+                'email': edata.get('email', ''),
+                'em_nom': edata.get('emergencia_nombre', ''),
+                'em_vin': edata.get('emergencia_vinculo', ''),
+                'em_dom': edata.get('emergencia_domicilio', ''),
+                'em_loc': edata.get('emergencia_localidad', ''),
+                'em_tel': edata.get('emergencia_telefono', ''),
+                'banco': edata.get('banco', ''),
+                'titular': edata.get('titular_cuenta', ''),
+                'cbu': clean_cbu,
+                'alias': alias_cbu,
+                'finicio': self._clean_date(edata.get('fecha_inicio')),
+                'puesto': edata.get('puesto', 'Chofer'),
+                'jornada': edata.get('jornada', 'Completa'),
+                'mod_trab': edata.get('modalidad_trabajo', ''),
+                'remu': str(edata.get('remuneracion', '') or '').strip(),
+                'sueldo': sueldo_val,
+                'com_pct': com_pct_val,
+                'mod_pago': edata.get('modalidad_pago', 'Transferencia'),
+                'art': edata.get('seguro_art', ''),
+                'tipo_lic': tipo_lic,
+                'lic_vence': lic_vence,
+                'tremera': edata.get('talle_remera', 'M'),
+                'tcampera': edata.get('talle_campera', 'M'),
+                'tpantalon': str(edata.get('talle_pantalon', '42')).strip(),
+                'calzado': str(edata.get('calzado', '40')).strip(),
+                'estado': str(edata.get('estado') or 'Activo').strip(),
+                'obs': edata.get('observaciones', '')
+            })
+            return {"status": "success", "id": new_id, "nombre": edata.get('nombre')}
 
-        row_vals = [
-            new_id,
-            edata.get('nombre', ''),
-            clean_dni,
-            edata.get('cuil', ''),
-            edata.get('fecha_nacimiento', ''),
-            edata.get('estado_civil', 'Soltero'),
-            edata.get('domicilio', ''),
-            edata.get('barrio', ''),
-            edata.get('localidad', ''),
-            edata.get('telefono', ''),
-            edata.get('email', ''),
-            edata.get('emergencia_nombre', ''),
-            edata.get('emergencia_vinculo', ''),
-            edata.get('emergencia_domicilio', ''),
-            edata.get('emergencia_localidad', ''),
-            edata.get('emergencia_telefono', ''),
-            edata.get('banco', ''),
-            edata.get('titular_cuenta', ''),
-            clean_cbu,
-            alias_cbu,
-            edata.get('fecha_inicio', ''),
-            edata.get('puesto', 'Chofer'),
-            edata.get('jornada', 'Completa'),
-            edata.get('modalidad_trabajo', ''),
-            edata.get('remuneracion', ''),
-            edata.get('modalidad_pago', 'Transferencia'),
-            edata.get('seguro_art', ''),
-            tipo_lic,
-            lic_vence,
-            edata.get('talle_remera', 'M'),
-            edata.get('talle_campera', 'M'),
-            str(edata.get('talle_pantalon', '42')).strip(),
-            str(edata.get('calzado', '40')).strip(),
-            str(edata.get('estado') or 'Activo').strip(),
-            edata.get('observaciones', ''),
-            self._to_float(edata.get('sueldo_fijo', 0)),
-            max(0.0, min(100.0, self._to_float(edata.get('comision_pct', 0))))
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
-        return {"status": "success", "id": new_id, "nombre": edata.get('nombre')}
+        return self._run_tx("add_empleado", _tx)
 
     def update_empleado(self, e_id, edata):
-        import json
-        wb = self.load_wb(data_only=False)
-        ws = wb['EMPLEADOS']
-        
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(e_id).strip():
-                target_row = r
-                break
-
+        edata = dict(edata or {})
         licencias = edata.get('licencias', [])
+        tipo_lic = None
+        lic_vence = None
         if licencias and isinstance(licencias, list):
             tipo_lic = ", ".join(l.get('tipo', '') for l in licencias if l.get('tipo'))
             if len(licencias) > 1:
@@ -4262,116 +2968,95 @@ class DataManager:
         if 'calzado' in edata:
             edata['calzado'] = str(edata['calzado']).strip()
 
-        # Actualización directa en Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE empleados SET
-                            apellido_nombre = COALESCE(:nom, apellido_nombre),
-                            dni = COALESCE(:dni, dni),
-                            cuil = COALESCE(:cuil, cuil),
-                            fecha_nacimiento = COALESCE(:fnac, fecha_nacimiento),
-                            estado_civil = COALESCE(:eciv, estado_civil),
-                            domicilio_real_actual = COALESCE(:dom, domicilio_real_actual),
-                            barrio_zona = COALESCE(:barr, barrio_zona),
-                            localidad = COALESCE(:loc, localidad),
-                            telefono = COALESCE(:tel, telefono),
-                            email = COALESCE(:email, email),
-                            contacto_emergencia = COALESCE(:em_nom, contacto_emergencia),
-                            vinculo_parentesco = COALESCE(:em_vin, vinculo_parentesco),
-                            domicilio_contacto = COALESCE(:em_dom, domicilio_contacto),
-                            localidad_contacto = COALESCE(:em_loc, localidad_contacto),
-                            telefono_contacto = COALESCE(:em_tel, telefono_contacto),
-                            banco = COALESCE(:banco, banco),
-                            titular_cuenta = COALESCE(:titular, titular_cuenta),
-                            cbu = COALESCE(:cbu, cbu),
-                            alias_cbu = COALESCE(:alias, alias_cbu),
-                            fecha_inicio = COALESCE(:finicio, fecha_inicio),
-                            puesto = COALESCE(:puesto, puesto),
-                            jornada = COALESCE(:jornada, jornada),
-                            modalidad_trabajo = COALESCE(:mod_trab, modalidad_trabajo),
-                            sueldo_fijo = COALESCE(:sueldo, sueldo_fijo),
-                            sueldo_basico = COALESCE(:sueldo, sueldo_basico),
-                            comision_pct = COALESCE(:com_pct, comision_pct),
-                            modalidad_pago = COALESCE(:mod_pago, modalidad_pago),
-                            seguro_art = COALESCE(:art, seguro_art),
-                            tipo_licencia = COALESCE(:tipo_lic, tipo_licencia),
-                            licencia_vence = COALESCE(:lic_vence, licencia_vence),
-                            talle_remera = COALESCE(:tremera, talle_remera),
-                            talle_campera = COALESCE(:tcampera, talle_campera),
-                            talle_pantalon = COALESCE(:tpantalon, talle_pantalon),
-                            calzado = COALESCE(:calzado, calzado),
-                            estado = COALESCE(:estado, estado),
-                            observaciones = COALESCE(:obs, observaciones),
-                            updated_at = NOW()
-                        WHERE id_empleado = :id
-                    """), {
-                        'id': e_id,
-                        'nom': edata.get('nombre'),
-                        'dni': edata.get('dni'),
-                        'cuil': edata.get('cuil'),
-                        'fnac': (edata.get('fecha_nacimiento') or None) if 'fecha_nacimiento' in edata else None,
-                        'eciv': edata.get('estado_civil'),
-                        'dom': edata.get('domicilio'),
-                        'barr': edata.get('barrio'),
-                        'loc': edata.get('localidad'),
-                        'tel': edata.get('telefono'),
-                        'email': edata.get('email'),
-                        'em_nom': edata.get('emergencia_nombre'),
-                        'em_vin': edata.get('emergencia_vinculo'),
-                        'em_dom': edata.get('emergencia_domicilio'),
-                        'em_loc': edata.get('emergencia_localidad'),
-                        'em_tel': edata.get('emergencia_telefono'),
-                        'banco': edata.get('banco'),
-                        'titular': edata.get('titular_cuenta'),
-                        'cbu': edata.get('cbu'),
-                        'alias': edata.get('alias_cbu'),
-                        'finicio': (edata.get('fecha_inicio') or None) if 'fecha_inicio' in edata else None,
-                        'puesto': edata.get('puesto'),
-                        'jornada': edata.get('jornada'),
-                        'mod_trab': edata.get('modalidad_trabajo'),
-                        'sueldo': self._to_float(edata['sueldo_fijo']) if 'sueldo_fijo' in edata else None,
-                        'com_pct': max(0.0, min(100.0, self._to_float(edata['comision_pct']))) if 'comision_pct' in edata else None,
-                        'mod_pago': edata.get('modalidad_pago'),
-                        'art': edata.get('seguro_art'),
-                        'tipo_lic': edata.get('tipo_licencia', tipo_lic if 'licencias' in edata else None),
-                        'lic_vence': edata.get('licencia_vence', lic_vence if 'licencias' in edata else None),
-                        'tremera': edata.get('talle_remera'),
-                        'tcampera': edata.get('talle_campera'),
-                        'tpantalon': str(edata.get('talle_pantalon', '42')).strip() if 'talle_pantalon' in edata else None,
-                        'calzado': str(edata.get('calzado', '40')).strip() if 'calzado' in edata else None,
-                        'estado': str(edata.get('estado')).strip() if edata.get('estado') else None,
-                        'obs': edata.get('observaciones')
-                    })
-            except Exception as e:
-                print(f"[update_empleado Supabase Direct Update Error] {e}")
+        eid_clean = str(e_id or '').strip()
 
-        if target_row:
-            fields_map = {
-                'nombre': 2, 'dni': 3, 'cuil': 4, 'fecha_nacimiento': 5, 'estado_civil': 6,
-                'domicilio': 7, 'barrio': 8, 'localidad': 9, 'telefono': 10, 'email': 11,
-                'emergencia_nombre': 12, 'emergencia_vinculo': 13, 'emergencia_domicilio': 14,
-                'emergencia_localidad': 15, 'emergencia_telefono': 16, 'banco': 17,
-                'titular_cuenta': 18, 'cbu': 19, 'alias_cbu': 20, 'fecha_inicio': 21,
-                'puesto': 22, 'jornada': 23, 'modalidad_trabajo': 24, 'remuneracion': 25,
-                'modalidad_pago': 26, 'seguro_art': 27, 'tipo_licencia': 28, 'licencia_vence': 29,
-                'talle_remera': 30, 'talle_campera': 31, 'talle_pantalon': 32, 'calzado': 33,
-                'estado': 34, 'observaciones': 35, 'sueldo_fijo': 36, 'comision_pct': 37
-            }
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE empleados SET
+                    apellido_nombre = COALESCE(:nom, apellido_nombre),
+                    dni = COALESCE(:dni, dni),
+                    cuil = COALESCE(:cuil, cuil),
+                    fecha_nacimiento = COALESCE(:fnac, fecha_nacimiento),
+                    estado_civil = COALESCE(:eciv, estado_civil),
+                    domicilio_real_actual = COALESCE(:dom, domicilio_real_actual),
+                    barrio_zona = COALESCE(:barr, barrio_zona),
+                    localidad = COALESCE(:loc, localidad),
+                    telefono = COALESCE(:tel, telefono),
+                    email = COALESCE(:email, email),
+                    contacto_emergencia = COALESCE(:em_nom, contacto_emergencia),
+                    vinculo_parentesco = COALESCE(:em_vin, vinculo_parentesco),
+                    domicilio_contacto = COALESCE(:em_dom, domicilio_contacto),
+                    localidad_contacto = COALESCE(:em_loc, localidad_contacto),
+                    telefono_contacto = COALESCE(:em_tel, telefono_contacto),
+                    banco = COALESCE(:banco, banco),
+                    titular_cuenta = COALESCE(:titular, titular_cuenta),
+                    cbu = COALESCE(:cbu, cbu),
+                    alias_cbu = COALESCE(:alias, alias_cbu),
+                    fecha_inicio = COALESCE(:finicio, fecha_inicio),
+                    fecha_ingreso = COALESCE(:finicio, fecha_ingreso),
+                    puesto = COALESCE(:puesto, puesto),
+                    jornada = COALESCE(:jornada, jornada),
+                    modalidad_trabajo = COALESCE(:mod_trab, modalidad_trabajo),
+                    remuneracion = COALESCE(:remu, remuneracion),
+                    sueldo_fijo = COALESCE(:sueldo, sueldo_fijo),
+                    sueldo_basico = COALESCE(:sueldo, sueldo_basico),
+                    comision_pct = COALESCE(:com_pct, comision_pct),
+                    modalidad_pago = COALESCE(:mod_pago, modalidad_pago),
+                    seguro_art = COALESCE(:art, seguro_art),
+                    tipo_licencia = COALESCE(:tipo_lic, tipo_licencia),
+                    licencia_vence = COALESCE(:lic_vence, licencia_vence),
+                    talle_remera = COALESCE(:tremera, talle_remera),
+                    talle_campera = COALESCE(:tcampera, talle_campera),
+                    talle_pantalon = COALESCE(:tpantalon, talle_pantalon),
+                    calzado = COALESCE(:calzado, calzado),
+                    estado = COALESCE(:estado, estado),
+                    observaciones = COALESCE(:obs, observaciones),
+                    updated_at = NOW()
+                WHERE id_empleado = :id
+            """), {
+                'id': eid_clean,
+                'nom': edata.get('nombre'),
+                'dni': edata.get('dni'),
+                'cuil': edata.get('cuil'),
+                'fnac': self._clean_date(edata.get('fecha_nacimiento')) if 'fecha_nacimiento' in edata else None,
+                'eciv': edata.get('estado_civil'),
+                'dom': edata.get('domicilio'),
+                'barr': edata.get('barrio'),
+                'loc': edata.get('localidad'),
+                'tel': edata.get('telefono'),
+                'email': edata.get('email'),
+                'em_nom': edata.get('emergencia_nombre'),
+                'em_vin': edata.get('emergencia_vinculo'),
+                'em_dom': edata.get('emergencia_domicilio'),
+                'em_loc': edata.get('emergencia_localidad'),
+                'em_tel': edata.get('emergencia_telefono'),
+                'banco': edata.get('banco'),
+                'titular': edata.get('titular_cuenta'),
+                'cbu': edata.get('cbu'),
+                'alias': edata.get('alias_cbu'),
+                'finicio': self._clean_date(edata.get('fecha_inicio')) if 'fecha_inicio' in edata else None,
+                'puesto': edata.get('puesto'),
+                'jornada': edata.get('jornada'),
+                'mod_trab': edata.get('modalidad_trabajo'),
+                'remu': str(edata['remuneracion']).strip() if 'remuneracion' in edata else None,
+                'sueldo': self._to_float(edata['sueldo_fijo']) if 'sueldo_fijo' in edata else None,
+                'com_pct': max(0.0, min(100.0, self._to_float(edata['comision_pct']))) if 'comision_pct' in edata else None,
+                'mod_pago': edata.get('modalidad_pago'),
+                'art': edata.get('seguro_art'),
+                'tipo_lic': edata.get('tipo_licencia', tipo_lic if 'licencias' in edata else None),
+                'lic_vence': edata.get('licencia_vence', lic_vence if 'licencias' in edata else None),
+                'tremera': edata.get('talle_remera'),
+                'tcampera': edata.get('talle_campera'),
+                'tpantalon': str(edata.get('talle_pantalon', '42')).strip() if 'talle_pantalon' in edata else None,
+                'calzado': str(edata.get('calzado', '40')).strip() if 'calzado' in edata else None,
+                'estado': str(edata.get('estado')).strip() if edata.get('estado') else None,
+                'obs': edata.get('observaciones')
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Empleado {eid_clean} no encontrado."}
+            return {"status": "success", "id": eid_clean}
 
-            for field, col in fields_map.items():
-                if field in edata:
-                    val = edata[field]
-                    if field == 'sueldo_fijo':
-                        val = max(0.0, self._to_float(val))
-                    elif field == 'comision_pct':
-                        val = max(0.0, min(100.0, self._to_float(val)))
-                    ws.cell(target_row, col, val)
-
-            wb.save(self.excel_path)
-        return {"status": "success", "id": e_id}
+        return self._run_tx("update_empleado", _tx)
 
     def _get_row_prop(self, row, possible_keys):
         if not row: return ''
@@ -4387,79 +3072,25 @@ class DataManager:
                         return str(row[rk]).strip()
         return ''
 
-    def _ensure_novedades_personal_sheet(self, wb):
-        if 'NOVEDADES_PERSONAL' not in wb.sheetnames:
-            ws = wb.create_sheet('NOVEDADES_PERSONAL')
-            ws.cell(1, 1, 'ECONCATIVO - LIBRO DE NOVEDADES Y ADELANTOS DE PERSONAL')
-            ws.cell(2, 1, 'Generado automáticamente por Antigravity Control System')
-            headers = [
-                'ID novedad',
-                'Fecha',
-                'ID empleado',
-                'Empleado',
-                'Tipo',
-                'Concepto',
-                'Monto',
-                'Medio pago',
-                'ID cheque',
-                'N° cheque',
-                'ID liquidacion',
-                'Estado',
-                'Observaciones'
-            ]
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-            return ws
-        return wb['NOVEDADES_PERSONAL']
-
     def get_available_cheques(self):
-        """Returns list of third-party cheques currently in cartera (Estado == 'Disponible')."""
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    res = conn.execute(text("""
-                        SELECT id_cheque, nro_cheque, monto, banco, cliente_emisor, fecha_cobro, tipo
-                        FROM cheques
-                        WHERE LOWER(TRIM(estado)) = 'disponible'
-                        ORDER BY id_cheque DESC
-                    """)).fetchall()
-                    disponibles = []
-                    for r in res:
-                        m = dict(r._mapping)
-                        cid = m.get('id_cheque') or ''
-                        nro = m.get('nro_cheque') or ''
-                        monto = self._to_float(m.get('monto') or 0)
-                        banco = m.get('banco') or ''
-                        emisor = m.get('cliente_emisor') or ''
-                        venc = str(m.get('fecha_cobro') or '')
-                        disponibles.append({
-                            'id': cid,
-                            'nro_cheque': nro,
-                            'monto': monto,
-                            'banco': banco,
-                            'emisor': emisor,
-                            'vencimiento': venc,
-                            'label': f"Cheque N° {nro if nro else cid} - {banco} (${monto:,.2f})"
-                        })
-                    return disponibles
-            except Exception as e:
-                print(f"[DataManager] Warning reading available cheques from Supabase: {e}")
-
-        wb = self.load_wb(data_only=True)
-        if 'CHEQUES' not in wb.sheetnames:
-            return []
-        _, rows = self._read_sheet_rows(wb['CHEQUES'])
-        disponibles = []
-        for r in rows:
-            est = str(self._get_row_prop(r, ['Estado', 'Estado cheque']) or '').strip()
-            if est.lower() == 'disponible':
-                cid = self._get_row_prop(r, ['ID cheque', 'ID'])
-                nro = self._get_row_prop(r, ['N° cheque', 'Número cheque', 'Nro cheque', 'Cheque'])
-                monto = self._to_float(self._get_row_prop(r, ['Importe / Monto', 'Monto', 'Importe']))
-                banco = self._get_row_prop(r, ['Banco emisor', 'Banco'])
-                emisor = self._get_row_prop(r, ['Cliente / Emisor', 'Emisor', 'Cliente'])
-                venc = self._get_row_prop(r, ['Fecha vencimiento', 'Vencimiento'])
+        """Returns list of third-party cheques currently in cartera (Estado == 'Disponible') from Supabase."""
+        from sqlalchemy import text
+        with self._read_conn() as conn:
+            res = conn.execute(text("""
+                SELECT id_cheque, nro_cheque, monto, banco, cliente_emisor, fecha_cobro, tipo
+                FROM cheques
+                WHERE LOWER(TRIM(estado)) = 'disponible'
+                ORDER BY id_cheque DESC
+            """)).fetchall()
+            disponibles = []
+            for r in res:
+                m = dict(r._mapping)
+                cid = m.get('id_cheque') or ''
+                nro = m.get('nro_cheque') or ''
+                monto = self._to_float(m.get('monto') or 0)
+                banco = m.get('banco') or ''
+                emisor = m.get('cliente_emisor') or ''
+                venc = str(m.get('fecha_cobro') or '')
                 disponibles.append({
                     'id': cid,
                     'nro_cheque': nro,
@@ -4467,35 +3098,31 @@ class DataManager:
                     'banco': banco,
                     'emisor': emisor,
                     'vencimiento': venc,
-                    'label': f"Cheque N° {nro} - {banco} (${monto:,.2f})"
+                    'label': f"Cheque N° {nro if nro else cid} - {banco} (${monto:,.2f})"
                 })
-        return disponibles
+            return disponibles
 
     def add_novedad_personal(self, payload):
-        """Registers an advance (Deducción) or expense reimbursement (Reintegro) for an employee in Supabase and Excel mirror.
-        For Deducciones (advances/viáticos), automatically creates a corresponding paid EGRESO and discounts from treasury."""
+        """Registers an advance (Deducción) or expense reimbursement (Reintegro) atomically in Supabase."""
         empleado = payload.get('empleado')
         if not empleado:
             return {"status": "error", "message": "Empleado es requerido."}
-        
+
         monto = self._to_float(payload.get('monto'))
         if monto <= 0:
             return {"status": "error", "message": "El monto debe ser mayor a 0."}
-            
+
         tipo = payload.get('tipo', 'Deducción')
         is_deduccion = 'deduc' in str(tipo).lower() or 'adelant' in str(tipo).lower()
         concepto = payload.get('concepto') or ('Adelanto de Sueldo / Viáticos' if is_deduccion else 'Reintegro de Gastos')
-        fecha = payload.get('fecha') or datetime.now().strftime('%Y-%m-%d')
+        fecha = sanitize_date_str(payload.get('fecha'))
         medio_pago = payload.get('medio_pago', 'Transferencia Bancaria')
         cuenta_origen = str(payload.get('cuenta_origen') or '').strip()
         cheque_id = str(payload.get('cheque_id') or '').strip()
         observaciones = payload.get('observaciones', '')
-        emp_id = str(payload.get('empleado_id') or '').strip()
-        emp_cuit = str(payload.get('cuit') or '').strip()
-        nro_cheque = ''
-        banco_cheque = ''
+        emp_id_init = str(payload.get('empleado_id') or '').strip()
+        emp_cuit_init = str(payload.get('cuit') or '').strip()
 
-        # Determine detailed payment method string for Treasury and Egreso
         if cheque_id:
             medio_egreso = f"Cheque de Terceros ({cheque_id})"
         elif cuenta_origen:
@@ -4510,305 +3137,149 @@ class DataManager:
         else:
             medio_egreso = medio_pago
 
-        # If it is an advance/deduction and not a settlement surplus, validate treasury availability
         if is_deduccion and 'excedente' not in str(medio_pago).lower() and not cheque_id:
             is_valid, disp_amt, acc_name_match, err_msg = self.validate_treasury_disponibilidad(medio_egreso, monto)
             if not is_valid:
                 return {"status": "error", "message": err_msg}
 
-        # 1. Supabase Master Execution
-        nov_id = None
-        egr_id = None
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                nov_id = self.supabase_service.get_next_id('novedades_personal', 'NOV', 'id_novedad')
-                with self.supabase_service.engine.begin() as conn:
-                    if not emp_id or not emp_cuit:
-                        emp_res = conn.execute(text("SELECT id_empleado, cuil, dni FROM empleados WHERE LOWER(apellido_nombre) = LOWER(:emp) LIMIT 1"), {'emp': str(empleado).strip()}).first()
-                        if emp_res:
-                            if not emp_id: emp_id = str(emp_res[0] or '').strip()
-                            if not emp_cuit: emp_cuit = str(emp_res[1] or emp_res[2] or '').strip()
+        def _tx(conn):
+            emp_id = emp_id_init
+            emp_cuit = emp_cuit_init
+            nro_cheque = ''
+            egr_id = None
+            medio_final = medio_egreso
 
-                    if ('cheque' in str(medio_pago).lower()) and cheque_id:
-                        chq_res = conn.execute(text("SELECT nro_cheque, banco FROM cheques WHERE id_cheque = :cid"), {'cid': cheque_id}).first()
-                        if chq_res:
-                            nro_cheque = str(chq_res[0] or '').strip()
-                            banco_cheque = str(chq_res[1] or '').strip()
-                            medio_egreso = f"Cheque N° {nro_cheque} ({banco_cheque})" if nro_cheque else f"Cheque {cheque_id}"
+            nov_id = self._db().next_id_in_tx(conn, 'novedades_personal', 'NOV', 'id_novedad')
 
-                    # If advance (Deducción) and not surplus from liquidation confirmation, create paid Egreso
-                    if is_deduccion and 'excedente' not in str(medio_pago).lower():
-                        egr_id = self.supabase_service.get_next_id('egresos', 'EGR', 'id_egreso')
-                        desc_egreso = f"Adelanto de Sueldo: {concepto} ({medio_egreso})"
-                        obs_egreso = f"[NOVEDAD: {nov_id}] {concepto} | Empleado: {empleado}"
-                        
-                        conn.execute(text("""
-                            INSERT INTO egresos (
-                                id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
-                                proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
-                                empleado, descripcion, neto, iva, total,
-                                estado_pago, importe_pagado, fecha_pago, medio_pago, saldo,
-                                observaciones, created_at, updated_at
-                            ) VALUES (
-                                :id_egreso, CAST(:fecha AS date), CAST(:fecha AS date), 'Adelanto de Sueldo', 'Personal',
-                                :prov, :cuit, 'Recibo de Adelanto', :nov_id, '',
-                                :emp, :desc, :monto, 0, :monto,
-                                'Pagado', :monto, CAST(:fecha AS date), :medio, 0,
-                                :obs, NOW(), NOW()
-                            );
-                        """), {
-                            'id_egreso': egr_id,
-                            'fecha': fecha,
-                            'prov': empleado,
-                            'cuit': emp_cuit,
-                            'nov_id': nov_id,
-                            'emp': emp_id or empleado,
-                            'desc': desc_egreso,
-                            'monto': monto,
-                            'medio': medio_egreso,
-                            'obs': obs_egreso
-                        })
+            if not emp_id or not emp_cuit:
+                emp_res = conn.execute(
+                    text("SELECT id_empleado, cuil, dni FROM empleados WHERE LOWER(apellido_nombre) = LOWER(:emp) LIMIT 1"),
+                    {'emp': str(empleado).strip()}
+                ).first()
+                if emp_res:
+                    if not emp_id: emp_id = str(emp_res[0] or '').strip()
+                    if not emp_cuit: emp_cuit = str(emp_res[1] or emp_res[2] or '').strip()
 
-                    if ('cheque' in str(medio_pago).lower()) and cheque_id:
-                        conn.execute(text("""
-                            UPDATE cheques SET
-                                estado = 'Entregado Personal',
-                                endosado_tenedor = :emp,
-                                destino_usado_en = :destino,
-                                fecha_uso = CAST(:fecha AS date),
-                                id_egreso = :eid,
-                                observaciones = CONCAT(COALESCE(observaciones, ''), ' | Novedad ', :nid),
-                                updated_at = NOW()
-                            WHERE id_cheque = :cid;
-                        """), {
-                            'emp': empleado,
-                            'destino': f"Adelanto/Viático Chofer: {empleado}",
-                            'fecha': fecha,
-                            'eid': egr_id,
-                            'nid': nov_id,
-                            'cid': cheque_id
-                        })
+            if ('cheque' in str(medio_pago).lower()) and cheque_id:
+                chq_res = conn.execute(text("SELECT nro_cheque, banco FROM cheques WHERE id_cheque = :cid"), {'cid': cheque_id}).first()
+                if chq_res:
+                    nro_cheque = str(chq_res[0] or '').strip()
+                    banco_cheque = str(chq_res[1] or '').strip()
+                    medio_final = f"Cheque N° {nro_cheque} ({banco_cheque})" if nro_cheque else f"Cheque {cheque_id}"
 
-                    conn.execute(text("""
-                        INSERT INTO novedades_personal (
-                            id_novedad, fecha, id_empleado, empleado, tipo, concepto,
-                            monto, medio_pago, id_cheque, nro_cheque, id_liquidacion,
-                            estado, observaciones, created_at
-                        ) VALUES (
-                            :nid, CAST(:fecha AS date), :eid, :emp, :tipo, :concepto,
-                            :monto, :medio, :cid, :nro_chq, NULL,
-                            'Pendiente', :obs, NOW()
-                        )
-                    """), {
-                        'nid': nov_id,
-                        'fecha': fecha,
-                        'eid': emp_id or None,
-                        'emp': empleado,
-                        'tipo': tipo,
-                        'concepto': concepto,
-                        'monto': monto,
-                        'medio': medio_egreso,
-                        'cid': cheque_id or None,
-                        'nro_chq': nro_cheque or None,
-                        'obs': observaciones
-                    })
-            except Exception as e:
-                print(f"[add_novedad_personal Supabase Error] {e}")
-                if not nov_id:
-                    nov_id = f"NOV-{datetime.now().strftime('%y%m%d%H%M%S')}"
-        else:
-            nov_id = None
-
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_nov = self._ensure_novedades_personal_sheet(wb)
-            if not nov_id:
-                max_num = 0
-                for r in range(5, ws_nov.max_row + 1):
-                    val = str(ws_nov.cell(r, 1).value or '').strip()
-                    if val.startswith('NOV-'):
-                        try:
-                            n = int(val.replace('NOV-', ''))
-                            if n > max_num: max_num = n
-                        except: pass
-                nov_id = f"NOV-{max_num + 1:06d}"
-
-            if (not emp_id or not emp_cuit) and 'EMPLEADOS' in wb.sheetnames:
-                _, emp_rows = self._read_sheet_rows(wb['EMPLEADOS'])
-                for er in emp_rows:
-                    en = self._get_row_prop(er, ['Apellido y nombre', 'Empleado', 'Nombre'])
-                    if str(en or '').strip().lower() == str(empleado).strip().lower():
-                        if not emp_id: emp_id = self._get_row_prop(er, ['ID empleado', 'ID'])
-                        if not emp_cuit: emp_cuit = str(self._get_row_prop(er, ['CUIL', 'DNI']) or '').strip()
-                        break
-
-            if ('cheque' in str(medio_pago).lower()) and cheque_id and 'CHEQUES' in wb.sheetnames:
-                ws_chq = wb['CHEQUES']
-                target_chq_row = None
-                for r in range(5, ws_chq.max_row + 1):
-                    if str(ws_chq.cell(r, 1).value or '').strip() == str(cheque_id).strip():
-                        target_chq_row = r
-                        break
-                if target_chq_row:
-                    if not nro_cheque: nro_cheque = str(ws_chq.cell(target_chq_row, 8).value or '')
-                    if not banco_cheque: banco_cheque = str(ws_chq.cell(target_chq_row, 7).value or 'Banco')
-                    medio_egreso = f"Cheque N° {nro_cheque} ({banco_cheque})" if nro_cheque else f"Cheque {cheque_id}"
-                    ws_chq.cell(target_chq_row, 5, empleado)
-                    ws_chq.cell(target_chq_row, 10, empleado)
-                    ws_chq.cell(target_chq_row, 11, 'Entregado Personal')
-                    ws_chq.cell(target_chq_row, 12, f"Adelanto/Viático Chofer: {empleado}")
-                    ws_chq.cell(target_chq_row, 13, fecha)
-                    if egr_id: ws_chq.cell(target_chq_row, 14, egr_id)
-                    cur_obs = str(ws_chq.cell(target_chq_row, 16).value or '').strip()
-                    ws_chq.cell(target_chq_row, 16, f"{cur_obs} | Novedad {nov_id}".strip(' |'))
-
-            # Insert Egreso in Excel if deduction and not surplus
-            if is_deduccion and 'excedente' not in str(medio_pago).lower() and 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                if not egr_id:
-                    max_e = 0
-                    for r in range(5, ws_e.max_row + 1):
-                        v_e = str(ws_e.cell(r, 1).value or '').strip()
-                        if v_e.startswith('EGR-'):
-                            try:
-                                ne = int(v_e.replace('EGR-', ''))
-                                if ne > max_e: max_e = ne
-                            except: pass
-                    egr_id = f"EGR-{max_e + 1:06d}"
-
-                desc_egreso = f"Adelanto de Sueldo: {concepto} ({medio_egreso})"
+            if is_deduccion and 'excedente' not in str(medio_pago).lower():
+                egr_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+                desc_egreso = f"Adelanto de Sueldo: {concepto} ({medio_final})"
                 obs_egreso = f"[NOVEDAD: {nov_id}] {concepto} | Empleado: {empleado}"
-                ws_e.append([
-                    egr_id, fecha, fecha, 'Adelanto de Sueldo', 'Personal', empleado, emp_cuit,
-                    'Recibo de Adelanto', nov_id, '', emp_id or empleado, desc_egreso,
-                    0, monto, 0, monto, 'Pagado', monto, fecha, medio_egreso, 0, '', '', obs_egreso
-                ])
+                conn.execute(text("""
+                    INSERT INTO egresos (
+                        id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
+                        proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
+                        empleado, descripcion, neto, iva, total,
+                        estado_pago, importe_pagado, fecha_pago, medio_pago, saldo,
+                        observaciones, created_at, updated_at
+                    ) VALUES (
+                        :id_egreso, CAST(:fecha AS date), CAST(:fecha AS date), 'Adelanto de Sueldo', 'Personal',
+                        :prov, :cuit, 'Recibo de Adelanto', :nov_id, '',
+                        :emp, :desc, :monto, 0, :monto,
+                        'Pagado', :monto, CAST(:fecha AS date), :medio, 0,
+                        :obs, NOW(), NOW()
+                    )
+                """), {
+                    'id_egreso': egr_id, 'fecha': fecha, 'prov': empleado, 'cuit': emp_cuit,
+                    'nov_id': nov_id, 'emp': emp_id or empleado, 'desc': desc_egreso,
+                    'monto': monto, 'medio': medio_final, 'obs': obs_egreso
+                })
 
-            next_row = ws_nov.max_row + 1
-            row_vals = [
-                nov_id, fecha, emp_id or empleado, empleado, tipo,
-                concepto, monto, medio_egreso, cheque_id, nro_cheque,
-                '', 'Pendiente', observaciones
-            ]
-            for col_idx, val in enumerate(row_vals, 1):
-                ws_nov.cell(next_row, col_idx, val)
+            if ('cheque' in str(medio_pago).lower()) and cheque_id:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Entregado Personal',
+                        endosado_tenedor = :emp,
+                        destino_usado_en = :destino,
+                        fecha_uso = CAST(:fecha AS date),
+                        id_egreso = :eid,
+                        observaciones = CONCAT(COALESCE(observaciones, ''), ' | Novedad ', :nid),
+                        updated_at = NOW()
+                    WHERE id_cheque = :cid
+                """), {
+                    'emp': empleado, 'destino': f"Adelanto/Viático Chofer: {empleado}",
+                    'fecha': fecha, 'eid': egr_id, 'nid': nov_id, 'cid': cheque_id
+                })
 
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[add_novedad_personal Excel Warning] {e}")
+            conn.execute(text("""
+                INSERT INTO novedades_personal (
+                    id_novedad, fecha, id_empleado, empleado, tipo, concepto,
+                    monto, medio_pago, id_cheque, nro_cheque, id_liquidacion,
+                    estado, observaciones, created_at
+                ) VALUES (
+                    :nid, CAST(:fecha AS date), :eid, :emp, :tipo, :concepto,
+                    :monto, :medio, :cid, :nro_chq, NULL,
+                    'Pendiente', :obs, NOW()
+                )
+            """), {
+                'nid': nov_id, 'fecha': fecha, 'eid': emp_id or None, 'emp': empleado,
+                'tipo': tipo, 'concepto': concepto, 'monto': monto, 'medio': medio_final,
+                'cid': cheque_id or None, 'nro_chq': nro_cheque or None, 'obs': observaciones
+            })
 
-        return {
-            "status": "success",
-            "id": nov_id,
-            "id_egreso": egr_id,
-            "tipo": tipo,
-            "monto": monto,
-            "empleado": empleado,
-            "medio_pago": medio_egreso
-        }
+            return {
+                "status": "success",
+                "id": nov_id,
+                "id_egreso": egr_id,
+                "tipo": tipo,
+                "monto": monto,
+                "empleado": empleado,
+                "medio_pago": medio_final
+            }
+
+        return self._run_tx("add_novedad_personal", _tx)
 
     def delete_novedad_personal(self, nov_id):
-        """Deletes a pending novelty (advance or reimbursement), deletes any linked Egreso,
-        and restores any third-party portfolio check back to Disponible."""
+        """Deletes a pending novelty atomically in Supabase, reverting linked Egreso and Cheque."""
         nov_id = str(nov_id or '').strip()
         if not nov_id:
             return {"status": "error", "message": "ID de novedad es requerido."}
 
-        # 1. Supabase Master Execution
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    nov = conn.execute(text("SELECT id_novedad, estado, id_cheque, id_liquidacion FROM novedades_personal WHERE id_novedad = :nid"), {'nid': nov_id}).first()
-                    if not nov:
-                        return {"status": "error", "message": f"Novedad {nov_id} no encontrada."}
-                    
-                    st = str(nov[1] or '').strip().lower()
-                    cid = str(nov[2] or '').strip()
-                    lid = str(nov[3] or '').strip()
-                    if st == 'liquidado' or lid:
-                        return {"status": "error", "message": f"La novedad {nov_id} ya fue liquidada (Liquidación {lid}). No se puede eliminar directamente. Debe anular primero la liquidación histórica correspondiente."}
+        def _tx(conn):
+            nov = conn.execute(
+                text("SELECT id_novedad, estado, id_cheque, id_liquidacion FROM novedades_personal WHERE id_novedad = :nid FOR UPDATE"),
+                {'nid': nov_id}
+            ).first()
+            if not nov:
+                return {"status": "error", "message": f"Novedad {nov_id} no encontrada."}
 
-                    # Revert check if any
-                    if cid:
-                        conn.execute(text("""
-                            UPDATE cheques SET
-                                estado = 'Disponible',
-                                endosado_tenedor = NULL,
-                                destino_usado_en = NULL,
-                                fecha_uso = NULL,
-                                id_egreso = NULL,
-                                updated_at = NOW()
-                            WHERE id_cheque = :cid;
-                        """), {'cid': cid})
+            st = str(nov[1] or '').strip().lower()
+            cid = str(nov[2] or '').strip()
+            lid = str(nov[3] or '').strip()
+            if st == 'liquidado' or lid:
+                return {"status": "error", "message": f"La novedad {nov_id} ya fue liquidada (Liquidación {lid}). No se puede eliminar directamente. Debe anular primero la liquidación histórica correspondiente."}
 
-                    # Delete linked egreso if generated for this novelty
-                    conn.execute(text("""
-                        DELETE FROM egresos 
-                        WHERE observaciones LIKE :pat OR nro_comprobante = :nid;
-                    """), {'pat': f"%[NOVEDAD: {nov_id}]%", 'nid': nov_id})
+            if cid:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Disponible',
+                        endosado_tenedor = NULL,
+                        destino_usado_en = NULL,
+                        fecha_uso = NULL,
+                        id_egreso = NULL,
+                        updated_at = NOW()
+                    WHERE id_cheque = :cid
+                """), {'cid': cid})
 
-                    # Delete novelty
-                    conn.execute(text("DELETE FROM novedades_personal WHERE id_novedad = :nid"), {'nid': nov_id})
-            except Exception as e:
-                print(f"[delete_novedad_personal Supabase Error] {e}")
-                return {"status": "error", "message": f"Error al eliminar en base de datos: {str(e)}"}
+            conn.execute(text("""
+                DELETE FROM egresos
+                WHERE observaciones LIKE :pat OR nro_comprobante = :nid
+            """), {'pat': f"%[NOVEDAD: {nov_id}]%", 'nid': nov_id})
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            chq_id_excel = None
-            if 'NOVEDADES_PERSONAL' in wb.sheetnames:
-                ws_nov = wb['NOVEDADES_PERSONAL']
-                target_nov_row = None
-                for r in range(5, ws_nov.max_row + 1):
-                    if str(ws_nov.cell(r, 1).value or '').strip() == nov_id:
-                        target_nov_row = r
-                        chq_id_excel = str(ws_nov.cell(r, 9).value or '').strip()
-                        break
-                if target_nov_row:
-                    ws_nov.delete_rows(target_nov_row)
+            conn.execute(text("DELETE FROM novedades_personal WHERE id_novedad = :nid"), {'nid': nov_id})
+            return {"status": "success", "id": nov_id, "message": f"Novedad {nov_id} eliminada correctamente."}
 
-            if 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                for r in range(ws_e.max_row, 4, -1):
-                    obs_cell = str(ws_e.cell(r, 24).value or '')
-                    nro_comp_cell = str(ws_e.cell(r, 9).value or '')
-                    if f"[NOVEDAD: {nov_id}]" in obs_cell or nro_comp_cell == nov_id:
-                        ws_e.delete_rows(r)
-
-            if 'CHEQUES' in wb.sheetnames and chq_id_excel:
-                ws_c = wb['CHEQUES']
-                for r in range(5, ws_c.max_row + 1):
-                    if str(ws_c.cell(r, 1).value or '').strip() == chq_id_excel:
-                        ws_c.cell(r, 5, '')
-                        ws_c.cell(r, 10, '')
-                        ws_c.cell(r, 11, 'Disponible')
-                        ws_c.cell(r, 12, '')
-                        ws_c.cell(r, 13, '')
-                        ws_c.cell(r, 14, '')
-                        break
-
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[delete_novedad_personal Excel Warning] {e}")
-
-        return {"status": "success", "message": f"Novedad {nov_id} eliminada correctamente."}
+        return self._run_tx("delete_novedad_personal", _tx)
 
     def get_novedades_personal(self, quincena='todas', empleado_nombre=None, estado=None, mes=None, anio=None, fecha_desde=None, fecha_hasta=None):
-        """Returns novelties (advances/reimbursements) filtered by quincena, employee, status, month, year or date range."""
+        """Returns novelties filtered by quincena, employee, status, month, year or date range (100% Supabase)."""
         _, rows = self.get_sheet_data('NOVEDADES_PERSONAL')
-        if not rows:
-            try:
-                wb = self.load_wb(data_only=True)
-                if 'NOVEDADES_PERSONAL' in wb.sheetnames:
-                    _, rows = self._read_sheet_rows(wb['NOVEDADES_PERSONAL'])
-            except Exception:
-                pass
         novedades = []
         
         emp_norm = str(empleado_nombre or '').strip().lower() if empleado_nombre else None
@@ -4890,12 +3361,9 @@ class DataManager:
         return sorted(novedades, key=lambda x: str(x.get('fecha') or ''))
 
     def get_liquidaciones_personal(self, quincena='todas', mes=None, anio=None, fecha_desde=None, fecha_hasta=None):
-        wb = self.load_wb(data_only=True)
         _, empleados_data = self.get_sheet_data('EMPLEADOS')
-        if not empleados_data and 'EMPLEADOS' in wb.sheetnames:
-            _, empleados_data = self._read_sheet_rows(wb['EMPLEADOS'])
-        _, viajes_data = self._read_sheet_rows(wb['VIAJES']) if 'VIAJES' in wb.sheetnames else ([], [])
-        _, ingresos_data = self._read_sheet_rows(wb['INGRESOS']) if 'INGRESOS' in wb.sheetnames else ([], [])
+        _, viajes_data = self.get_sheet_data('VIAJES')
+        _, ingresos_data = self.get_sheet_data('INGRESOS')
 
         liquidaciones = []
         target_month = int(mes) if mes else None
@@ -5151,98 +3619,59 @@ class DataManager:
     def check_empleado_dependencies(self, e_id, nombre=""):
         e_id = str(e_id or '').strip()
         nombre = str(nombre or '').strip().lower()
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v = conn.execute(text("""
-                        SELECT count(*) FROM viajes 
-                        WHERE LOWER(TRIM(chofer)) = :nom OR TRIM(chofer) = :eid
-                    """), {'nom': nombre, 'eid': e_id}).scalar() or 0
-                    l = conn.execute(text("""
-                        SELECT count(*) FROM liquidaciones 
-                        WHERE id_empleado = :eid OR LOWER(TRIM(empleado)) = :nom
-                    """), {'eid': e_id, 'nom': nombre}).scalar() or 0
-                    n = conn.execute(text("""
-                        SELECT count(*) FROM novedades_personal 
-                        WHERE id_empleado = :eid OR LOWER(TRIM(empleado)) = :nom
-                    """), {'eid': e_id, 'nom': nombre}).scalar() or 0
-                    return {'viajes': int(v), 'liquidaciones': int(l), 'novedades': int(n), 'total': int(v + l + n)}
-            except Exception as e:
-                print(f"[check_empleado_dependencies DB Error] {e}")
-        return {'viajes': 0, 'liquidaciones': 0, 'novedades': 0, 'total': 0}
+        with self._read_conn() as conn:
+            v = conn.execute(text("""
+                SELECT count(*) FROM viajes
+                WHERE LOWER(TRIM(COALESCE(chofer, ''))) = :nom OR TRIM(COALESCE(chofer, '')) = :eid
+            """), {'nom': nombre, 'eid': e_id}).scalar() or 0
+            l = conn.execute(text("""
+                SELECT count(*) FROM liquidaciones
+                WHERE id_empleado = :eid OR LOWER(TRIM(COALESCE(empleado, ''))) = :nom
+            """), {'eid': e_id, 'nom': nombre}).scalar() or 0
+            n = conn.execute(text("""
+                SELECT count(*) FROM novedades_personal
+                WHERE id_empleado = :eid OR LOWER(TRIM(COALESCE(empleado, ''))) = :nom
+            """), {'eid': e_id, 'nom': nombre}).scalar() or 0
+        return {'viajes': int(v), 'liquidaciones': int(l), 'novedades': int(n), 'total': int(v + l + n)}
 
     def delete_empleado(self, e_id):
-        e_id_clean = str(e_id).strip()
-        wb = self.load_wb(data_only=False)
-        ws = wb['EMPLEADOS']
-        
-        target_row = None
-        nombre = ""
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == e_id_clean:
-                target_row = r
-                nombre = str(ws.cell(r, 2).value or '').strip()
-                break
-        
-        # Eliminar fila en Excel si existe
-        if target_row:
-            ws.delete_rows(target_row)
-            wb.save(self.excel_path)
+        e_id_clean = str(e_id or '').strip()
 
-        # Eliminar registro en Supabase PostgreSQL (los viajes históricos quedan intactos con su chofer)
-        if self.supabase_service and self.supabase_service.is_connected():
-            from supabase_sync import delete_row_from_supabase
-            delete_row_from_supabase(self.supabase_service.engine, 'EMPLEADOS', e_id_clean)
+        def _tx(conn):
+            row = conn.execute(
+                text("DELETE FROM empleados WHERE id_empleado = :eid RETURNING apellido_nombre"),
+                {'eid': e_id_clean}
+            ).fetchone()
+            if not row:
+                return {"status": "error", "message": f"Empleado {e_id_clean} no encontrado."}
+            return {"status": "success", "id": e_id_clean, "nombre": str(row[0] or '').strip()}
 
-        return {"status": "success", "id": e_id_clean, "nombre": nombre}
+        return self._run_tx("delete_empleado", _tx)
 
     def validate_proveedor(self, pdata, exclude_id=None):
-        import re
         p_cuit = str(pdata.get('cuit', '')).strip()
         cuit_digits = re.sub(r'\D', '', p_cuit)
         p_id = str(exclude_id or pdata.get('id') or pdata.get('id_proveedor') or '').strip()
 
         existing_provs = []
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                text("SELECT id_proveedor, razon_social, cuit, estado FROM proveedores WHERE estado IS NULL OR LOWER(TRIM(estado)) != 'eliminado'")
+            ).fetchall()
+            for r in rows:
+                existing_provs.append({
+                    'id': str(r[0] or '').strip(),
+                    'razon_social': str(r[1] or '').strip(),
+                    'cuit': str(r[2] or '').strip(),
+                    'estado': str(r[3] or '').strip().lower()
+                })
 
-        # Obtener proveedores existentes de Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    query = text("SELECT id_proveedor, razon_social, cuit, estado FROM proveedores WHERE estado IS NULL OR LOWER(TRIM(estado)) != 'eliminado'")
-                    rows = conn.execute(query).fetchall()
-                    for r in rows:
-                        existing_provs.append({
-                            'id': str(r[0] or '').strip(),
-                            'razon_social': str(r[1] or '').strip(),
-                            'cuit': str(r[2] or '').strip(),
-                            'estado': str(r[3] or '').strip().lower()
-                        })
-            except Exception as e:
-                print(f"[validate_proveedor Supabase Error] {e}")
-
-        # Si no se obtuvieron de Supabase, leer de Excel
-        if not existing_provs:
-            wb = self.load_wb(data_only=True)
-            if 'PROVEEDORES' in wb.sheetnames:
-                _, rows = self._read_sheet_rows(wb['PROVEEDORES'])
-                for r in rows:
-                    existing_provs.append({
-                        'id': str(r.get('ID proveedor') or r.get('ID') or '').strip(),
-                        'razon_social': str(r.get('Razón social / Nombre') or r.get('Razón social') or r.get('Nombre') or '').strip(),
-                        'cuit': str(r.get('CUIT') or r.get('CUIT / CUIL') or '').strip(),
-                        'estado': str(r.get('Estado') or '').strip().lower()
-                    })
-
-        # Evaluar unicidad del CUIT/CUIL
         if cuit_digits:
             for ep in existing_provs:
                 if p_id and ep['id'] == p_id:
                     continue
                 if ep['estado'] == 'eliminado':
                     continue
-
                 ep_cuit = ep['cuit']
                 if ep_cuit:
                     ep_cuit_digits = re.sub(r'\D', '', ep_cuit)
@@ -5261,34 +3690,11 @@ class DataManager:
         if not validation['valid']:
             return {"status": "error", "message": validation['message'], "field": validation.get('field')}
 
-        wb = self.load_wb(data_only=False)
-        ws = wb['PROVEEDORES']
-        new_id = self._get_next_entity_id(ws, 'PROV')
-        
-        # Sincronizar ID correlativo con Supabase si corresponde
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_proveedor FROM proveedores WHERE id_proveedor LIKE 'PROV-%'")).fetchall()
-                    max_num = 0
-                    for (pid_val,) in max_id_rows:
-                        try:
-                            num = int(str(pid_val).split('-')[-1])
-                            if num > max_num:
-                                max_num = num
-                        except:
-                            pass
-                    wb_num = int(new_id.split('-')[-1]) if '-' in new_id else 0
-                    if max_num >= wb_num:
-                        new_id = f"PROV-{max_num + 1:06d}"
-            except Exception as e:
-                print(f"[add_proveedor Supabase ID Error] {e}")
-
         p_razon = str(pdata.get('razon_social', '')).strip()
         p_com = str(pdata.get('nombre_comercial', '')).strip()
         p_cuit = str(pdata.get('cuit', '')).strip()
         p_rubro = str(pdata.get('rubro', 'Combustible')).strip()
+        p_iva = str(pdata.get('condicion_iva', '')).strip()
         p_tel = str(pdata.get('telefono', '')).strip()
         p_correo = str(pdata.get('correo', '')).strip()
         p_cond = str(pdata.get('condicion_pago', 'Cuenta corriente')).strip()
@@ -5297,236 +3703,132 @@ class DataManager:
         p_obs = str(pdata.get('observaciones', '')).strip()
         p_cbu = str(pdata.get('cbu_alias', pdata.get('cbu', ''))).strip()
 
-        # Inserción directa y síncrona en Supabase PostgreSQL
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO proveedores (
-                            id_proveedor, razon_social, nombre_comercial, cuit, rubro,
-                            telefono, correo, condicion_pago, saldo_inicial, fecha_saldo_inicial,
-                            estado, observaciones, cbu_alias, updated_at
-                        ) VALUES (
-                            :id, :razon, :com, :cuit, :rubro,
-                            :tel, :correo, :cond, :saldo, :fsaldo,
-                            'Activo', :obs, :cbu, NOW()
-                        )
-                        ON CONFLICT (id_proveedor) DO UPDATE SET
-                            razon_social = EXCLUDED.razon_social,
-                            nombre_comercial = EXCLUDED.nombre_comercial,
-                            cuit = EXCLUDED.cuit,
-                            rubro = EXCLUDED.rubro,
-                            telefono = EXCLUDED.telefono,
-                            correo = EXCLUDED.correo,
-                            condicion_pago = EXCLUDED.condicion_pago,
-                            saldo_inicial = EXCLUDED.saldo_inicial,
-                            fecha_saldo_inicial = EXCLUDED.fecha_saldo_inicial,
-                            estado = 'Activo',
-                            observaciones = EXCLUDED.observaciones,
-                            cbu_alias = EXCLUDED.cbu_alias,
-                            updated_at = NOW()
-                    """), {
-                        'id': new_id,
-                        'razon': p_razon,
-                        'com': p_com,
-                        'cuit': p_cuit,
-                        'rubro': p_rubro,
-                        'tel': p_tel,
-                        'correo': p_correo,
-                        'cond': p_cond,
-                        'saldo': p_saldo,
-                        'fsaldo': p_fsaldo,
-                        'obs': p_obs,
-                        'cbu': p_cbu
-                    })
-            except Exception as e:
-                print(f"[add_proveedor Supabase Direct Insert Error] {e}")
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'proveedores', 'PROV', 'id_proveedor')
+            conn.execute(text("""
+                INSERT INTO proveedores (
+                    id_proveedor, razon_social, nombre_comercial, cuit, rubro, condicion_iva,
+                    telefono, correo, condicion_pago, saldo_inicial, fecha_saldo_inicial,
+                    estado, observaciones, cbu_alias, updated_at
+                ) VALUES (
+                    :id, :razon, :com, :cuit, :rubro, :iva,
+                    :tel, :correo, :cond, :saldo, :fsaldo,
+                    'Activo', :obs, :cbu, NOW()
+                )
+            """), {
+                'id': new_id, 'razon': p_razon, 'com': p_com, 'cuit': p_cuit,
+                'rubro': p_rubro, 'iva': p_iva, 'tel': p_tel, 'correo': p_correo,
+                'cond': p_cond, 'saldo': p_saldo, 'fsaldo': p_fsaldo, 'obs': p_obs, 'cbu': p_cbu
+            })
+            return {"status": "success", "id": new_id, "nombre": p_razon}
 
-        if ws.cell(4, 13).value is None or str(ws.cell(4, 13).value).strip() == '':
-            ws.cell(4, 13, 'CBU / ALIAS')
-
-        row_vals = [
-            new_id,
-            p_razon,
-            p_com,
-            p_cuit,
-            p_rubro,
-            p_tel,
-            p_correo,
-            p_cond,
-            p_saldo,
-            pdata.get('fecha_saldo_inicial', ''),
-            'Activo',
-            p_obs,
-            p_cbu
-        ]
-        ws.append(row_vals)
-        wb.save(self.excel_path)
-        return {"status": "success", "id": new_id, "nombre": p_razon}
+        return self._run_tx("add_proveedor", _tx)
 
     def update_proveedor(self, p_id, pdata):
         validation = self.validate_proveedor(pdata, exclude_id=p_id)
         if not validation['valid']:
             return {"status": "error", "message": validation['message'], "field": validation.get('field')}
 
-        wb = self.load_wb(data_only=False)
-        ws = wb['PROVEEDORES']
-        
-        if ws.cell(4, 13).value is None or str(ws.cell(4, 13).value).strip() == '':
-            ws.cell(4, 13, 'CBU / ALIAS')
+        pid_clean = str(p_id or '').strip()
 
-        headers, rows = self._read_sheet_rows(ws)
-        target_row_idx = None
-        for r in rows:
-            if str(r.get('ID proveedor') or r.get('ID')).strip() == str(p_id).strip():
-                target_row_idx = r['_row_idx']
-                break
-
-        if target_row_idx:
-            if 'razon_social' in pdata: ws.cell(target_row_idx, 2, pdata['razon_social'])
-            if 'nombre_comercial' in pdata: ws.cell(target_row_idx, 3, pdata['nombre_comercial'])
-            if 'cuit' in pdata: ws.cell(target_row_idx, 4, pdata['cuit'])
-            if 'rubro' in pdata: ws.cell(target_row_idx, 5, pdata['rubro'])
-            if 'telefono' in pdata: ws.cell(target_row_idx, 6, pdata['telefono'])
-            if 'correo' in pdata: ws.cell(target_row_idx, 7, pdata['correo'])
-            if 'condicion_pago' in pdata: ws.cell(target_row_idx, 8, pdata['condicion_pago'])
-            if 'observaciones' in pdata: ws.cell(target_row_idx, 12, pdata['observaciones'])
+        def _tx(conn):
+            update_fields = []
+            params = {'pid': pid_clean}
+            if 'razon_social' in pdata:
+                update_fields.append("razon_social = :razon")
+                params['razon'] = str(pdata['razon_social']).strip()
+            if 'nombre_comercial' in pdata:
+                update_fields.append("nombre_comercial = :com")
+                params['com'] = str(pdata['nombre_comercial']).strip()
+            if 'cuit' in pdata:
+                update_fields.append("cuit = :cuit")
+                params['cuit'] = str(pdata['cuit']).strip()
+            if 'rubro' in pdata:
+                update_fields.append("rubro = :rubro")
+                params['rubro'] = str(pdata['rubro']).strip()
+            if 'condicion_iva' in pdata:
+                update_fields.append("condicion_iva = :iva")
+                params['iva'] = str(pdata['condicion_iva']).strip()
+            if 'telefono' in pdata:
+                update_fields.append("telefono = :tel")
+                params['tel'] = str(pdata['telefono']).strip()
+            if 'correo' in pdata:
+                update_fields.append("correo = :correo")
+                params['correo'] = str(pdata['correo']).strip()
+            if 'condicion_pago' in pdata:
+                update_fields.append("condicion_pago = :cond")
+                params['cond'] = str(pdata['condicion_pago']).strip()
+            if 'saldo_inicial' in pdata:
+                update_fields.append("saldo_inicial = :saldo")
+                params['saldo'] = self._to_float(pdata['saldo_inicial'])
+            if 'fecha_saldo_inicial' in pdata:
+                update_fields.append("fecha_saldo_inicial = :fsaldo")
+                params['fsaldo'] = self._clean_date(pdata['fecha_saldo_inicial'])
+            if 'observaciones' in pdata:
+                update_fields.append("observaciones = :obs")
+                params['obs'] = str(pdata['observaciones']).strip()
             if 'cbu_alias' in pdata or 'cbu' in pdata:
-                ws.cell(target_row_idx, 13, pdata.get('cbu_alias', pdata.get('cbu', '')))
-            wb.save(self.excel_path)
+                update_fields.append("cbu_alias = :cbu")
+                params['cbu'] = str(pdata.get('cbu_alias', pdata.get('cbu', ''))).strip()
 
-        # Actualización directa y síncrona en Supabase PostgreSQL
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                update_fields = []
-                params = {'pid': p_id}
-                if 'razon_social' in pdata:
-                    update_fields.append("razon_social = :razon")
-                    params['razon'] = str(pdata['razon_social']).strip()
-                if 'nombre_comercial' in pdata:
-                    update_fields.append("nombre_comercial = :com")
-                    params['com'] = str(pdata['nombre_comercial']).strip()
-                if 'cuit' in pdata:
-                    update_fields.append("cuit = :cuit")
-                    params['cuit'] = str(pdata['cuit']).strip()
-                if 'rubro' in pdata:
-                    update_fields.append("rubro = :rubro")
-                    params['rubro'] = str(pdata['rubro']).strip()
-                if 'telefono' in pdata:
-                    update_fields.append("telefono = :tel")
-                    params['tel'] = str(pdata['telefono']).strip()
-                if 'correo' in pdata:
-                    update_fields.append("correo = :correo")
-                    params['correo'] = str(pdata['correo']).strip()
-                if 'condicion_pago' in pdata:
-                    update_fields.append("condicion_pago = :cond")
-                    params['cond'] = str(pdata['condicion_pago']).strip()
-                if 'saldo_inicial' in pdata:
-                    update_fields.append("saldo_inicial = :saldo")
-                    params['saldo'] = self._to_float(pdata['saldo_inicial'])
-                if 'fecha_saldo_inicial' in pdata:
-                    update_fields.append("fecha_saldo_inicial = :fsaldo")
-                    params['fsaldo'] = self._clean_date(pdata['fecha_saldo_inicial'])
-                if 'observaciones' in pdata:
-                    update_fields.append("observaciones = :obs")
-                    params['obs'] = str(pdata['observaciones']).strip()
-                if 'cbu_alias' in pdata or 'cbu' in pdata:
-                    update_fields.append("cbu_alias = :cbu")
-                    params['cbu'] = str(pdata.get('cbu_alias', pdata.get('cbu', ''))).strip()
+            if update_fields:
+                update_fields.append("updated_at = NOW()")
+                sql = f"UPDATE proveedores SET {', '.join(update_fields)} WHERE id_proveedor = :pid"
+                res = conn.execute(text(sql), params)
+                if res.rowcount == 0:
+                    return {"status": "error", "message": f"Proveedor {pid_clean} no encontrado."}
+            return {"status": "success", "id": pid_clean}
 
-                if update_fields:
-                    update_fields.append("updated_at = NOW()")
-                    sql = f"UPDATE proveedores SET {', '.join(update_fields)} WHERE id_proveedor = :pid"
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text(sql), params)
-            except Exception as e:
-                print(f"[update_proveedor Supabase Direct Update Error] {e}")
-
-        if not target_row_idx and not (self.supabase_service and self.supabase_service.is_connected()):
-            return {"status": "error", "message": f"Proveedor {p_id} no encontrado."}
-
-        return {"status": "success", "id": p_id}
+        return self._run_tx("update_proveedor", _tx)
 
     def check_proveedor_dependencies(self, p_id, razon_social="", cuit=""):
-        p_id = str(p_id or '').strip()
         razon_social = str(razon_social or '').strip().lower()
         cuit = str(cuit or '').strip()
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    o = conn.execute(text("""
-                        SELECT count(*) FROM ordenes_compra 
-                        WHERE LOWER(TRIM(proveedor)) = :nom OR (:cuit <> '' AND cuit_proveedor = :cuit)
-                    """), {'nom': razon_social, 'cuit': cuit}).scalar() or 0
-                    e = conn.execute(text("""
-                        SELECT count(*) FROM egresos 
-                        WHERE LOWER(TRIM(proveedor)) = :nom OR (:cuit <> '' AND cuit = :cuit)
-                    """), {'nom': razon_social, 'cuit': cuit}).scalar() or 0
-                    return {'ordenes': int(o), 'egresos': int(e), 'total': int(o + e)}
-            except Exception as e:
-                print(f"[check_proveedor_dependencies DB Error] {e}")
-
-        wb = self.load_wb(data_only=True)
-        o, e = 0, 0
-        if 'ORDENES_COMPRA' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['ORDENES_COMPRA'])
-            o = sum(1 for r in rows if str(r.get('Proveedor', '')).strip().lower() == razon_social or (cuit and str(r.get('CUIT proveedor', '')).strip() == cuit))
-        if 'EGRESOS' in wb.sheetnames:
-            _, rows = self._read_sheet_rows(wb['EGRESOS'])
-            e = sum(1 for r in rows if str(r.get('Proveedor', '')).strip().lower() == razon_social or (cuit and str(r.get('CUIT', '')).strip() == cuit))
-        return {'ordenes': o, 'egresos': e, 'total': o + e}
+        with self._read_conn() as conn:
+            o = conn.execute(text("""
+                SELECT count(*) FROM ordenes_compra
+                WHERE LOWER(TRIM(COALESCE(proveedor, ''))) = :nom OR (:cuit <> '' AND cuit_proveedor = :cuit)
+            """), {'nom': razon_social, 'cuit': cuit}).scalar() or 0
+            e = conn.execute(text("""
+                SELECT count(*) FROM egresos
+                WHERE LOWER(TRIM(COALESCE(proveedor, ''))) = :nom OR (:cuit <> '' AND cuit = :cuit)
+            """), {'nom': razon_social, 'cuit': cuit}).scalar() or 0
+        return {'ordenes': int(o), 'egresos': int(e), 'total': int(o + e)}
 
     def delete_proveedor(self, p_id):
-        wb = self.load_wb(data_only=False)
-        ws = wb['PROVEEDORES']
-        headers, rows = self._read_sheet_rows(ws)
-        target_row_idx = None
-        prov_data = None
-        for r in rows:
-            if str(r.get('ID proveedor') or r.get('ID')).strip() == str(p_id).strip():
-                target_row_idx = r['_row_idx']
-                prov_data = r
-                break
+        pid_clean = str(p_id or '').strip()
+        with self._read_conn() as conn:
+            row = conn.execute(
+                text("SELECT razon_social, cuit FROM proveedores WHERE id_proveedor = :pid"),
+                {'pid': pid_clean}
+            ).fetchone()
+        if not row:
+            return {"status": "error", "message": f"Proveedor {pid_clean} no encontrado."}
 
-        if not target_row_idx:
-            if self.supabase_service and self.supabase_service.is_connected():
-                from supabase_sync import delete_row_from_supabase
-                delete_row_from_supabase(self.supabase_service.engine, 'PROVEEDORES', p_id)
-                return {"status": "success", "id": p_id}
-            return {"status": "error", "message": f"Proveedor {p_id} no encontrado."}
-
-        p_name = str(prov_data.get('Razón social') or '').strip()
-        p_cuit = str(prov_data.get('CUIT') or '').strip()
-
-        deps = self.check_proveedor_dependencies(p_id, p_name, p_cuit)
+        p_name = str(row[0] or '').strip()
+        p_cuit = str(row[1] or '').strip()
+        deps = self.check_proveedor_dependencies(pid_clean, p_name, p_cuit)
         if deps['total'] > 0:
             details = []
             if deps['ordenes']: details.append(f"{deps['ordenes']} orden(es) de compra")
             if deps['egresos']: details.append(f"{deps['egresos']} egreso(s)/gasto(s)")
             return {
                 "status": "error",
-                "message": f"No se puede eliminar al proveedor '{p_name or p_id}' porque posee: {', '.join(details)}. Elimine o reasigne sus comprobantes primero."
+                "message": f"No se puede eliminar al proveedor '{p_name or pid_clean}' porque posee: {', '.join(details)}. Elimine o reasigne sus comprobantes primero."
             }
 
-        ws.delete_rows(target_row_idx)
-        wb.save(self.excel_path)
+        def _tx(conn):
+            conn.execute(text("DELETE FROM proveedores WHERE id_proveedor = :pid"), {'pid': pid_clean})
+            return {"status": "success", "id": pid_clean}
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from supabase_sync import delete_row_from_supabase
-            delete_row_from_supabase(self.supabase_service.engine, 'PROVEEDORES', p_id)
-
-        return {"status": "success", "id": p_id}
+        return self._run_tx("delete_proveedor", _tx)
 
     def get_dashboard_data(self, anio=None):
-        wb = self.load_wb(data_only=True)
-        
         _, ingresos_raw = self.get_sheet_data('INGRESOS')
         _, egresos_raw = self.get_sheet_data('EGRESOS')
         _, viajes_raw = self.get_sheet_data('VIAJES')
         _, remu_raw = self.get_sheet_data('REMUNERACIONES')
+        _, cheques_raw = self.get_sheet_data('CHEQUES')
         
         target_year = None
         if anio and str(anio).lower() not in ['todos', 'todas', 'all', '']:
@@ -5684,7 +3986,7 @@ class DataManager:
             except:
                 return 0.0
 
-        # Breakdown by payment method for COBRADO items
+        # Breakdown by payment method for COBRADO items (grouped by REC-... so Cobranza Múltiple is counted once)
         medios_pago = {
             "Transferencia": 0.0,
             "E-Cheq": 0.0,
@@ -5692,29 +3994,36 @@ class DataManager:
             "Efectivo": 0.0,
             "Tarjeta / Otros": 0.0
         }
-        for r in ingresos:
-            st = str(r.get('Estado cobro', '')).strip().upper()
-            if st == 'COBRADO':
-                medio_str = str(self._get_row_prop(r, ['Medios de pago aplicados', 'Medio cobro', 'Medio de pago', 'Forma de pago']) or '')
-                if '|' in medio_str:
-                    for part in medio_str.split('|'):
-                        if ':' in part:
-                            k, v = part.split(':', 1)
-                            k_clean = k.strip().lower()
-                            v_num = parse_money_val(v)
-                            if 'transf' in k_clean: medios_pago["Transferencia"] += v_num
-                            elif 'e-cheq' in k_clean or 'echeq' in k_clean: medios_pago["E-Cheq"] += v_num
-                            elif 'cheque' in k_clean: medios_pago["Cheque Físico"] += v_num
-                            elif 'efectivo' in k_clean: medios_pago["Efectivo"] += v_num
-                            else: medios_pago["Tarjeta / Otros"] += v_num
-                elif medio_str:
-                    m_clean = medio_str.lower()
-                    amt = self._to_float(r.get('Importe cobrado', 0))
-                    if 'transf' in m_clean: medios_pago["Transferencia"] += amt
-                    elif 'e-cheq' in m_clean or 'echeq' in m_clean: medios_pago["E-Cheq"] += amt
-                    elif 'cheque' in m_clean: medios_pago["Cheque Físico"] += amt
-                    elif 'efectivo' in m_clean: medios_pago["Efectivo"] += amt
-                    else: medios_pago["Tarjeta / Otros"] += amt
+        ingresos_cobrado_rows = [
+            r for r in ingresos
+            if str(r.get('Estado cobro', '')).strip().upper() == 'COBRADO'
+        ]
+        grouped_cobrado_entries, dash_ambiguous = self._group_ingresos_by_recibo(ingresos_cobrado_rows)
+        for entry in grouped_cobrado_entries:
+            medio_str = str(entry.get('medio') or '').strip()
+            if not medio_str:
+                continue
+            chained_parts = self._split_chained_medio_parts(medio_str)
+            for ch_part in chained_parts:
+                fallback_amt = float(entry.get('monto') or 0.0) if len(chained_parts) == 1 else 0.0
+                segs = self._parse_medio_segments(ch_part, fallback_total=fallback_amt)
+                for seg in segs:
+                    if seg['is_excedente'] or seg['is_saldo_favor'] or seg['is_retencion']:
+                        continue
+                    v_num = seg['amount'] if seg['amount'] > 0 else 0.0
+                    if v_num <= 0:
+                        continue
+                    k_clean = seg['label'].lower()
+                    if 'transf' in k_clean:
+                        medios_pago["Transferencia"] += v_num
+                    elif 'e-cheq' in k_clean or 'echeq' in k_clean:
+                        medios_pago["E-Cheq"] += v_num
+                    elif 'cheque' in k_clean:
+                        medios_pago["Cheque Físico"] += v_num
+                    elif 'efectivo' in k_clean:
+                        medios_pago["Efectivo"] += v_num
+                    else:
+                        medios_pago["Tarjeta / Otros"] += v_num
 
         # Clean empty payment keys
         medios_pago = {k: round(v, 2) for k, v in medios_pago.items() if v > 0}
@@ -5753,8 +4062,7 @@ class DataManager:
         sorted_units = sorted(unit_liters.items(), key=lambda x: x[1], reverse=True)[:8]
         consumo_unidades = {k: round(v, 1) for k, v in sorted_units}
 
-        # 3. Estado y Distribución de Cartera de Cheques ($)
-        _, cheques_raw = self._read_sheet_rows(wb['CHEQUES']) if 'CHEQUES' in wb.sheetnames else ([], [])
+        # 3. Estado y Distribución de Cartera de Cheques ($) — 100% Supabase
         chq_status = {
             "Disponibles": 0.0,
             "Entregados / Endosados": 0.0,
@@ -5767,35 +4075,46 @@ class DataManager:
                 continue
             st = str(r.get('Estado', 'Disponible')).strip().lower()
             monto = self._to_float(r.get('Monto', 0))
-            if 'disponible' in st:
+            if 'disponible' in st or 'en cartera' in st:
                 chq_status["Disponibles"] += monto
             elif 'entregado' in st or 'usado' in st:
                 chq_status["Entregados / Endosados"] += monto
             elif 'rechazad' in st or 're-presentaci' in st or 'incobrable' in st:
                 chq_status["En Re-presentación / Rechazados"] += monto
-            elif 'cobrado' in st or 'regularizado' in st:
+            elif 'cobrado' in st or 'regularizado' in st or 'debitado' in st:
                 chq_status["Cobrados / Regularizados"] += monto
         estado_cheques = {k: round(v, 2) for k, v in chq_status.items() if v > 0}
 
         total_gastos_comprados = sum(self._to_float(r.get('Total', 0)) for r in egresos)
         saldo_favor_compensado = max(0.0, total_gastos_comprados - egresos_pagados)
 
-        # Retenciones fiscales acumuladas (Ganancias vs IVA)
+        # Retenciones fiscales acumuladas (Ganancias vs IVA), agrupadas por REC-... para no duplicar lotes
         ret_ganancias = 0.0
         ret_iva = 0.0
+        ingresos_for_ret = []
         for r in ingresos:
             if target_year:
                 dt = r.get('_dt')
                 if dt and dt.year != target_year:
                     continue
-            medio_str = str(self._get_row_prop(r, ['Medios de pago aplicados', 'Medio cobro', 'Medio de pago', 'Forma de pago']) or '')
-            obs_str = str(self._get_row_prop(r, ['Observaciones']) or '')
+            ingresos_for_ret.append(r)
+
+        grouped_ret_entries, ret_ambiguous = self._group_ingresos_by_recibo(ingresos_for_ret)
+        seen_amb_ids = {a.get('recibo_id') for a in dash_ambiguous}
+        for a in ret_ambiguous:
+            if a.get('recibo_id') not in seen_amb_ids:
+                dash_ambiguous.append(a)
+                seen_amb_ids.add(a.get('recibo_id'))
+
+        for entry in grouped_ret_entries:
+            medio_str = str(entry.get('medio') or '')
+            obs_str = str(entry.get('observaciones') or '')
             combined_txt = f"{medio_str} | {obs_str}"
-            
+
             m_gan = re.search(r'Retenci[oó]n\s+Ganancias?[:\s]*\$?\s*([\d\.,]+)', combined_txt, re.IGNORECASE)
             if m_gan:
                 ret_ganancias += parse_money_val(m_gan.group(1))
-            
+
             m_iva = re.search(r'Retenci[oó]n\s+IVA[:\s]*\$?\s*([\d\.,]+)', combined_txt, re.IGNORECASE)
             if m_iva:
                 ret_iva += parse_money_val(m_iva.group(1))
@@ -5833,18 +4152,12 @@ class DataManager:
             "top_clientes": top_clientes,
             "consumo_unidades": consumo_unidades,
             "estado_cheques": estado_cheques,
-            "retenciones_fiscales": retenciones_fiscales
+            "retenciones_fiscales": retenciones_fiscales,
+            "ambiguous_recibos": dash_ambiguous
         }
 
     def get_sheet_data(self, sheet_name):
-        if self.supabase_service and self.supabase_service.is_connected():
-            headers, rows = self.supabase_service.get_sheet_data(sheet_name)
-            if headers or rows:
-                return headers, rows
-        wb = self.load_wb(data_only=True)
-        if sheet_name not in wb.sheetnames:
-            return [], []
-        return self._read_sheet_rows(wb[sheet_name])
+        return self._db().get_sheet_data(sheet_name)
 
     def _format_unidad_label(self, pat, marca, modelo, anio, tipo=None, desc=None, uid=None):
         import re
@@ -6040,233 +4353,29 @@ class DataManager:
                         "anios": anios
                     }
             except Exception as e:
-                print(f"[get_master_lists Supabase Error] {e}")
-
-        # Fallback a Excel
-        wb = self.load_wb(data_only=True)
-        def get_col_values(sheet_name, col_name, start_row=5):
-            if sheet_name not in wb.sheetnames:
-                return []
-            ws = wb[sheet_name]
-            _, data = self._read_sheet_rows(ws, start_row=start_row)
-            vals = []
-            for r in data:
-                v = str(r.get(col_name, '')).strip()
-                if v and v not in vals:
-                    vals.append(v)
-            return vals
-
-        emp = []
-        if 'EMPLEADOS' in wb.sheetnames:
-            ws_emp = wb['EMPLEADOS']
-            _, emp_rows = self._read_sheet_rows(ws_emp, start_row=5)
-            for r in emp_rows:
-                nom = str(r.get('Apellido y nombre') or r.get('Empleado') or r.get('Nombre') or '').strip()
-                est = str(r.get('Estado') or '').strip().lower()
-                if nom and (not est or 'activo' in est or est not in ['baja', 'inactivo', 'desvinculado', 'eliminado', '0']):
-                    if nom not in emp:
-                        emp.append(nom)
-        if not emp:
-            emp = get_col_values('EMPLEADOS', 'Apellido y nombre') or get_col_values('EMPLEADOS', 'ID empleado')
-        
-        uni = []
-        unidades_dict = {}
-        if 'UNIDADES' in wb.sheetnames:
-            ws = wb['UNIDADES']
-            _, uni_rows = self._read_sheet_rows(ws, start_row=5)
-            for r in uni_rows:
-                uid = str(r.get('ID unidad') or r.get('id_unidad') or '').strip()
-                pat = str(r.get('Dominio/Patente') or r.get('dominio_patente') or '').strip()
-                estado = str(r.get('Estado') or '').strip().lower()
-                if (pat or uid) and (not estado or estado in ['activo', '']):
-                    tipo = str(r.get('Tipo') or r.get('tipo') or '').strip()
-                    desc = str(r.get('Descripción') or r.get('Descripcion') or '').strip()
-                    marca = str(r.get('Marca') or '').strip()
-                    modelo = str(r.get('Modelo') or '').strip()
-                    anio = str(r.get('Año') or r.get('Ao') or r.get('Anio') or '').strip()
-                    label = self._format_unidad_label(pat, marca, modelo, anio, tipo=tipo, desc=desc, uid=uid)
-                    val = pat if pat else label
-                    item_obj = {
-                        "id": uid,
-                        "value": val,
-                        "label": label,
-                        "patente": pat,
-                        "tipo": tipo,
-                        "descripcion": desc,
-                        "marca": marca,
-                        "modelo": modelo,
-                        "anio": anio
-                    }
-                    if not any(x['value'] == val for x in uni):
-                        uni.append(item_obj)
-                        if pat:
-                            unidades_dict[pat] = item_obj
-                        if val:
-                            unidades_dict[val] = item_obj
-                        if uid:
-                            unidades_dict[uid] = item_obj
-
-        cli = get_col_values('CLIENTES', 'Razón social / Nombre') or get_col_values('CLIENTES', 'ID cliente')
-        prov = get_col_values('PROVEEDORES', 'Razón social') or get_col_values('PROVEEDORES', 'Nombre comercial')
-        act = get_col_values('ACTIVIDADES', 'Actividad')
-
-        # Excel categorias exclusivamente de datos reales
-        excel_cats = []
-        if 'CONFIGURACION' in wb.sheetnames:
-            ws_cfg = wb['CONFIGURACION']
-            cat_col = 6
-            for c in range(1, ws_cfg.max_column + 1):
-                h = str(ws_cfg.cell(4, c).value or '').strip().lower()
-                if 'categor' in h and 'egreso' in h:
-                    cat_col = c
-                    break
-            for r in range(5, ws_cfg.max_row + 1):
-                val = str(ws_cfg.cell(r, cat_col).value or '').strip()
-                if val:
-                    excel_cats.append(val)
-        if 'EGRESOS' in wb.sheetnames:
-            excel_cats += get_col_values('EGRESOS', 'Categoría')
-        if 'ORDENES_COMPRA' in wb.sheetnames:
-            excel_cats += get_col_values('ORDENES_COMPRA', 'Tipo de insumo')
-        categorias_excel = sorted(list(dict.fromkeys([str(c).strip() for c in excel_cats if c and str(c).strip()])))
-
-        # Excel cuentas tesoreria
-        cuentas_list_excel = []
-        cuentas_dict_excel = {}
-        if 'TESORERIA' in wb.sheetnames:
-            ws_tes = wb['TESORERIA']
-            _, tes_rows = self._read_sheet_rows(ws_tes, start_row=5)
-            for tr in tes_rows:
-                c_nom = str(tr.get('Nombre cuenta') or tr.get('Cuenta') or '').strip()
-                if c_nom:
-                    c_id = str(tr.get('ID cuenta') or '').strip()
-                    c_tipo = str(tr.get('Tipo') or 'Banco').strip()
-                    c_saldo = float(tr.get('Saldo actual') or tr.get('Saldo') or 0.0)
-                    cuentas_list_excel.append({'id': c_id, 'nombre': c_nom, 'tipo': c_tipo, 'saldo': c_saldo})
-                    cuentas_dict_excel[c_nom] = {'id': c_id, 'tipo': c_tipo, 'saldo': c_saldo}
-
-        clientes_dict = {}
-        if 'CLIENTES' in wb.sheetnames:
-            _, cli_rows = self.get_sheet_data('CLIENTES')
-            for r in cli_rows:
-                cname = ""
-                cuit = ""
-                email = ""
-                cid = str(r.get('ID cliente') or r.get('ID') or '').strip()
-                for k, v in r.items():
-                    k_clean = str(k).lower().replace(' ', '').replace('ó', 'o').replace('á', 'a')
-                    v_clean = str(v).strip()
-                    if ('razon' in k_clean or 'nombre' in k_clean) and not k_clean.startswith('_'):
-                        if not cname: cname = v_clean
-                    elif 'cuit' in k_clean or 'cuil' in k_clean:
-                        if not cuit: cuit = v_clean
-                    elif 'correo' in k_clean or 'email' in k_clean:
-                        if not email: email = v_clean
-                
-                if cname:
-                    clientes_dict[cname] = {
-                        'cuit': cuit,
-                        'email': email,
-                        'id': cid
-                    }
-
-        return {
-            "empleados": emp,
-            "unidades": uni,
-            "unidades_dict": unidades_dict,
-            "clientes": cli,
-            "clientes_dict": clientes_dict,
-            "proveedores": prov,
-            "actividades": act or ['Servicio de Flete', 'Transporte de Granos', 'Cargas Generales', 'Movimiento de Suelo'],
-            "categorias": categorias_excel,
-            "cuentas_tesoreria": cuentas_list_excel,
-            "cuentas_tesoreria_dict": cuentas_dict_excel,
-            "anios": [datetime.now().year + 1, datetime.now().year, 2026]
-        }
+                if is_connection_error(e):
+                    raise DatabaseUnavailableError(f"Sin conexión al cargar listas maestras: {e}") from e
+                raise
+        raise DatabaseUnavailableError("Sin conexión con Supabase/PostgreSQL al cargar listas maestras.")
 
     def add_categoria(self, cat_name):
         cat_clean = str(cat_name or '').strip()
         if not cat_clean:
             return {"status": "error", "message": "Nombre de categoría requerido."}
-        
-        # 1. Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    existing = conn.execute(text("""
-                        SELECT valor FROM configuracion 
-                        WHERE categoria IN ('categoria_egreso', 'categoria_egreso_custom') AND LOWER(TRIM(valor)) = LOWER(:cat)
-                    """), {'cat': cat_clean}).fetchone()
-                    if not existing:
-                        max_id = conn.execute(text("SELECT COALESCE(MAX(id), 0) FROM configuracion")).scalar() or 0
-                        conn.execute(text("""
-                            INSERT INTO configuracion (id, categoria, clave, valor, orden, activo, created_at)
-                            VALUES (:id, 'categoria_egreso', :cat, :cat, 99, True, NOW())
-                        """), {'id': max_id + 1, 'cat': cat_clean})
-            except Exception as e:
-                print(f"[add_categoria Supabase Error] {e}")
 
-        # 2. Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'CONFIGURACION' in wb.sheetnames:
-                ws = wb['CONFIGURACION']
-                cat_col = 6
-                for c in range(1, ws.max_column + 1):
-                    h = str(ws.cell(4, c).value or '').strip().lower()
-                    if 'categor' in h and 'egreso' in h:
-                        cat_col = c
-                        break
-                found = False
-                for r in range(5, ws.max_row + 1):
-                    if str(ws.cell(r, cat_col).value or '').strip().lower() == cat_clean.lower():
-                        found = True
-                        break
-                if not found:
-                    empty_r = None
-                    for r in range(5, ws.max_row + 2):
-                        if not ws.cell(r, cat_col).value:
-                            empty_r = r
-                            break
-                    if not empty_r:
-                        empty_r = ws.max_row + 1
-                    ws.cell(empty_r, cat_col, cat_clean)
-                    wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[add_categoria Excel warning] {e}")
+        def _tx(conn):
+            existing = conn.execute(text("""
+                SELECT valor FROM configuracion
+                WHERE categoria IN ('categoria_egreso', 'categoria_egreso_custom') AND LOWER(TRIM(valor)) = LOWER(:cat)
+            """), {'cat': cat_clean}).fetchone()
+            if not existing:
+                conn.execute(text("""
+                    INSERT INTO configuracion (categoria, clave, valor, orden, activo, created_at)
+                    VALUES ('categoria_egreso', :cat, :cat, 99, True, NOW())
+                """), {'cat': cat_clean})
+            return {"status": "success", "categoria": cat_clean}
 
-        self._invalidate_cache()
-        return {"status": "success", "categoria": cat_clean}
-
-    def _ensure_liquidaciones_sheet(self, wb):
-        if 'LIQUIDACIONES' not in wb.sheetnames:
-            ws = wb.create_sheet('LIQUIDACIONES')
-            ws.cell(1, 1, 'ECONCATIVO - HISTORIAL DE LIQUIDACIONES DE SUELDOS')
-            ws.cell(2, 1, 'Generado automáticamente por Antigravity Control System')
-            headers = [
-                'ID liquidación',
-                'Fecha confirmación',
-                'Período quincena',
-                'ID empleado',
-                'Empleado',
-                'Puesto',
-                'DNI',
-                'CUIL',
-                'Entidad bancaria',
-                'CBU',
-                'Alias CBU',
-                'Sueldo fijo base',
-                'Comisión pct',
-                'Cant viajes',
-                'Total comisiones',
-                'Sueldo final',
-                'Estado',
-                'Desglose JSON'
-            ]
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        return wb['LIQUIDACIONES']
+        return self._run_tx("add_categoria", _tx)
 
     def _calcular_fecha_siguiente_quincena(self, periodo_str, fecha_ref=None):
         """Calculates the start date of the subsequent quincena period."""
@@ -6305,13 +4414,10 @@ class DataManager:
             return f"{next_y}-{next_m:02d}-01"
 
     def confirmar_liquidacion(self, payload):
-        """Confirms and archives individual or bulk salary settlement run for an employee/quincena period,
-        supporting multiple split payment methods and checks, preventing duplicate confirmations,
-        and automatically registering surplus amounts as advances for the next quincena."""
+        """Confirms and archives individual or bulk salary settlement atomically in Supabase."""
         quincena = payload.get('quincena', 'q1')
         items = payload.get('items', [])
-        
-        # Support single employee payload
+
         if not items:
             if payload.get('item'):
                 single_item = dict(payload['item'])
@@ -6323,279 +4429,45 @@ class DataManager:
                 items = [single_item]
             else:
                 items = self.get_liquidaciones_personal(quincena=quincena)
-        
+
         if not items:
             return {"status": "error", "message": "No hay datos de liquidación para confirmar."}
 
         today_date = datetime.now().strftime('%Y-%m-%d')
-        from sqlalchemy import text
 
-        # 0. Strict duplicate check: verify none of the employees have already been liquidated for this period
-        for item in items:
-            eid = str(item.get('id_empleado', '')).strip()
-            periodo = str(item.get('periodo_label', quincena)).strip()
-            nombre = item.get('nombre') or item.get('nombre_empleado') or 'Empleado'
-            
-            # Check Supabase
-            if self.supabase_service and self.supabase_service.is_connected():
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        existing = conn.execute(text("""
-                            SELECT id_liquidacion, periodo_quincena, fecha_confirmacion 
-                            FROM liquidaciones 
-                            WHERE LOWER(TRIM(id_empleado)) = LOWER(TRIM(:eid))
-                              AND LOWER(TRIM(periodo_quincena)) = LOWER(TRIM(:periodo))
-                            LIMIT 1
-                        """), {'eid': eid, 'periodo': periodo}).first()
-                        if existing:
-                            return {
-                                "status": "error",
-                                "message": f"El sueldo del empleado {nombre} ({eid}) ya fue liquidado para la quincena/período '{periodo}'. (Liquidación registrada: {existing[0]}). No se puede liquidar nuevamente."
-                            }
-                except Exception as e:
-                    print(f"[confirmar_liquidacion duplicate check Supabase] {e}")
+        def _tx(conn):
+            # 0. Strict duplicate check inside transaction
+            for item in items:
+                eid = str(item.get('id_empleado', '')).strip()
+                periodo = str(item.get('periodo_label', quincena)).strip()
+                nombre = item.get('nombre') or item.get('nombre_empleado') or 'Empleado'
+                existing = conn.execute(text("""
+                    SELECT id_liquidacion, periodo_quincena, fecha_confirmacion
+                    FROM liquidaciones
+                    WHERE LOWER(TRIM(id_empleado)) = LOWER(TRIM(:eid))
+                      AND LOWER(TRIM(periodo_quincena)) = LOWER(TRIM(:periodo))
+                    LIMIT 1
+                """), {'eid': eid, 'periodo': periodo}).first()
+                if existing:
+                    return {
+                        "status": "error",
+                        "message": f"El sueldo del empleado {nombre} ({eid}) ya fue liquidado para la quincena/período '{periodo}'. (Liquidación registrada: {existing[0]}). No se puede liquidar nuevamente."
+                    }
 
-            # Check Excel mirror
-            try:
-                wb_chk = self.load_wb(data_only=True)
-                if 'LIQUIDACIONES' in wb_chk.sheetnames:
-                    ws_chk = wb_chk['LIQUIDACIONES']
-                    for r in range(5, ws_chk.max_row + 1):
-                        lid_c = str(ws_chk.cell(r, 1).value or '').strip()
-                        per_c = str(ws_chk.cell(r, 3).value or '').strip().lower()
-                        eid_c = str(ws_chk.cell(r, 4).value or '').strip().lower()
-                        if eid_c == eid.lower() and per_c == periodo.lower():
-                            return {
-                                "status": "error",
-                                "message": f"El sueldo del empleado {nombre} ({eid}) ya fue liquidado para la quincena/período '{periodo}'. (Liquidación registrada: {lid_c}). No se puede liquidar nuevamente."
-                            }
-            except Exception as e:
-                pass
-
-        saved_count = 0
-        total_sum = 0.0
-        adelantos_generados = []
-
-        # 1. Supabase Master Execution
-        if self.supabase_service and self.supabase_service.is_connected():
-            try:
-                base_liq_id = self.supabase_service.get_next_id('liquidaciones', 'LIQ', 'id_liquidacion')
-                next_liq_num = int(base_liq_id.split('-')[-1])
-
-                base_egr_id = self.supabase_service.get_next_id('egresos', 'EGR', 'id_egreso')
-                next_egr_num = int(base_egr_id.split('-')[-1])
-
-                with self.supabase_service.engine.begin() as conn:
-                    for item in items:
-                        eid = str(item.get('id_empleado', '')).strip()
-                        periodo = str(item.get('periodo_label', quincena)).strip()
-                        nombre = item.get('nombre') or item.get('nombre_empleado') or 'Empleado'
-                        cuil = item.get('cuil', '') or item.get('dni', '')
-                        cbu_alias = item.get('alias_cbu') or item.get('cbu') or ''
-                        s_base = float(item.get('sueldo_fijo_base', 0))
-                        s_com = float(item.get('total_comisiones', 0))
-                        s_final = float(item.get('sueldo_final', 0))
-                        total_sum += s_final
-
-                        # Resolve payment methods list
-                        pagos_list = item.get('pagos') or []
-                        if not pagos_list:
-                            chq_id_legacy = item.get('cheque_id')
-                            cuenta_legacy = str(item.get('cuenta_tesoreria') or item.get('medio_pago') or 'Transferencia Bancaria').strip()
-                            if not chq_id_legacy and cuenta_legacy.startswith('Cheque:'):
-                                chq_id_legacy = cuenta_legacy.replace('Cheque:', '').strip()
-                            pagos_list = [{
-                                'metodo': 'Cheque de Terceros' if chq_id_legacy else 'Transferencia Bancaria',
-                                'cuenta_tesoreria': cuenta_legacy,
-                                'cheque_id': chq_id_legacy,
-                                'monto': s_final
-                            }]
-
-                        total_pagado = sum(float(p.get('monto', 0)) for p in pagos_list)
-                        excedente = max(0.0, round(total_pagado - s_final, 2))
-
-                        desglose_obj = {
-                            "viajes": item.get('desglose_viajes', []),
-                            "pagos": pagos_list,
-                            "total_pagado": total_pagado,
-                            "excedente": excedente
-                        }
-                        desglose_json = json.dumps(desglose_obj, ensure_ascii=False)
-
-                        active_liq_id = f"LIQ-{next_liq_num:06d}"
-                        next_liq_num += 1
-                        saved_count += 1
-
-                        # Insert Liquidacion
-                        conn.execute(text("""
-                            INSERT INTO liquidaciones (
-                                id_liquidacion, fecha_confirmacion, periodo_quincena, id_empleado, empleado,
-                                puesto, dni, cuil, entidad_bancaria, cbu, alias_cbu,
-                                sueldo_fijo_base, comision_pct, cant_viajes, total_comisiones, sueldo_final,
-                                estado, desglose_json, created_at
-                            ) VALUES (
-                                :id_liquidacion, CAST(:fecha AS date), :periodo, :eid, :nombre,
-                                :puesto, :dni, :cuil, :banco, :cbu, :alias_cbu,
-                                :s_base, :comision_pct, :cant_viajes, :s_com, :s_final,
-                                'CONFIRMADO', :desglose_json, NOW()
-                            );
-                        """), {
-                            'id_liquidacion': active_liq_id,
-                            'fecha': today_date,
-                            'periodo': periodo,
-                            'eid': eid,
-                            'nombre': nombre,
-                            'puesto': item.get('puesto', ''),
-                            'dni': item.get('dni', ''),
-                            'cuil': cuil,
-                            'banco': item.get('banco', ''),
-                            'cbu': item.get('cbu', ''),
-                            'alias_cbu': item.get('alias_cbu', ''),
-                            's_base': s_base,
-                            'comision_pct': float(item.get('comision_pct', 0)),
-                            'cant_viajes': int(item.get('cant_viajes', 0)),
-                            's_com': s_com,
-                            's_final': s_final,
-                            'desglose_json': desglose_json
-                        })
-
-                        # Synchronize each payment line with EGRESOS and CHEQUES
-                        for p_idx, p in enumerate(pagos_list):
-                            p_monto = float(p.get('monto', 0))
-                            if p_monto <= 0:
-                                continue
-
-                            p_chq = p.get('cheque_id')
-                            p_cuenta = str(p.get('cuenta_tesoreria') or p.get('metodo') or 'Transferencia Bancaria').strip()
-
-                            egr_id = f"EGR-{next_egr_num:06d}"
-                            next_egr_num += 1
-
-                            if p_chq:
-                                chq_row = conn.execute(text("SELECT nro_cheque, banco, tipo FROM cheques WHERE id_cheque = :cid"), {'cid': p_chq}).first()
-                                if chq_row:
-                                    nro_chq = str(chq_row[0] or '')
-                                    banco_chq = str(chq_row[1] or 'Banco')
-                                    tipo_chq = str(chq_row[2] or '').lower()
-                                    if 'propio' in tipo_chq or str(p_chq).startswith('CHQP-'):
-                                        p_cuenta = f"Cheque Propio - {banco_chq} N° {nro_chq}"
-                                    else:
-                                        p_cuenta = f"Cheque N° {nro_chq} ({banco_chq})"
-
-                                conn.execute(text("""
-                                    UPDATE cheques SET
-                                        estado = 'Usado',
-                                        endosado_tenedor = :nombre,
-                                        destino_usado_en = :nombre,
-                                        fecha_uso = CAST(:fecha AS date),
-                                        id_egreso = :egr_id,
-                                        observaciones = CONCAT(COALESCE(observaciones, ''), ' | Liquidación ', :lid),
-                                        updated_at = NOW()
-                                    WHERE id_cheque = :cid;
-                                """), {
-                                    'nombre': nombre,
-                                    'fecha': today_date,
-                                    'egr_id': egr_id,
-                                    'lid': active_liq_id,
-                                    'cid': p_chq
-                                })
-
-                            obs_tag = f"[LIQUIDACIÓN: {eid}:{periodo}] {periodo} - {p_cuenta}".strip()
-                            desc_egreso = f"Liquidación {periodo} - Pago {p_idx + 1} ({p_cuenta})"
-
-                            conn.execute(text("""
-                                INSERT INTO egresos (
-                                    id_egreso, fecha_comprobante, categoria, subcategoria, proveedor, cuit,
-                                    tipo_comprobante, empleado, descripcion, neto, iva, total,
-                                    estado_pago, importe_pagado, fecha_pago, medio_pago, saldo,
-                                    id_liquidacion, observaciones, created_at, updated_at
-                                ) VALUES (
-                                    :id_egreso, CAST(:fecha AS date), 'Liquidación de Sueldos', 'Personal', :nombre, :cuil,
-                                    'Liquidación Quincenal', :eid, :descripcion, :monto, 0, :monto,
-                                    'Pagado', :monto, CAST(:fecha AS date), :cuenta_tes, 0,
-                                    :id_liquidacion, :obs_tag, NOW(), NOW()
-                                );
-                            """), {
-                                'id_egreso': egr_id,
-                                'fecha': today_date,
-                                'nombre': nombre,
-                                'cuil': cuil,
-                                'eid': eid,
-                                'descripcion': desc_egreso,
-                                'monto': p_monto,
-                                'cuenta_tes': p_cuenta,
-                                'id_liquidacion': active_liq_id,
-                                'obs_tag': obs_tag
-                            })
-
-                        # Mark novelties as Liquidado in Supabase
-                        nov_ids = [str(n['id']).strip() for n in item.get('novedades', []) if n.get('id')]
-                        if nov_ids:
-                            conn.execute(text("""
-                                UPDATE novedades_personal SET
-                                    id_liquidacion = :lid,
-                                    estado = 'Liquidado'
-                                WHERE id_novedad = ANY(:nov_ids);
-                            """), {'lid': active_liq_id, 'nov_ids': nov_ids})
-
-                        # Mark remuneraciones as Liquidado in Supabase
-                        conn.execute(text("""
-                            UPDATE remuneraciones SET
-                                id_liquidacion = :lid,
-                                estado = 'Liquidado',
-                                fecha_pago = CAST(:fecha AS date)
-                            WHERE LOWER(empleado) = LOWER(:nombre)
-                              AND (estado IS NULL OR estado = '' OR estado = 'Pendiente');
-                        """), {'lid': active_liq_id, 'fecha': today_date, 'nombre': nombre})
-
-                        item['_active_liq_id'] = active_liq_id
-                        item['_total_pagado'] = total_pagado
-                        item['_excedente'] = excedente
-
-            except Exception as e:
-                print(f"[confirmar_liquidacion Supabase Error] {e}")
-
-        # 2. Safe Excel mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_liquidaciones_sheet(wb)
-            ws_e = wb['EGRESOS'] if 'EGRESOS' in wb.sheetnames else None
-            ws_c = wb['CHEQUES'] if 'CHEQUES' in wb.sheetnames else None
-
-            max_num = 0
-            for r in range(5, ws.max_row + 1):
-                lid = str(ws.cell(r, 1).value or '').strip()
-                if lid.startswith('LIQ-'):
-                    try:
-                        num = int(lid.split('-')[-1])
-                        if num > max_num: max_num = num
-                    except: pass
-
-            max_egr_num = 0
-            if ws_e:
-                for r in range(5, ws_e.max_row + 1):
-                    egr_id = str(ws_e.cell(r, 1).value or '').strip()
-                    if egr_id.startswith('EGR-'):
-                        try:
-                            num = int(egr_id.split('-')[-1])
-                            if num > max_egr_num: max_egr_num = num
-                        except: pass
+            saved_count = 0
+            total_sum = 0.0
+            adelantos_generados = []
+            created_ids = []
 
             for item in items:
                 eid = str(item.get('id_empleado', '')).strip()
                 periodo = str(item.get('periodo_label', quincena)).strip()
                 nombre = item.get('nombre') or item.get('nombre_empleado') or 'Empleado'
                 cuil = item.get('cuil', '') or item.get('dni', '')
-                cbu_alias = item.get('alias_cbu') or item.get('cbu') or ''
                 s_base = float(item.get('sueldo_fijo_base', 0))
                 s_com = float(item.get('total_comisiones', 0))
                 s_final = float(item.get('sueldo_final', 0))
-
-                active_liq_id = item.get('_active_liq_id')
-                if not active_liq_id:
-                    max_num += 1
-                    active_liq_id = f"LIQ-{max_num:06d}"
-                    item['_active_liq_id'] = active_liq_id
+                total_sum += s_final
 
                 pagos_list = item.get('pagos') or []
                 if not pagos_list:
@@ -6610,8 +4482,8 @@ class DataManager:
                         'monto': s_final
                     }]
 
-                total_pagado = item.get('_total_pagado', sum(float(p.get('monto', 0)) for p in pagos_list))
-                excedente = item.get('_excedente', max(0.0, round(total_pagado - s_final, 2)))
+                total_pagado = sum(float(p.get('monto', 0)) for p in pagos_list)
+                excedente = max(0.0, round(total_pagado - s_final, 2))
 
                 desglose_obj = {
                     "viajes": item.get('desglose_viajes', []),
@@ -6621,230 +4493,210 @@ class DataManager:
                 }
                 desglose_json = json.dumps(desglose_obj, ensure_ascii=False)
 
-                row_vals = [
-                    active_liq_id, today_date, periodo, eid, nombre,
-                    item.get('puesto', ''), item.get('dni', ''), cuil,
-                    item.get('banco', ''), item.get('cbu', ''), item.get('alias_cbu', ''),
-                    s_base, item.get('comision_pct', 0), item.get('cant_viajes', 0),
-                    s_com, s_final, 'CONFIRMADO', desglose_json
-                ]
-                ws.append(row_vals)
+                active_liq_id = self._db().next_id_in_tx(conn, 'liquidaciones', 'LIQ', 'id_liquidacion')
+                saved_count += 1
+                created_ids.append(active_liq_id)
 
-                # Process payments into EGRESOS and CHEQUES
+                conn.execute(text("""
+                    INSERT INTO liquidaciones (
+                        id_liquidacion, fecha_confirmacion, periodo_quincena, id_empleado, empleado,
+                        puesto, dni, cuil, entidad_bancaria, cbu, alias_cbu,
+                        sueldo_fijo_base, comision_pct, cant_viajes, total_comisiones, sueldo_final,
+                        estado, desglose_json, created_at
+                    ) VALUES (
+                        :id_liquidacion, CAST(:fecha AS date), :periodo, :eid, :nombre,
+                        :puesto, :dni, :cuil, :banco, :cbu, :alias_cbu,
+                        :s_base, :comision_pct, :cant_viajes, :s_com, :s_final,
+                        'CONFIRMADO', CAST(:desglose_json AS jsonb), NOW()
+                    )
+                """), {
+                    'id_liquidacion': active_liq_id, 'fecha': today_date, 'periodo': periodo,
+                    'eid': eid, 'nombre': nombre, 'puesto': item.get('puesto', ''),
+                    'dni': item.get('dni', ''), 'cuil': cuil, 'banco': item.get('banco', ''),
+                    'cbu': item.get('cbu', ''), 'alias_cbu': item.get('alias_cbu', ''),
+                    's_base': s_base, 'comision_pct': float(item.get('comision_pct', 0)),
+                    'cant_viajes': int(item.get('cant_viajes', 0)), 's_com': s_com,
+                    's_final': s_final, 'desglose_json': desglose_json
+                })
+
                 for p_idx, p in enumerate(pagos_list):
                     p_monto = float(p.get('monto', 0))
                     if p_monto <= 0:
                         continue
-
                     p_chq = p.get('cheque_id')
                     p_cuenta = str(p.get('cuenta_tesoreria') or p.get('metodo') or 'Transferencia Bancaria').strip()
+                    egr_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
 
-                    if p_chq and ws_c:
-                        for r_c in range(5, ws_c.max_row + 1):
-                            if str(ws_c.cell(r_c, 1).value or '').strip() == str(p_chq).strip():
-                                nro_chq = str(ws_c.cell(r_c, 8).value or ws_c.cell(r_c, 1).value or '')
-                                banco_chq = str(ws_c.cell(r_c, 7).value or 'Banco')
-                                is_prop = str(p_chq).startswith('CHQP-') or str(ws_c.cell(r_c, 17).value or '').strip().lower() == 'propio'
-                                ws_c.cell(r_c, 5, nombre)
-                                ws_c.cell(r_c, 10, nombre)
-                                ws_c.cell(r_c, 11, 'Usado')
-                                ws_c.cell(r_c, 12, nombre)
-                                ws_c.cell(r_c, 13, today_date)
-                                ws_c.cell(r_c, 16, f"Liquidación de Sueldo ({periodo}) - {nombre}")
-                                p_cuenta = f"Cheque Propio - {banco_chq} N° {nro_chq}" if is_prop else f"Cheque N° {nro_chq} ({banco_chq})"
-                                break
+                    if p_chq:
+                        chq_row = conn.execute(text("SELECT nro_cheque, banco, tipo FROM cheques WHERE id_cheque = :cid"), {'cid': p_chq}).first()
+                        if chq_row:
+                            nro_chq = str(chq_row[0] or '')
+                            banco_chq = str(chq_row[1] or 'Banco')
+                            tipo_chq = str(chq_row[2] or '').lower()
+                            if 'propio' in tipo_chq or str(p_chq).startswith('CHQP-'):
+                                p_cuenta = f"Cheque Propio - {banco_chq} N° {nro_chq}"
+                            else:
+                                p_cuenta = f"Cheque N° {nro_chq} ({banco_chq})"
 
-                    if ws_e:
-                        max_egr_num += 1
-                        new_egr_id = f"EGR-{max_egr_num:06d}"
-                        obs_tag = f"[LIQUIDACIÓN: {eid}:{periodo}] {periodo} - {p_cuenta}".strip()
-                        ws_e.append([
-                            new_egr_id, today_date, '', 'Liquidación de Sueldos', '', nombre, cuil,
-                            'Liquidación Quincenal', '', '', eid, f"Sueldo ({periodo}) - Pago {p_idx + 1} ({p_cuenta})",
-                            0, 0, 0, p_monto, 'Pagado', p_monto, today_date, p_cuenta, 0, '', active_liq_id, obs_tag
-                        ])
+                        conn.execute(text("""
+                            UPDATE cheques SET
+                                estado = 'Usado',
+                                endosado_tenedor = :nombre,
+                                destino_usado_en = :nombre,
+                                fecha_uso = CAST(:fecha AS date),
+                                id_egreso = :egr_id,
+                                observaciones = CONCAT(COALESCE(observaciones, ''), ' | Liquidación ', :lid),
+                                updated_at = NOW()
+                            WHERE id_cheque = :cid
+                        """), {
+                            'nombre': nombre, 'fecha': today_date,
+                            'egr_id': egr_id, 'lid': active_liq_id, 'cid': p_chq
+                        })
 
-                # Mark novelties as Liquidado in Excel
-                if 'NOVEDADES_PERSONAL' in wb.sheetnames:
-                    ws_nov = wb['NOVEDADES_PERSONAL']
-                    item_nov_ids = {str(n['id']).strip() for n in item.get('novedades', []) if n.get('id')}
-                    for r in range(5, ws_nov.max_row + 1):
-                        nov_id_cell = str(ws_nov.cell(r, 1).value or '').strip()
-                        if nov_id_cell in item_nov_ids:
-                            ws_nov.cell(r, 11, active_liq_id)
-                            ws_nov.cell(r, 12, 'Liquidado')
-
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[confirmar_liquidacion Excel Warning] {e}")
-
-        # 3. Automatic Advance Registration for Overpayment (Surplus / Cheque mayor)
-        for item in items:
-            eid = str(item.get('id_empleado', '')).strip()
-            periodo = str(item.get('periodo_label', quincena)).strip()
-            nombre = item.get('nombre') or item.get('nombre_empleado') or 'Empleado'
-            active_liq_id = item.get('_active_liq_id')
-            excedente = item.get('_excedente', 0.0)
-
-            if excedente > 0:
-                next_q_date = self._calcular_fecha_siguiente_quincena(periodo, today_date)
-                try:
-                    nov_res = self.add_novedad_personal({
-                        'empleado': nombre,
-                        'empleado_id': eid,
-                        'tipo': 'Deducción',
-                        'concepto': f"Adelanto por excedente de pago (Liquidación {active_liq_id})",
-                        'monto': excedente,
-                        'fecha': next_q_date,
-                        'medio_pago': 'Excedente Liquidación',
-                        'observaciones': f"Generado automáticamente por sobrepago de ${excedente:,.2f} en liquidación {active_liq_id} ({periodo})."
-                    })
-                    adelantos_generados.append({
-                        'empleado': nombre,
-                        'monto': excedente,
-                        'fecha': next_q_date,
-                        'novedad_id': nov_res.get('id') if isinstance(nov_res, dict) else None
-                    })
-                except Exception as ex:
-                    print(f"[confirmar_liquidacion Error al registrar adelanto por excedente] {ex}")
-
-        # Construct informative response message
-        if len(items) == 1:
-            emp_nom = items[0].get('nombre', 'Empleado')
-            liq_id = items[0].get('_active_liq_id', '')
-            tot_p = items[0].get('_total_pagado', items[0].get('sueldo_final', 0))
-            s_fin = items[0].get('sueldo_final', 0)
-            exc = items[0].get('_excedente', 0)
-
-            if exc > 0 and adelantos_generados:
-                next_dt = adelantos_generados[0]['fecha']
-                msg = f"¡Liquidación {liq_id} confirmada para {emp_nom}! Al pagarse ${tot_p:,.2f} sobre un sueldo de ${s_fin:,.2f}, se registró un adelanto automático de ${exc:,.2f} para la siguiente quincena ({next_dt})."
-            else:
-                msg = f"¡Liquidación {liq_id} confirmada con éxito para {emp_nom} por ${s_fin:,.2f}!"
-        else:
-            msg = f"Se procesaron {saved_count} liquidaciones exitosamente."
-
-        return {
-            "status": "success",
-            "message": msg,
-            "count": saved_count,
-            "total": total_sum,
-            "adelantos_generados": adelantos_generados
-        }
-
-    def delete_liquidacion_historica(self, liq_id):
-        """Deletes a historical liquidation entry by ID from Supabase and Excel, reverts associated cheques and novelties, and removes surplus advances."""
-        lid_clean = str(liq_id).strip()
-
-        # 1. Supabase Master Delete
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # Delete from liquidaciones
-                    conn.execute(text("DELETE FROM liquidaciones WHERE id_liquidacion = :lid"), {'lid': lid_clean})
-                    
-                    # Delete associated Egresos
-                    conn.execute(text("DELETE FROM egresos WHERE id_liquidacion = :lid"), {'lid': lid_clean})
-                    
-                    # Revert used cheques to Disponible
+                    obs_tag = f"[LIQUIDACIÓN: {eid}:{periodo}] {periodo} - {p_cuenta}".strip()
+                    desc_egreso = f"Liquidación {periodo} - Pago {p_idx + 1} ({p_cuenta})"
                     conn.execute(text("""
-                        UPDATE cheques SET
-                            estado = 'Disponible',
-                            endosado_tenedor = NULL,
-                            destino_usado_en = NULL,
-                            fecha_uso = NULL,
-                            id_egreso = NULL,
-                            observaciones = REPLACE(observaciones, CONCAT(' | Liquidación ', :lid), ''),
-                            updated_at = NOW()
-                        WHERE observaciones LIKE :pat;
-                    """), {'lid': lid_clean, 'pat': f"%{lid_clean}%"})
-                    
-                    # Revert novelties to Pendiente
+                        INSERT INTO egresos (
+                            id_egreso, fecha_comprobante, categoria, subcategoria, proveedor, cuit,
+                            tipo_comprobante, empleado, descripcion, neto, iva, total,
+                            estado_pago, importe_pagado, fecha_pago, medio_pago, saldo,
+                            id_liquidacion, observaciones, created_at, updated_at
+                        ) VALUES (
+                            :id_egreso, CAST(:fecha AS date), 'Liquidación de Sueldos', 'Personal', :nombre, :cuil,
+                            'Liquidación Quincenal', :eid, :descripcion, :monto, 0, :monto,
+                            'Pagado', :monto, CAST(:fecha AS date), :cuenta_tes, 0,
+                            :id_liquidacion, :obs_tag, NOW(), NOW()
+                        )
+                    """), {
+                        'id_egreso': egr_id, 'fecha': today_date, 'nombre': nombre, 'cuil': cuil,
+                        'eid': eid, 'descripcion': desc_egreso, 'monto': p_monto,
+                        'cuenta_tes': p_cuenta, 'id_liquidacion': active_liq_id, 'obs_tag': obs_tag
+                    })
+
+                nov_ids = [str(n['id']).strip() for n in item.get('novedades', []) if n.get('id')]
+                if nov_ids:
                     conn.execute(text("""
                         UPDATE novedades_personal SET
-                            id_liquidacion = NULL,
-                            estado = 'Pendiente'
-                        WHERE id_liquidacion = :lid;
-                    """), {'lid': lid_clean})
-                    
-                    # Delete automatic surplus novelty generated by this liquidation
+                            id_liquidacion = :lid,
+                            estado = 'Liquidado'
+                        WHERE id_novedad = ANY(:nov_ids)
+                    """), {'lid': active_liq_id, 'nov_ids': nov_ids})
+
+                conn.execute(text("""
+                    UPDATE remuneraciones SET
+                        id_liquidacion = :lid,
+                        estado = 'Liquidado',
+                        fecha_pago = CAST(:fecha AS date)
+                    WHERE LOWER(empleado) = LOWER(:nombre)
+                      AND (estado IS NULL OR estado = '' OR estado = 'Pendiente')
+                """), {'lid': active_liq_id, 'fecha': today_date, 'nombre': nombre})
+
+                if excedente > 0:
+                    next_q_date = self._calcular_fecha_siguiente_quincena(periodo, today_date)
+                    nov_exc_id = self._db().next_id_in_tx(conn, 'novedades_personal', 'NOV', 'id_novedad')
                     conn.execute(text("""
-                        DELETE FROM novedades_personal 
-                        WHERE (concepto LIKE :pat OR observaciones LIKE :pat) AND (LOWER(COALESCE(concepto, '')) LIKE '%excedente%' OR LOWER(COALESCE(observaciones, '')) LIKE '%excedente%');
-                    """), {'pat': f"%{lid_clean}%"})
-                    
-                    # Revert remuneraciones to Pendiente
-                    conn.execute(text("""
-                        UPDATE remuneraciones SET
-                            id_liquidacion = NULL,
-                            estado = 'Pendiente',
-                            fecha_pago = NULL
-                        WHERE id_liquidacion = :lid;
-                    """), {'lid': lid_clean})
-            except Exception as e:
-                print(f"[delete_liquidacion_historica Supabase Error] {e}")
+                        INSERT INTO novedades_personal (
+                            id_novedad, fecha, id_empleado, empleado, tipo, concepto,
+                            monto, medio_pago, id_cheque, nro_cheque, id_liquidacion,
+                            estado, observaciones, created_at
+                        ) VALUES (
+                            :nid, CAST(:fecha AS date), :eid, :emp, 'Deducción', :concepto,
+                            :monto, 'Excedente Liquidación', NULL, NULL, NULL,
+                            'Pendiente', :obs, NOW()
+                        )
+                    """), {
+                        'nid': nov_exc_id, 'fecha': next_q_date, 'eid': eid or None, 'emp': nombre,
+                        'concepto': f"Adelanto por excedente de pago (Liquidación {active_liq_id})",
+                        'monto': excedente,
+                        'obs': f"Generado automáticamente por sobrepago de ${excedente:,.2f} en liquidación {active_liq_id} ({periodo})."
+                    })
+                    adelantos_generados.append({
+                        'empleado': nombre, 'monto': excedente,
+                        'fecha': next_q_date, 'novedad_id': nov_exc_id
+                    })
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'LIQUIDACIONES' in wb.sheetnames:
-                ws = wb['LIQUIDACIONES']
-                for r in range(ws.max_row, 4, -1):
-                    if str(ws.cell(r, 1).value or '').strip() == lid_clean:
-                        ws.delete_rows(r)
+                item['_active_liq_id'] = active_liq_id
+                item['_total_pagado'] = total_pagado
+                item['_excedente'] = excedente
 
-            if 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                for r in range(ws_e.max_row, 4, -1):
-                    col_liq = str(ws_e.cell(r, 23).value or '').strip()
-                    if col_liq == lid_clean:
-                        ws_e.delete_rows(r)
+            if len(items) == 1:
+                emp_nom = items[0].get('nombre', 'Empleado')
+                liq_id = items[0].get('_active_liq_id', '')
+                tot_p = items[0].get('_total_pagado', items[0].get('sueldo_final', 0))
+                s_fin = items[0].get('sueldo_final', 0)
+                exc = items[0].get('_excedente', 0)
+                if exc > 0 and adelantos_generados:
+                    next_dt = adelantos_generados[0]['fecha']
+                    msg = f"¡Liquidación {liq_id} confirmada para {emp_nom}! Al pagarse ${tot_p:,.2f} sobre un sueldo de ${s_fin:,.2f}, se registró un adelanto automático de ${exc:,.2f} para la siguiente quincena ({next_dt})."
+                else:
+                    msg = f"¡Liquidación {liq_id} confirmada con éxito para {emp_nom} por ${s_fin:,.2f}!"
+            else:
+                msg = f"Se procesaron {saved_count} liquidaciones exitosamente."
 
-            if 'CHEQUES' in wb.sheetnames:
-                ws_c = wb['CHEQUES']
-                for r in range(5, ws_c.max_row + 1):
-                    obs_chq = str(ws_c.cell(r, 16).value or '')
-                    if f"Liquidación {lid_clean}" in obs_chq or lid_clean in obs_chq:
-                        ws_c.cell(r, 11, 'Disponible')
-                        ws_c.cell(r, 5, None)
-                        ws_c.cell(r, 10, None)
-                        ws_c.cell(r, 12, None)
-                        ws_c.cell(r, 13, None)
-                        ws_c.cell(r, 16, obs_chq.replace(f" | Liquidación {lid_clean}", "").replace(f"Liquidación {lid_clean}", ""))
+            return {
+                "status": "success",
+                "id": created_ids[0] if created_ids else "",
+                "ids": created_ids,
+                "message": msg,
+                "count": saved_count,
+                "total": total_sum,
+                "adelantos_generados": adelantos_generados
+            }
 
-            if 'NOVEDADES_PERSONAL' in wb.sheetnames:
-                ws_nov = wb['NOVEDADES_PERSONAL']
-                for r in range(ws_nov.max_row, 4, -1):
-                    concep = str(ws_nov.cell(r, 6).value or '')
-                    obs_nov = str(ws_nov.cell(r, 13).value or '')
-                    lid_nov = str(ws_nov.cell(r, 11).value or '').strip()
-                    if (lid_clean in concep or lid_clean in obs_nov) and ('excedente' in concep.lower() or 'excedente' in obs_nov.lower()):
-                        ws_nov.delete_rows(r)
-                    elif lid_nov == lid_clean:
-                        ws_nov.cell(r, 11, None)
-                        ws_nov.cell(r, 12, 'Pendiente')
+        return self._run_tx("confirmar_liquidacion", _tx)
 
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[delete_liquidacion_historica Excel Warning] {e}")
+    def delete_liquidacion_historica(self, liq_id):
+        """Deletes a historical liquidation entry atomically in Supabase, reverting linked egresos, cheques, novelties, and surplus advances."""
+        lid_clean = str(liq_id or '').strip()
 
-        return {"status": "success", "id": lid_clean}
+        def _tx(conn):
+            res = conn.execute(text("DELETE FROM liquidaciones WHERE id_liquidacion = :lid"), {'lid': lid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Liquidación {lid_clean} no encontrada."}
+
+            conn.execute(text("DELETE FROM egresos WHERE id_liquidacion = :lid"), {'lid': lid_clean})
+
+            conn.execute(text("""
+                UPDATE cheques SET
+                    estado = 'Disponible',
+                    endosado_tenedor = NULL,
+                    destino_usado_en = NULL,
+                    fecha_uso = NULL,
+                    id_egreso = NULL,
+                    observaciones = REPLACE(COALESCE(observaciones, ''), CONCAT(' | Liquidación ', :lid), ''),
+                    updated_at = NOW()
+                WHERE observaciones LIKE :pat
+            """), {'lid': lid_clean, 'pat': f"%{lid_clean}%"})
+
+            conn.execute(text("""
+                UPDATE novedades_personal SET
+                    id_liquidacion = NULL,
+                    estado = 'Pendiente'
+                WHERE id_liquidacion = :lid
+            """), {'lid': lid_clean})
+
+            conn.execute(text("""
+                DELETE FROM novedades_personal
+                WHERE (concepto LIKE :pat OR observaciones LIKE :pat)
+                  AND (LOWER(COALESCE(concepto, '')) LIKE '%excedente%' OR LOWER(COALESCE(observaciones, '')) LIKE '%excedente%')
+            """), {'pat': f"%{lid_clean}%"})
+
+            conn.execute(text("""
+                UPDATE remuneraciones SET
+                    id_liquidacion = NULL,
+                    estado = 'Pendiente',
+                    fecha_pago = NULL
+                WHERE id_liquidacion = :lid
+            """), {'lid': lid_clean})
+
+            return {"status": "success", "id": lid_clean}
+
+        return self._run_tx("delete_liquidacion_historica", _tx)
 
     def get_historial_liquidaciones(self, mes=None, anio=None, fecha_desde=None, fecha_hasta=None):
-        """Returns confirmed liquidation history from LIQUIDACIONES sheet (deduplicated)."""
+        """Returns confirmed liquidation history from Supabase (fixing JSONB dict parsing)."""
         headers, data = self.get_sheet_data('LIQUIDACIONES')
-        if not data:
-            try:
-                wb = self.load_wb(data_only=True)
-                if 'LIQUIDACIONES' in wb.sheetnames:
-                    ws = wb['LIQUIDACIONES']
-                    headers, data = self._read_sheet_rows(ws, start_row=5)
-            except Exception:
-                pass
-        
+
         rows = []
         seen_keys = set()
         target_month = int(mes) if mes else None
@@ -6880,19 +4732,31 @@ class DataManager:
                         continue
             elif fecha_desde or fecha_hasta:
                 continue
-            
+
             key = (eid.lower(), periodo.lower(), str(f_conf or '')[:7])
             if key in seen_keys:
                 continue
             seen_keys.add(key)
 
-            desglose_raw = self._get_row_prop(r, ['Desglose JSON'])
-            desglose_list = []
-            if desglose_raw:
+            desglose_raw = r.get('desglose_json') if r.get('desglose_json') is not None else r.get('Desglose JSON')
+            desglose_obj = None
+            if isinstance(desglose_raw, (dict, list)):
+                desglose_obj = desglose_raw
+            elif isinstance(desglose_raw, str) and desglose_raw.strip():
                 try:
-                    desglose_list = json.loads(desglose_raw)
-                except:
-                    desglose_list = []
+                    desglose_obj = json.loads(desglose_raw)
+                except Exception:
+                    desglose_obj = []
+
+            if isinstance(desglose_obj, dict):
+                desglose_list = desglose_obj.get('viajes', []) if isinstance(desglose_obj.get('viajes'), list) else []
+                desglose_pagos = desglose_obj.get('pagos', []) if isinstance(desglose_obj.get('pagos'), list) else []
+            elif isinstance(desglose_obj, list):
+                desglose_list = desglose_obj
+                desglose_pagos = []
+            else:
+                desglose_list = []
+                desglose_pagos = []
 
             rows.append({
                 "id_liquidacion": lid,
@@ -6912,62 +4776,22 @@ class DataManager:
                 "total_comisiones": self._to_float(self._get_row_prop(r, ['Total comisiones'])),
                 "sueldo_final": self._to_float(self._get_row_prop(r, ['Sueldo final'])),
                 "estado": self._get_row_prop(r, ['Estado']) or 'CONFIRMADO',
-                "desglose_viajes": desglose_list
+                "desglose_viajes": desglose_list,
+                "desglose_pagos": desglose_pagos
             })
 
         return sorted(rows, key=lambda x: x.get('id_liquidacion', ''), reverse=True)
 
     # ÓRDENES DE COMPRA MODULE
-    def _ensure_ordenes_compra_sheet(self, wb):
-        headers = [
-            'ID orden',
-            'Fecha',
-            'Proveedor',
-            'CUIT proveedor',
-            'Tipo insumo',
-            'Unidad',
-            'Detalle',
-            'Neto',
-            'IVA %',
-            'Total',
-            'Forma pago',
-            'Estado',
-            'Fecha pago',
-            'ID egreso',
-            'Observaciones',
-            'Cantidad/Litros',
-            'ID cheque',
-            'N° cheque'
-        ]
-        if 'ORDENES_COMPRA' not in wb.sheetnames:
-            ws = wb.create_sheet('ORDENES_COMPRA')
-            ws.cell(1, 1, 'ECONCATIVO - GESTIÓN DE ÓRDENES DE COMPRA')
-            ws.cell(2, 1, 'Adquisición de insumos, servicios y repuestos')
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        else:
-            ws = wb['ORDENES_COMPRA']
-            # Standardize row 4 headers to ensure clean column indexing
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        return wb['ORDENES_COMPRA']
-
     def get_ordenes_compra(self):
-        headers, data = self.get_sheet_data('ORDENES_COMPRA')
-        if not data:
-            try:
-                wb = self.load_wb(data_only=True)
-                ws = self._ensure_ordenes_compra_sheet(wb)
-                headers, data = self._read_sheet_rows(ws, start_row=5)
-            except Exception:
-                pass
-        
+        _, data = self.get_sheet_data('ORDENES_COMPRA')
+
         rows = []
         for r in data:
             oid = self._get_row_prop(r, ['ID orden', 'ID'])
             if not oid:
                 continue
-            
+
             detalle_val = self._get_row_prop(r, ['Detalle', 'Cantidad', 'Descripción'])
             litros_val = self._to_float(self._get_row_prop(r, ['Cantidad/Litros', 'Cantidad', 'Litros']))
             if litros_val <= 0 and detalle_val:
@@ -6975,8 +4799,11 @@ class DataManager:
                 if m:
                     try:
                         litros_val = float(m.group(1).replace(',', '.'))
-                    except:
+                    except Exception:
                         pass
+
+            iva_raw = self._get_row_prop(r, ['IVA %'])
+            iva_val = self._to_float(iva_raw) if iva_raw not in (None, '') else 21.0
 
             rows.append({
                 "ID orden": oid,
@@ -6987,7 +4814,7 @@ class DataManager:
                 "Unidad": self._get_row_prop(r, ['Unidad', 'Descripción', 'Destino']),
                 "Detalle": detalle_val,
                 "Neto": self._to_float(self._get_row_prop(r, ['Neto', 'Precio unitario'])),
-                "IVA %": self._to_float(self._get_row_prop(r, ['IVA %'])) if self._get_row_prop(r, ['IVA %']) else 21.0,
+                "IVA %": iva_val,
                 "Total": self._to_float(self._get_row_prop(r, ['Total'])),
                 "Forma pago": self._get_row_prop(r, ['Forma pago', 'Condición pago']),
                 "Estado": self._get_row_prop(r, ['Estado']) or 'Pendiente',
@@ -7001,57 +4828,27 @@ class DataManager:
             })
         return sorted(rows, key=lambda x: str(x.get('ID orden', '')), reverse=True)
 
-    def _get_next_orden_compra_id(self, ws):
-        max_num = 0
-        for r in range(5, ws.max_row + 1):
-            val = str(ws.cell(r, 1).value or '').strip()
-            if val.startswith('ORD-'):
-                try:
-                    num = int(val.replace('ORD-', ''))
-                    if num > max_num:
-                        max_num = num
-                except:
-                    pass
-        return f"ORD-{max_num + 1:06d}"
-
     def add_orden_compra(self, odata):
-        neto = abs(float(odata.get('neto', 0)))
-        iva_pct = abs(float(odata.get('iva_pct', 21)))
-        total = abs(float(odata.get('total', 0)))
+        from sqlalchemy import text
+        neto = abs(self._to_float(odata.get('neto', 0)))
+        iva_pct = abs(self._to_float(odata.get('iva_pct', 21)))
+        total = abs(self._to_float(odata.get('total', 0)))
         if total <= 0 and neto > 0:
             total = neto + (neto * (iva_pct / 100.0))
 
-        litros = abs(float(odata.get('litros', 0)))
+        litros = abs(self._to_float(odata.get('litros', 0)))
         detalle = odata.get('detalle', '')
         if litros <= 0 and detalle:
             m = re.search(r'(\d+(?:[\.,]\d+)?)\s*(?:litros|litro|lts|lt|l\b)', str(detalle), re.IGNORECASE)
             if m:
                 try:
                     litros = float(m.group(1).replace(',', '.'))
-                except:
-                    pass
-
-        cheque_id = odata.get('cheque_id', '') or odata.get('ID cheque', '')
-        nro_cheque = odata.get('nro_cheque', '') or odata.get('N° cheque', '')
-
-        # Generate next ID
-        if self.supabase_service and self.supabase_service.is_connected():
-            new_id = self.supabase_service.get_next_id('ordenes_compra', 'ORD', 'id_orden')
-            if cheque_id and not nro_cheque:
-                try:
-                    with self.supabase_service.engine.connect() as conn:
-                        from sqlalchemy import text
-                        row_chq = conn.execute(text("SELECT nro_cheque FROM cheques WHERE id_cheque = :cid"), {'cid': cheque_id}).fetchone()
-                        if row_chq and row_chq[0]:
-                            nro_cheque = str(row_chq[0])
                 except Exception:
                     pass
-        else:
-            wb_tmp = self.load_wb(data_only=False)
-            ws_tmp = self._ensure_ordenes_compra_sheet(wb_tmp)
-            new_id = self._get_next_orden_compra_id(ws_tmp)
 
-        fecha_val = odata.get('fecha', datetime.now().strftime('%Y-%m-%d'))
+        cheque_id = str(odata.get('cheque_id', '') or odata.get('ID cheque', '') or '').strip()
+        nro_cheque = str(odata.get('nro_cheque', '') or odata.get('N° cheque', '') or '').strip()
+        fecha_val = str(odata.get('fecha') or datetime.now().strftime('%Y-%m-%d')).strip()
         prov_val = odata.get('proveedor', '')
         cuit_val = odata.get('cuit', '')
         tipo_ins_val = odata.get('tipo_insumo', 'Combustible')
@@ -7060,262 +4857,161 @@ class DataManager:
         estado_val = odata.get('estado', 'Pendiente')
         obs_val = odata.get('observaciones', '')
 
-        # 1. Supabase First Insert
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO ordenes_compra (
-                            id_orden, fecha, proveedor, cuit_proveedor, tipo_insumo, unidad, detalle,
-                            neto, iva_pct, total, forma_pago, estado, fecha_pago, id_egreso,
-                            observaciones, cantidad_litros, id_cheque, nro_cheque, created_at, updated_at
-                        ) VALUES (
-                            :id_orden, CAST(NULLIF(:fecha, '') AS date), :proveedor, :cuit, :tipo_insumo, :unidad, :detalle,
-                            :neto, :iva_pct, :total, :forma_pago, :estado, NULL, NULL,
-                            :observaciones, :cantidad_litros, :id_cheque, :nro_cheque, NOW(), NOW()
-                        )
-                    """), {
-                        'id_orden': new_id,
-                        'fecha': fecha_val,
-                        'proveedor': prov_val,
-                        'cuit': cuit_val,
-                        'tipo_insumo': tipo_ins_val,
-                        'unidad': unidad_val,
-                        'detalle': detalle,
-                        'neto': neto,
-                        'iva_pct': iva_pct,
-                        'total': total,
-                        'forma_pago': forma_pago_val,
-                        'estado': estado_val,
-                        'observaciones': obs_val,
-                        'cantidad_litros': litros,
-                        'id_cheque': cheque_id or None,
-                        'nro_cheque': nro_cheque or None
-                    })
-            except Exception as e:
-                print(f"[add_orden_compra Supabase Error] {e}")
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'ordenes_compra', 'ORD', 'id_orden')
+            nro_chq_local = nro_cheque
+            if cheque_id and not nro_chq_local:
+                row_chq = conn.execute(
+                    text("SELECT nro_cheque FROM cheques WHERE id_cheque = :cid"),
+                    {'cid': cheque_id}
+                ).fetchone()
+                if row_chq and row_chq[0]:
+                    nro_chq_local = str(row_chq[0])
 
-        # 2. Excel safe mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_ordenes_compra_sheet(wb)
-            if cheque_id and not nro_cheque and 'CHEQUES' in wb.sheetnames:
-                ws_chq = wb['CHEQUES']
-                for r in range(5, ws_chq.max_row + 1):
-                    if str(ws_chq.cell(r, 1).value or '').strip() == str(cheque_id).strip():
-                        nro_cheque = str(ws_chq.cell(r, 8).value or '')
-                        break
+            conn.execute(text("""
+                INSERT INTO ordenes_compra (
+                    id_orden, fecha, proveedor, cuit_proveedor, tipo_insumo, unidad, detalle,
+                    neto, iva_pct, total, forma_pago, estado, fecha_pago, id_egreso,
+                    observaciones, cantidad_litros, id_cheque, nro_cheque, created_at, updated_at
+                ) VALUES (
+                    :id_orden, CAST(NULLIF(:fecha, '') AS date), :proveedor, :cuit, :tipo_insumo, :unidad, :detalle,
+                    :neto, :iva_pct, :total, :forma_pago, :estado, NULL, NULL,
+                    :observaciones, :cantidad_litros, :id_cheque, :nro_cheque, NOW(), NOW()
+                )
+            """), {
+                'id_orden': new_id,
+                'fecha': fecha_val,
+                'proveedor': prov_val,
+                'cuit': cuit_val,
+                'tipo_insumo': tipo_ins_val,
+                'unidad': unidad_val,
+                'detalle': detalle,
+                'neto': neto,
+                'iva_pct': iva_pct,
+                'total': total,
+                'forma_pago': forma_pago_val,
+                'estado': estado_val,
+                'observaciones': obs_val,
+                'cantidad_litros': litros,
+                'id_cheque': cheque_id or None,
+                'nro_cheque': nro_chq_local or None
+            })
+            return {"status": "success", "id": new_id, "total": total}
 
-            row_vals = [
-                new_id,
-                fecha_val,
-                prov_val,
-                cuit_val,
-                tipo_ins_val,
-                unidad_val,
-                detalle,
-                neto,
-                iva_pct,
-                total,
-                forma_pago_val,
-                estado_val,
-                '',  # Fecha pago
-                '',  # ID egreso
-                obs_val,
-                litros,
-                cheque_id,
-                nro_cheque
-            ]
-            ws.append(row_vals)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[add_orden_compra Excel Warning] {e}")
-
-        return {"status": "success", "id": new_id, "total": total}
+        return self._run_tx('add_orden_compra', _tx)
 
     def update_orden_compra(self, oid, odata):
+        from sqlalchemy import text
         oid_clean = str(oid).strip()
-        neto = abs(float(odata.get('neto', 0)))
-        iva_pct = abs(float(odata.get('iva_pct', 21)))
-        total = abs(float(odata.get('total', 0)))
+        neto = abs(self._to_float(odata.get('neto', 0)))
+        iva_pct = abs(self._to_float(odata.get('iva_pct', 21)))
+        total = abs(self._to_float(odata.get('total', 0)))
         if total <= 0 and neto > 0:
             total = neto + (neto * (iva_pct / 100.0))
 
-        litros = abs(float(odata.get('litros', 0)))
+        litros = abs(self._to_float(odata.get('litros', 0)))
         detalle = odata.get('detalle', '')
         if litros <= 0 and detalle:
             m = re.search(r'(\d+(?:[\.,]\d+)?)\s*(?:litros|litro|lts|lt|l\b)', str(detalle), re.IGNORECASE)
             if m:
                 try:
                     litros = float(m.group(1).replace(',', '.'))
-                except:
+                except Exception:
                     pass
 
-        cheque_id = odata.get('cheque_id', '') or odata.get('ID cheque', '')
-        nro_cheque = odata.get('nro_cheque', '') or odata.get('N° cheque', '')
+        cheque_id = str(odata.get('cheque_id', '') or odata.get('ID cheque', '') or '').strip()
+        nro_cheque = str(odata.get('nro_cheque', '') or odata.get('N° cheque', '') or '').strip()
 
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    if cheque_id and not nro_cheque:
-                        row_chq = conn.execute(text("SELECT nro_cheque FROM cheques WHERE id_cheque = :cid"), {'cid': cheque_id}).fetchone()
-                        if row_chq and row_chq[0]:
-                            nro_cheque = str(row_chq[0])
+        def _tx(conn):
+            nro_chq_local = nro_cheque
+            if cheque_id and not nro_chq_local:
+                row_chq = conn.execute(
+                    text("SELECT nro_cheque FROM cheques WHERE id_cheque = :cid"),
+                    {'cid': cheque_id}
+                ).fetchone()
+                if row_chq and row_chq[0]:
+                    nro_chq_local = str(row_chq[0])
 
-                    conn.execute(text("""
-                        UPDATE ordenes_compra SET
-                            fecha = COALESCE(CAST(NULLIF(:fecha, '') AS date), fecha),
-                            proveedor = COALESCE(NULLIF(:proveedor, ''), proveedor),
-                            cuit_proveedor = COALESCE(NULLIF(:cuit, ''), cuit_proveedor),
-                            tipo_insumo = COALESCE(NULLIF(:tipo_insumo, ''), tipo_insumo),
-                            unidad = COALESCE(NULLIF(:unidad, ''), unidad),
-                            detalle = COALESCE(NULLIF(:detalle, ''), detalle),
-                            neto = CASE WHEN :neto > 0 THEN :neto ELSE neto END,
-                            iva_pct = :iva_pct,
-                            total = CASE WHEN :total > 0 THEN :total ELSE total END,
-                            forma_pago = COALESCE(NULLIF(:forma_pago, ''), forma_pago),
-                            estado = COALESCE(NULLIF(:estado, ''), estado),
-                            observaciones = COALESCE(NULLIF(:observaciones, ''), observaciones),
-                            cantidad_litros = CASE WHEN :litros > 0 THEN :litros ELSE cantidad_litros END,
-                            id_cheque = COALESCE(NULLIF(:id_cheque, ''), id_cheque),
-                            nro_cheque = COALESCE(NULLIF(:nro_cheque, ''), nro_cheque),
-                            updated_at = NOW()
-                        WHERE id_orden = :oid;
-                    """), {
-                        'oid': oid_clean,
-                        'fecha': str(odata.get('fecha') or '').strip() or None,
-                        'proveedor': str(odata.get('proveedor') or '').strip() or None,
-                        'cuit': str(odata.get('cuit') or '').strip() or None,
-                        'tipo_insumo': str(odata.get('tipo_insumo') or '').strip() or None,
-                        'unidad': str(odata.get('unidad') or '').strip() or None,
-                        'detalle': detalle or None,
-                        'neto': neto,
-                        'iva_pct': iva_pct,
-                        'total': total,
-                        'forma_pago': str(odata.get('forma_pago') or '').strip() or None,
-                        'estado': str(odata.get('estado') or '').strip() or None,
-                        'observaciones': str(odata.get('observaciones') or '').strip() or None,
-                        'litros': litros,
-                        'id_cheque': cheque_id or None,
-                        'nro_cheque': nro_cheque or None
-                    })
-            except Exception as e:
-                print(f"[update_orden_compra Supabase Error] {e}")
+            res = conn.execute(text("""
+                UPDATE ordenes_compra SET
+                    fecha = COALESCE(CAST(NULLIF(:fecha, '') AS date), fecha),
+                    proveedor = COALESCE(NULLIF(:proveedor, ''), proveedor),
+                    cuit_proveedor = COALESCE(NULLIF(:cuit, ''), cuit_proveedor),
+                    tipo_insumo = COALESCE(NULLIF(:tipo_insumo, ''), tipo_insumo),
+                    unidad = COALESCE(NULLIF(:unidad, ''), unidad),
+                    detalle = COALESCE(NULLIF(:detalle, ''), detalle),
+                    neto = CASE WHEN :neto > 0 THEN :neto ELSE neto END,
+                    iva_pct = :iva_pct,
+                    total = CASE WHEN :total > 0 THEN :total ELSE total END,
+                    forma_pago = COALESCE(NULLIF(:forma_pago, ''), forma_pago),
+                    estado = COALESCE(NULLIF(:estado, ''), estado),
+                    observaciones = COALESCE(NULLIF(:observaciones, ''), observaciones),
+                    cantidad_litros = CASE WHEN :litros > 0 THEN :litros ELSE cantidad_litros END,
+                    id_cheque = COALESCE(NULLIF(:id_cheque, ''), id_cheque),
+                    nro_cheque = COALESCE(NULLIF(:nro_cheque, ''), nro_cheque),
+                    updated_at = NOW()
+                WHERE id_orden = :oid
+            """), {
+                'oid': oid_clean,
+                'fecha': str(odata.get('fecha') or '').strip() or '',
+                'proveedor': str(odata.get('proveedor') or '').strip() or '',
+                'cuit': str(odata.get('cuit') or '').strip() or '',
+                'tipo_insumo': str(odata.get('tipo_insumo') or '').strip() or '',
+                'unidad': str(odata.get('unidad') or '').strip() or '',
+                'detalle': str(detalle or '').strip() or '',
+                'neto': neto,
+                'iva_pct': iva_pct,
+                'total': total,
+                'forma_pago': str(odata.get('forma_pago') or '').strip() or '',
+                'estado': str(odata.get('estado') or '').strip() or '',
+                'observaciones': str(odata.get('observaciones') or '').strip() or '',
+                'litros': litros,
+                'id_cheque': cheque_id,
+                'nro_cheque': nro_chq_local
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Orden de Compra {oid_clean} no encontrada."}
+            return {"status": "success", "id": oid_clean}
 
-        # 2. Excel safe mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_ordenes_compra_sheet(wb)
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip() == oid_clean:
-                    target_row = r
-                    break
-            if target_row:
-                if neto <= 0: neto = float(ws.cell(target_row, 8).value or 0)
-                if total <= 0: total = float(ws.cell(target_row, 10).value or 0)
-                if 'fecha' in odata: ws.cell(target_row, 2, odata['fecha'])
-                if 'proveedor' in odata: ws.cell(target_row, 3, odata['proveedor'])
-                if 'cuit' in odata: ws.cell(target_row, 4, odata['cuit'])
-                if 'tipo_insumo' in odata: ws.cell(target_row, 5, odata['tipo_insumo'])
-                if 'unidad' in odata: ws.cell(target_row, 6, odata['unidad'])
-                if 'detalle' in odata: ws.cell(target_row, 7, odata['detalle'])
-                ws.cell(target_row, 8, neto)
-                ws.cell(target_row, 9, iva_pct)
-                ws.cell(target_row, 10, total)
-                if 'forma_pago' in odata: ws.cell(target_row, 11, odata['forma_pago'])
-                if 'estado' in odata: ws.cell(target_row, 12, odata['estado'])
-                if 'observaciones' in odata: ws.cell(target_row, 15, odata['observaciones'])
-                if litros > 0: ws.cell(target_row, 16, litros)
-                if cheque_id:
-                    ws.cell(target_row, 17, cheque_id)
-                    ws.cell(target_row, 18, nro_cheque)
-                wb.save(self.excel_path)
-                self._invalidate_cache()
-        except Exception as e:
-            print(f"[update_orden_compra Excel Warning] {e}")
-
-        return {"status": "success", "id": oid_clean}
+        return self._run_tx('update_orden_compra', _tx)
 
     def confirmar_pago_orden_compra(self, oid, pdata=None):
-        """Marks a Purchase Order as Pagado, records it in Supabase EGRESOS (and Excel mirror), and handles Vuelto vs Credit Balance."""
-        if pdata is None: pdata = {}
+        """Marks a Purchase Order as Pagado atomically in Supabase, creating EGRESOS and optional Vuelto."""
+        from sqlalchemy import text
+        if pdata is None:
+            pdata = {}
         oid_clean = str(oid).strip()
         today_date = datetime.now().strftime('%Y-%m-%d')
 
-        proveedor = 'Proveedor'
-        cuit = ''
-        tipo_insumo = 'Insumos Generales'
-        unidad = ''
-        detalle = ''
-        forma_pago = 'Cuenta Corriente 30 días'
-        total_orden = 0.0
-        neto_orden = 0.0
-        litros = 0.0
-        cheque_id = str(pdata.get('cheque_id') or '').strip()
-        nro_cheque = str(pdata.get('nro_cheque') or '').strip()
-        egreso_id = ''
-        obs = ''
+        # 1. Read PO from Supabase to validate existence & treasury funds
+        with self._read_conn() as conn:
+            ord_row = conn.execute(
+                text("SELECT * FROM ordenes_compra WHERE id_orden = :oid"),
+                {'oid': oid_clean}
+            ).mappings().first()
+            if not ord_row:
+                return {"status": "error", "message": f"Orden de Compra {oid} no encontrada."}
+            ord_dict = dict(ord_row)
 
-        # 1. Load current PO data from Supabase if connected
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    ord_row = conn.execute(text("SELECT * FROM ordenes_compra WHERE id_orden = :oid"), {'oid': oid_clean}).mappings().first()
-                    if ord_row:
-                        proveedor = str(ord_row.get('proveedor') or proveedor)
-                        cuit = str(ord_row.get('cuit_proveedor') or cuit)
-                        tipo_insumo = str(ord_row.get('tipo_insumo') or tipo_insumo)
-                        unidad = str(ord_row.get('unidad') or unidad)
-                        detalle = str(ord_row.get('detalle') or detalle)
-                        forma_pago = str(ord_row.get('forma_pago') or forma_pago)
-                        total_orden = float(ord_row.get('total') or 0.0)
-                        neto_orden = float(ord_row.get('neto') or 0.0)
-                        litros = float(ord_row.get('cantidad_litros') or 0.0)
-                        cheque_id = cheque_id or str(ord_row.get('id_cheque') or '').strip()
-                        nro_cheque = nro_cheque or str(ord_row.get('nro_cheque') or '').strip()
-                        egreso_id = str(ord_row.get('id_egreso') or '').strip()
-                        obs = str(ord_row.get('observaciones') or '')
-            except Exception as e:
-                print(f"[confirmar_pago_orden_compra fetch error] {e}")
-
-        # Fallback to Excel if not found
-        wb = self.load_wb(data_only=False)
-        ws = self._ensure_ordenes_compra_sheet(wb)
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == oid_clean:
-                target_row = r
-                break
-
-        if target_row and total_orden <= 0:
-            proveedor = str(ws.cell(target_row, 3).value or proveedor)
-            cuit = str(ws.cell(target_row, 4).value or cuit)
-            tipo_insumo = str(ws.cell(target_row, 5).value or tipo_insumo)
-            unidad = str(ws.cell(target_row, 6).value or unidad)
-            detalle = str(ws.cell(target_row, 7).value or detalle)
-            neto_orden = float(ws.cell(target_row, 8).value or 0.0)
-            total_orden = float(ws.cell(target_row, 10).value or 0.0)
-            forma_pago = str(ws.cell(target_row, 11).value or forma_pago)
-            egreso_id = egreso_id or str(ws.cell(target_row, 14).value or '').strip()
-            obs = obs or str(ws.cell(target_row, 15).value or '')
-            litros = litros or float(ws.cell(target_row, 16).value or 0.0)
-            cheque_id = cheque_id or str(ws.cell(target_row, 17).value or '').strip()
-            nro_cheque = nro_cheque or str(ws.cell(target_row, 18).value or '').strip()
-
-        if not target_row and not (self.supabase_service and self.supabase_service.is_connected() and total_orden > 0):
-            return {"status": "error", "message": f"Orden de Compra {oid} no encontrada."}
+        proveedor = str(ord_dict.get('proveedor') or 'Proveedor')
+        cuit = str(ord_dict.get('cuit_proveedor') or '')
+        tipo_insumo = str(ord_dict.get('tipo_insumo') or 'Insumos Generales')
+        unidad = str(ord_dict.get('unidad') or '')
+        detalle = str(ord_dict.get('detalle') or '')
+        forma_pago = str(pdata.get('forma_pago') or ord_dict.get('forma_pago') or 'Cuenta Corriente 30 días')
+        total_orden = self._to_float(ord_dict.get('total') or 0.0)
+        neto_orden = self._to_float(ord_dict.get('neto') or 0.0)
+        litros = self._to_float(ord_dict.get('cantidad_litros') or 0.0)
+        cheque_id = str(pdata.get('cheque_id') or ord_dict.get('id_cheque') or '').strip()
+        nro_cheque = str(pdata.get('nro_cheque') or ord_dict.get('nro_cheque') or '').strip()
+        egreso_id_existing = str(ord_dict.get('id_egreso') or '').strip()
+        obs = str(ord_dict.get('observaciones') or '')
 
         cuenta_origen = str(pdata.get('cuenta_origen') or pdata.get('cuenta_tesoreria') or '').strip()
         cuenta_a_validar = cuenta_origen if cuenta_origen else forma_pago
 
-        # Treasury funds availability validation
-        if total_orden > 0 and not any(k in cuenta_a_validar.lower() for k in ['cuenta corriente', '30 días', 'cheque']):
+        # Treasury funds availability validation (skip when paying via cheque or CC)
+        if total_orden > 0 and not cheque_id and not any(k in cuenta_a_validar.lower() for k in ['cuenta corriente', '30 días', 'cheque']):
             is_valid, disp_amt, acc_name, err_msg = self.validate_treasury_disponibilidad(cuenta_a_validar, total_orden)
             if not is_valid:
                 return {"status": "error", "message": err_msg}
@@ -7329,311 +5025,196 @@ class DataManager:
             if m:
                 try:
                     litros = float(m.group(1).replace(',', '.'))
-                except:
+                except Exception:
                     pass
 
-        # Cheque amount lookup
-        monto_cheque = 0.0
-        if cheque_id and self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    chq_row = conn.execute(text("SELECT monto, nro_cheque FROM cheques WHERE id_cheque = :cid"), {'cid': cheque_id}).first()
-                    if chq_row:
-                        monto_cheque = float(chq_row[0] or 0.0)
-                        if not nro_cheque: nro_cheque = str(chq_row[1] or '')
-            except Exception:
-                pass
+        def _tx(conn):
+            monto_cheque = 0.0
+            nro_chq_local = nro_cheque
+            if cheque_id:
+                chq_row = conn.execute(
+                    text("SELECT monto, nro_cheque FROM cheques WHERE id_cheque = :cid"),
+                    {'cid': cheque_id}
+                ).first()
+                if chq_row:
+                    monto_cheque = self._to_float(chq_row[0] or 0.0)
+                    if not nro_chq_local and chq_row[1]:
+                        nro_chq_local = str(chq_row[1])
 
-        if cheque_id and monto_cheque <= 0 and 'CHEQUES' in wb.sheetnames:
-            ws_chq = wb['CHEQUES']
-            for r in range(5, ws_chq.max_row + 1):
-                if str(ws_chq.cell(r, 1).value or '').strip() == str(cheque_id).strip():
-                    monto_cheque = self._to_float(ws_chq.cell(r, 4).value)
-                    if not nro_cheque: nro_cheque = str(ws_chq.cell(r, 8).value or '')
-                    break
+            monto_egreso = max(total_orden, monto_cheque) if monto_cheque > 0 else total_orden
 
-        monto_egreso = max(total_orden, monto_cheque) if monto_cheque > 0 else total_orden
+            egreso_id = egreso_id_existing
+            if not egreso_id or not egreso_id.startswith('EGR-'):
+                egreso_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
 
-        # Allocate Egreso ID
-        if not egreso_id or not egreso_id.startswith('EGR-'):
-            if self.supabase_service and self.supabase_service.is_connected():
-                egreso_id = self.supabase_service.get_next_id('egresos', 'EGR', 'id_egreso')
+            if cuenta_origen:
+                medio_egreso = f"{forma_pago} - {cuenta_origen}" if forma_pago and forma_pago.lower() not in cuenta_origen.lower() else cuenta_origen
+            elif nro_chq_local:
+                medio_egreso = f"Cheque N° {nro_chq_local}"
             else:
-                ws_e = wb['EGRESOS'] if 'EGRESOS' in wb.sheetnames else None
-                max_egr_num = 0
-                if ws_e:
-                    for re_idx in range(5, ws_e.max_row + 1):
-                        ev = str(ws_e.cell(re_idx, 1).value or '').strip()
-                        if ev.startswith('EGR-'):
-                            try:
-                                num = int(ev.split('-')[-1])
-                                if num > max_egr_num: max_egr_num = num
-                            except: pass
-                egreso_id = f"EGR-{max_egr_num + 1:06d}"
+                medio_egreso = forma_pago
 
-        cuenta_origen = pdata.get('cuenta_origen') or pdata.get('cuenta_tesoreria') or ''
-        if cuenta_origen:
-            medio_egreso = f"{forma_pago} - {cuenta_origen}" if forma_pago and forma_pago.lower() not in cuenta_origen.lower() else cuenta_origen
-        elif nro_cheque:
-            medio_egreso = f"Cheque N° {nro_cheque}"
-        else:
-            medio_egreso = forma_pago
-        obs_egreso = f"Generado automáticamente desde Orden de Compra {oid_clean} (Cheque N° {nro_cheque} por ${monto_egreso:,.2f}). {obs}".strip() if nro_cheque else f"Generado automáticamente desde Orden de Compra {oid_clean}. {obs}".strip()
+            obs_egreso = (
+                f"Generado automáticamente desde Orden de Compra {oid_clean} (Cheque N° {nro_chq_local} por ${monto_egreso:,.2f}). {obs}".strip()
+                if nro_chq_local
+                else f"Generado automáticamente desde Orden de Compra {oid_clean}. {obs}".strip()
+            )
 
-        # 2. Supabase Master Updates
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # Update Orden de Compra
-                    conn.execute(text("""
-                        UPDATE ordenes_compra SET
-                            estado = 'Pagado',
-                            fecha_pago = CAST(:today AS date),
-                            id_egreso = :egr_id,
-                            id_cheque = COALESCE(NULLIF(:cid, ''), id_cheque),
-                            nro_cheque = COALESCE(NULLIF(:nro_chq, ''), nro_cheque),
-                            updated_at = NOW()
-                        WHERE id_orden = :oid;
-                    """), {
-                        'today': today_date,
-                        'egr_id': egreso_id,
-                        'cid': cheque_id or None,
-                        'nro_chq': nro_cheque or None,
-                        'oid': oid_clean
-                    })
+            # Update Orden de Compra
+            conn.execute(text("""
+                UPDATE ordenes_compra SET
+                    estado = 'Pagado',
+                    fecha_pago = CAST(:today AS date),
+                    id_egreso = :egr_id,
+                    id_cheque = COALESCE(NULLIF(:cid, ''), id_cheque),
+                    nro_cheque = COALESCE(NULLIF(:nro_chq, ''), nro_cheque),
+                    updated_at = NOW()
+                WHERE id_orden = :oid
+            """), {
+                'today': today_date,
+                'egr_id': egreso_id,
+                'cid': cheque_id,
+                'nro_chq': nro_chq_local,
+                'oid': oid_clean
+            })
 
-                    # Update Cheque if assigned
-                    if cheque_id:
-                        conn.execute(text("""
-                            UPDATE cheques SET
-                                estado = 'Entregado Proveedor',
-                                endosado_tenedor = :proveedor,
-                                destino_usado_en = :destino,
-                                fecha_uso = CAST(:today AS date),
-                                id_egreso = :egr_id,
-                                observaciones = CONCAT(COALESCE(observaciones, ''), ' | Órden ', :oid),
-                                updated_at = NOW()
-                            WHERE id_cheque = :cid;
-                        """), {
-                            'proveedor': proveedor,
-                            'destino': f"Pago Órden {oid_clean} - {proveedor}",
-                            'today': today_date,
-                            'egr_id': egreso_id,
-                            'oid': oid_clean,
-                            'cid': cheque_id
-                        })
+            # Update Cheque if assigned
+            if cheque_id:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Entregado Proveedor',
+                        endosado_tenedor = :proveedor,
+                        destino_usado_en = :destino,
+                        fecha_uso = CAST(:today AS date),
+                        id_egreso = :egr_id,
+                        observaciones = TRIM(BOTH ' |' FROM CONCAT(COALESCE(observaciones, ''), ' | Órden ', :oid)),
+                        updated_at = NOW()
+                    WHERE id_cheque = :cid
+                """), {
+                    'proveedor': proveedor,
+                    'destino': f"Pago Órden {oid_clean} - {proveedor}",
+                    'today': today_date,
+                    'egr_id': egreso_id,
+                    'oid': oid_clean,
+                    'cid': cheque_id
+                })
 
-                    # Upsert Egreso
-                    conn.execute(text("""
-                        INSERT INTO egresos (
-                            id_egreso, fecha_comprobante, categoria, subcategoria, proveedor, cuit,
-                            tipo_comprobante, nro_comprobante, unidad, descripcion, cantidad_litros,
-                            neto, iva, total, estado_pago, importe_pagado, fecha_pago, medio_pago,
-                            saldo, observaciones, created_at, updated_at
-                        ) VALUES (
-                            :id_egreso, CAST(:today AS date), :tipo_insumo, 'Órdenes de Compra', :proveedor, :cuit,
-                            'Orden de Compra', :oid, :unidad, :detalle, :litros,
-                            :neto, :iva, :total, 'Pagado', :total, CAST(:today AS date), :medio_egreso,
-                            0, :obs, NOW(), NOW()
-                        )
-                        ON CONFLICT (id_egreso) DO UPDATE SET
-                            fecha_comprobante = EXCLUDED.fecha_comprobante,
-                            proveedor = EXCLUDED.proveedor,
-                            cuit = EXCLUDED.cuit,
-                            descripcion = EXCLUDED.descripcion,
-                            cantidad_litros = EXCLUDED.cantidad_litros,
-                            total = EXCLUDED.total,
-                            estado_pago = 'Pagado',
-                            importe_pagado = EXCLUDED.total,
-                            fecha_pago = EXCLUDED.fecha_pago,
-                            medio_pago = EXCLUDED.medio_pago,
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id_egreso': egreso_id,
-                        'today': today_date,
-                        'tipo_insumo': tipo_insumo,
-                        'proveedor': proveedor,
-                        'cuit': cuit,
-                        'oid': oid_clean,
-                        'unidad': unidad if unidad != 'General' else None,
-                        'detalle': f"[ORDEN DE COMPRA {oid_clean}] {detalle}",
-                        'litros': litros,
-                        'neto': neto_orden,
-                        'iva': max(0.0, total_orden - neto_orden),
-                        'total': monto_egreso,
-                        'medio_egreso': medio_egreso,
-                        'obs': obs_egreso
-                    })
+            # Upsert Egreso
+            conn.execute(text("""
+                INSERT INTO egresos (
+                    id_egreso, fecha_comprobante, categoria, subcategoria, proveedor, cuit,
+                    tipo_comprobante, nro_comprobante, unidad, descripcion, cantidad_litros,
+                    neto, iva, total, estado_pago, importe_pagado, fecha_pago, medio_pago,
+                    saldo, observaciones, created_at, updated_at
+                ) VALUES (
+                    :id_egreso, CAST(:today AS date), :tipo_insumo, 'Órdenes de Compra', :proveedor, :cuit,
+                    'Orden de Compra', :oid, :unidad, :detalle, :litros,
+                    :neto, :iva, :total, 'Pagado', :total, CAST(:today AS date), :medio_egreso,
+                    0, :obs, NOW(), NOW()
+                )
+                ON CONFLICT (id_egreso) DO UPDATE SET
+                    fecha_comprobante = EXCLUDED.fecha_comprobante,
+                    proveedor = EXCLUDED.proveedor,
+                    cuit = EXCLUDED.cuit,
+                    descripcion = EXCLUDED.descripcion,
+                    cantidad_litros = EXCLUDED.cantidad_litros,
+                    total = EXCLUDED.total,
+                    estado_pago = 'Pagado',
+                    importe_pagado = EXCLUDED.total,
+                    fecha_pago = EXCLUDED.fecha_pago,
+                    medio_pago = EXCLUDED.medio_pago,
+                    observaciones = EXCLUDED.observaciones,
+                    updated_at = NOW()
+            """), {
+                'id_egreso': egreso_id,
+                'today': today_date,
+                'tipo_insumo': tipo_insumo,
+                'proveedor': proveedor,
+                'cuit': cuit,
+                'oid': oid_clean,
+                'unidad': unidad if unidad != 'General' else None,
+                'detalle': f"[ORDEN DE COMPRA {oid_clean}] {detalle}",
+                'litros': litros,
+                'neto': neto_orden,
+                'iva': max(0.0, total_orden - neto_orden),
+                'total': monto_egreso,
+                'medio_egreso': medio_egreso,
+                'obs': obs_egreso
+            })
 
-                    # If Vuelto received
-                    if vuelto_opcion == 'vuelto_recibido' and vuelto_monto > 0:
-                        vuelto_medio = pdata.get('vuelto_medio', 'efectivo')
-                        new_ing_id = self.supabase_service.get_next_id('ingresos', 'ING', 'id_ingreso')
-                        vuelto_desc = f"Vuelto recibido de {proveedor} por pago en Orden {oid_clean}"
-                        conn.execute(text("""
-                            INSERT INTO ingresos (
-                                id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca, cliente, cuit_cuil,
-                                actividad, neto, total, estado_cobro, importe_cobrado, fecha_cobro, medio_cobro,
-                                saldo, observaciones, created_at, updated_at
-                            ) VALUES (
-                                :iid, CAST(:today AS date), 'Vuelto Proveedor', :oid, :proveedor, :cuit,
-                                'Vuelto de Pago', :monto, :monto, 'COBRADO', :monto, CAST(:today AS date), :medio,
-                                0, :obs, NOW(), NOW()
-                            )
-                        """), {
-                            'iid': new_ing_id,
-                            'today': today_date,
-                            'oid': oid_clean,
-                            'proveedor': proveedor,
-                            'cuit': cuit,
-                            'monto': vuelto_monto,
-                            'medio': f"Vuelto - {vuelto_cuenta}",
-                            'obs': vuelto_desc
-                        })
-            except Exception as e:
-                print(f"[confirmar_pago_orden_compra Supabase Error] {e}")
+            # If Vuelto received
+            if vuelto_opcion == 'vuelto_recibido' and vuelto_monto > 0:
+                new_ing_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
+                vuelto_desc = f"Vuelto recibido de {proveedor} por pago en Orden {oid_clean}"
+                conn.execute(text("""
+                    INSERT INTO ingresos (
+                        id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca, cliente, cuit_cuil,
+                        actividad, neto, total, estado_cobro, importe_cobrado, fecha_cobro, medio_cobro,
+                        saldo, observaciones, created_at, updated_at
+                    ) VALUES (
+                        :iid, CAST(:today AS date), 'Vuelto Proveedor', :oid, :proveedor, :cuit,
+                        'Vuelto de Pago', :monto, :monto, 'COBRADO', :monto, CAST(:today AS date), :medio,
+                        0, :obs, NOW(), NOW()
+                    )
+                """), {
+                    'iid': new_ing_id,
+                    'today': today_date,
+                    'oid': oid_clean,
+                    'proveedor': proveedor,
+                    'cuit': cuit,
+                    'monto': vuelto_monto,
+                    'medio': f"Vuelto - {vuelto_cuenta}",
+                    'obs': vuelto_desc
+                })
 
-        # 3. Excel Safe Mirror
-        try:
-            if target_row:
-                ws.cell(target_row, 12, 'Pagado')
-                ws.cell(target_row, 13, today_date)
-                ws.cell(target_row, 14, egreso_id)
-                if nro_cheque: ws.cell(target_row, 18, nro_cheque)
+            return {"status": "success", "id": oid_clean, "egreso_id": egreso_id, "monto_pagado": monto_egreso}
 
-            if cheque_id and 'CHEQUES' in wb.sheetnames:
-                ws_chq = wb['CHEQUES']
-                for r in range(5, ws_chq.max_row + 1):
-                    if str(ws_chq.cell(r, 1).value or '').strip() == str(cheque_id).strip():
-                        ws_chq.cell(r, 5, proveedor)
-                        ws_chq.cell(r, 10, proveedor)
-                        ws_chq.cell(r, 11, 'Entregado Proveedor')
-                        ws_chq.cell(r, 12, f"Pago Órden {oid_clean} - {proveedor}")
-                        ws_chq.cell(r, 13, today_date)
-                        ws_chq.cell(r, 14, egreso_id)
-                        cur_obs = str(ws_chq.cell(r, 16).value or '').strip()
-                        ws_chq.cell(r, 16, f"{cur_obs} | Órden {oid_clean}".strip(' |'))
-                        break
-
-            if 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                found_egr = None
-                for re_idx in range(5, ws_e.max_row + 1):
-                    if str(ws_e.cell(re_idx, 1).value or '').strip() == egreso_id:
-                        found_egr = re_idx
-                        break
-                if found_egr:
-                    ws_e.cell(found_egr, 2, today_date)
-                    ws_e.cell(found_egr, 4, tipo_insumo)
-                    ws_e.cell(found_egr, 6, proveedor)
-                    ws_e.cell(found_egr, 7, cuit)
-                    ws_e.cell(found_egr, 12, f"[ORDEN DE COMPRA {oid_clean}] {detalle}")
-                    ws_e.cell(found_egr, 13, litros)
-                    ws_e.cell(found_egr, 16, monto_egreso)
-                    ws_e.cell(found_egr, 17, 'Pagado')
-                    ws_e.cell(found_egr, 19, today_date)
-                    ws_e.cell(found_egr, 20, medio_egreso)
-                    ws_e.cell(found_egr, 24, obs_egreso)
-                else:
-                    ws_e.append([
-                        egreso_id, today_date, '', tipo_insumo, '', proveedor, cuit,
-                        'Orden de Compra', oid_clean, unidad if unidad != 'General' else '',
-                        '', f"[ORDEN DE COMPRA {oid_clean}] {detalle}", litros,
-                        neto_orden, 0, monto_egreso, 'Pagado', monto_egreso, today_date,
-                        medio_egreso, cheque_id or 0, '', '', obs_egreso
-                    ])
-
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[confirmar_pago_orden_compra Excel Warning] {e}")
-
-        return {"status": "success", "id": oid_clean, "egreso_id": egreso_id, "monto_pagado": monto_egreso}
+        return self._run_tx('confirmar_pago_orden_compra', _tx)
 
     def delete_orden_compra(self, oid):
-        """Deletes a Purchase Order from Supabase and Excel, reverts assigned cheque if any, and deletes its associated Egreso."""
+        """Deletes a Purchase Order atomically in Supabase, reverts assigned cheque, and removes linked Egreso/Vuelto."""
+        from sqlalchemy import text
         oid_clean = str(oid).strip()
-        egreso_id = None
-        cheque_id = None
 
-        # 1. Supabase Master Delete
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    # Fetch linked egreso and cheque
-                    row = conn.execute(text("SELECT id_egreso, id_cheque FROM ordenes_compra WHERE id_orden = :oid"), {'oid': oid_clean}).first()
-                    if row:
-                        egreso_id = str(row[0] or '').strip() or None
-                        cheque_id = str(row[1] or '').strip() or None
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT id_egreso, id_cheque FROM ordenes_compra WHERE id_orden = :oid"),
+                {'oid': oid_clean}
+            ).first()
+            if not row:
+                return {"status": "error", "message": f"Orden de Compra {oid_clean} no encontrada."}
 
-                    # Delete PO
-                    conn.execute(text("DELETE FROM ordenes_compra WHERE id_orden = :oid"), {'oid': oid_clean})
+            egreso_id = str(row[0] or '').strip() or None
+            cheque_id = str(row[1] or '').strip() or None
 
-                    # Delete associated Egreso if exists
-                    if egreso_id:
-                        conn.execute(text("DELETE FROM egresos WHERE id_egreso = :eid"), {'eid': egreso_id})
+            conn.execute(text("DELETE FROM ordenes_compra WHERE id_orden = :oid"), {'oid': oid_clean})
 
-                    # Revert Cheque to Disponible if exists
-                    if cheque_id:
-                        conn.execute(text("""
-                            UPDATE cheques SET
-                                estado = 'Disponible',
-                                destino_usado_en = NULL,
-                                fecha_uso = NULL,
-                                id_egreso = NULL,
-                                updated_at = NOW()
-                            WHERE id_cheque = :cid
-                        """), {'cid': cheque_id})
-            except Exception as e:
-                print(f"[delete_orden_compra Supabase Error] {e}")
+            if egreso_id:
+                conn.execute(text("DELETE FROM egresos WHERE id_egreso = :eid"), {'eid': egreso_id})
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'ORDENES_COMPRA' in wb.sheetnames:
-                ws = wb['ORDENES_COMPRA']
-                target_row = None
-                for r in range(5, ws.max_row + 1):
-                    if str(ws.cell(r, 1).value or '').strip() == oid_clean:
-                        target_row = r
-                        if not egreso_id: egreso_id = str(ws.cell(r, 14).value or '').strip() or None
-                        if not cheque_id: cheque_id = str(ws.cell(r, 17).value or '').strip() or None
-                        break
-                if target_row:
-                    ws.delete_rows(target_row)
+            # Remove any Vuelto Proveedor ingreso generated from this OC
+            conn.execute(
+                text("DELETE FROM ingresos WHERE tipo_comprobante = 'Vuelto Proveedor' AND nro_factura_arca = :oid"),
+                {'oid': oid_clean}
+            )
 
-            if cheque_id and 'CHEQUES' in wb.sheetnames:
-                ws_chq = wb['CHEQUES']
-                for rc in range(5, ws_chq.max_row + 1):
-                    if str(ws_chq.cell(rc, 1).value or '').strip() == str(cheque_id).strip():
-                        ws_chq.cell(rc, 11, 'Disponible')
-                        ws_chq.cell(rc, 12, '')
-                        ws_chq.cell(rc, 13, '')
-                        ws_chq.cell(rc, 14, '')
-                        break
+            if cheque_id:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Disponible',
+                        destino_usado_en = NULL,
+                        fecha_uso = NULL,
+                        id_egreso = NULL,
+                        updated_at = NOW()
+                    WHERE id_cheque = :cid
+                """), {'cid': cheque_id})
 
-            if egreso_id and 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                for r in range(5, ws_e.max_row + 1):
-                    if str(ws_e.cell(r, 1).value or '').strip() == egreso_id:
-                        ws_e.delete_rows(r)
-                        break
+            return {"status": "success", "id": oid_clean}
 
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[delete_orden_compra Excel Warning] {e}")
-
-        return {"status": "success", "id": oid_clean}
+        return self._run_tx('delete_orden_compra', _tx)
 
     def get_proveedor_summary(self, proveedor_nombre, mes=None, anio=None):
-        """Generates structured summary data of purchase orders, payments, vueltos, and balance for a specific provider."""
-        wb = self.load_wb(data_only=True)
-        
+        """Generates structured summary data of purchase orders, payments, vueltos, and balance for a specific provider (100% Supabase)."""
         # Helper to clean prefixes like "Proveedor: ", "Cliente: "
         def clean_p(n):
             s = str(n or '').strip().lower()
@@ -7642,23 +5223,27 @@ class DataManager:
                     s = s[len(prefix):].strip()
             return s
 
+        def prov_matches(p_name, target_clean):
+            if not target_clean or not p_name:
+                return False
+            return target_clean in p_name or p_name in target_clean
+
         prov_clean = clean_p(proveedor_nombre)
 
-        # 1. Fetch Provider Master Details
+        # 1. Fetch Provider Master Details from Supabase
         prov_info = {}
-        if 'PROVEEDORES' in wb.sheetnames:
-            _, p_rows = self._read_sheet_rows(wb['PROVEEDORES'])
-            for pr in p_rows:
-                p_name = self._get_row_prop(pr, ['Razón social / Nombre', 'Nombre', 'Proveedor', 'Razón Social'])
-                if clean_p(p_name) == prov_clean:
-                    prov_info = {
-                        'nombre': p_name,
-                        'cuit': self._get_row_prop(pr, ['CUIT / CUIL', 'CUIT', 'CUIL']),
-                        'email': self._get_row_prop(pr, ['Correo electrónico', 'Email', 'Correo']),
-                        'telefono': self._get_row_prop(pr, ['Teléfono', 'Celular']),
-                        'iva': self._get_row_prop(pr, ['Condición IVA', 'IVA'])
-                    }
-                    break
+        _, p_rows = self.get_sheet_data('PROVEEDORES')
+        for pr in p_rows:
+            p_name = self._get_row_prop(pr, ['Razón social / Nombre', 'Nombre', 'Proveedor', 'Razón Social', 'Razón social'])
+            if clean_p(p_name) == prov_clean:
+                prov_info = {
+                    'nombre': p_name,
+                    'cuit': self._get_row_prop(pr, ['CUIT / CUIL', 'CUIT', 'CUIL']),
+                    'email': self._get_row_prop(pr, ['Correo electrónico', 'Email', 'Correo']),
+                    'telefono': self._get_row_prop(pr, ['Teléfono', 'Celular']),
+                    'iva': self._get_row_prop(pr, ['Condición IVA', 'IVA'])
+                }
+                break
 
         if not prov_info.get('nombre'):
             prov_info['nombre'] = proveedor_nombre
@@ -7741,7 +5326,7 @@ class DataManager:
         all_ordenes = self.get_ordenes_compra()
         for o in all_ordenes:
             p_name = clean_p(o.get('Proveedor'))
-            if prov_clean and (prov_clean in p_name or p_name in prov_clean):
+            if prov_matches(p_name, prov_clean):
                 f_date = o.get('Fecha')
                 dt = parse_dt(f_date)
                 monto = float(o.get('Total') or 0.0)
@@ -7754,96 +5339,94 @@ class DataManager:
                     tot_comprado += monto
                     tot_litros += litros
 
-        # 2b. Fetch Egresos / Payments for this supplier
+        # 2b. Fetch Egresos / Payments for this supplier from Supabase
         filtered_egresos = []
         tot_pagado = 0.0
         seen_egr_ids = set()
 
-        if 'EGRESOS' in wb.sheetnames:
-            _, e_rows = self._read_sheet_rows(wb['EGRESOS'])
-            for er in e_rows:
-                p_name = clean_p(self._get_row_prop(er, ['Proveedor / Destinatario', 'Proveedor', 'Destinatario']))
-                det_str = str(self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']) or '').strip().lower()
-                cat_str = str(self._get_row_prop(er, ['Categoría / Rubro', 'Categoría', 'Rubro']) or '').strip().lower()
-                subcat_str = str(self._get_row_prop(er, ['Subcategoría', 'Subcat']) or '').strip().lower()
-                obs_str = str(self._get_row_prop(er, ['Observaciones']) or '').strip().lower()
+        _, e_rows = self.get_sheet_data('EGRESOS')
+        for er in e_rows:
+            p_name = clean_p(self._get_row_prop(er, ['Proveedor / Destinatario', 'Proveedor', 'Destinatario']))
+            det_str = str(self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']) or '').strip().lower()
+            cat_str = str(self._get_row_prop(er, ['Categoría / Rubro', 'Categoría', 'Rubro']) or '').strip().lower()
+            subcat_str = str(self._get_row_prop(er, ['Subcategoría', 'Subcat']) or '').strip().lower()
+            obs_str = str(self._get_row_prop(er, ['Observaciones']) or '').strip().lower()
 
-                if prov_clean and (prov_clean in p_name or p_name in prov_clean or prov_clean in det_str):
-                    f_date = self._get_row_prop(er, ['Fecha comprobante', 'Fecha egreso', 'Fecha pago', 'Fecha'])
-                    dt = parse_dt(f_date)
-                    monto = self._to_float(self._get_row_prop(er, ['Importe Total ($)', 'Total', 'Importe']))
-                    monto_pagado = self._to_float(self._get_row_prop(er, ['Importe Pagado ($)', 'Importe Pagado', 'Pagado', 'Importe pagado']))
-                    m_pago_medio = str(self._get_row_prop(er, ['Forma de Pago', 'Medio de Pago', 'Medio Pago']) or '').lower()
-                    st_pago = str(self._get_row_prop(er, ['Estado pago', 'Estado Pago', 'Estado']) or '').strip().upper()
-                    is_reversion = (st_pago in ['REVERTIDO', 'RECHAZADO'] or 'reversión' in det_str or 'reversion' in det_str or 'revertid' in det_str)
+            if prov_clean and (prov_matches(p_name, prov_clean) or prov_clean in det_str):
+                f_date = self._get_row_prop(er, ['Fecha comprobante', 'Fecha egreso', 'Fecha pago', 'Fecha'])
+                dt = parse_dt(f_date)
+                monto = self._to_float(self._get_row_prop(er, ['Importe Total ($)', 'Total', 'Importe']))
+                monto_pagado = self._to_float(self._get_row_prop(er, ['Importe Pagado ($)', 'Importe Pagado', 'Pagado', 'Importe pagado']))
+                m_pago_medio = str(self._get_row_prop(er, ['Forma de Pago', 'Medio de Pago', 'Medio Pago', 'Medio pago']) or '').lower()
+                st_pago = str(self._get_row_prop(er, ['Estado pago', 'Estado Pago', 'Estado']) or '').strip().upper()
+                is_reversion = (st_pago in ['REVERTIDO', 'RECHAZADO'] or 'reversión' in det_str or 'reversion' in det_str or 'revertid' in det_str)
 
-                    if is_reversion:
-                        monto_pagado = 0.0
-                    elif 'saldo a favor' in m_pago_medio and 'neto' not in m_pago_medio and monto_pagado == monto:
-                        monto_pagado = 0.0
-                    elif monto_pagado == 0 and monto > 0 and 'saldo a favor' not in m_pago_medio and 'entrega' not in cat_str:
-                        monto_pagado = monto
+                if is_reversion:
+                    monto_pagado = 0.0
+                elif 'saldo a favor' in m_pago_medio and 'neto' not in m_pago_medio and monto_pagado == monto:
+                    monto_pagado = 0.0
+                elif monto_pagado == 0 and monto > 0 and 'saldo a favor' not in m_pago_medio and 'entrega' not in cat_str:
+                    monto_pagado = monto
 
-                    is_linked_to_oc = ('ord-' in det_str or 'ord-' in obs_str or 'órden de compra' in det_str or 'orden de compra' in det_str)
-                    is_entrega_cc = any(w in cat_str or w in subcat_str or w in det_str for w in ['entrega a cuenta', 'pago a cuenta', 'adelanto', 'cuenta corriente', 'cc-'])
-                    is_direct_purchase = (not is_linked_to_oc and not is_entrega_cc and monto > 0 and not is_reversion)
-                    litros_direct = self._to_float(self._get_row_prop(er, ['Cantidad / Litros', 'Litros', 'Cantidad']))
+                is_linked_to_oc = ('ord-' in det_str or 'ord-' in obs_str or 'órden de compra' in det_str or 'orden de compra' in det_str)
+                is_entrega_cc = any(w in cat_str or w in subcat_str or w in det_str for w in ['entrega a cuenta', 'pago a cuenta', 'adelanto', 'cuenta corriente', 'cc-'])
+                is_direct_purchase = (not is_linked_to_oc and not is_entrega_cc and monto > 0 and not is_reversion)
+                litros_direct = self._to_float(self._get_row_prop(er, ['Cantidad / Litros', 'Cantidad/Litros', 'Litros', 'Cantidad']))
 
-                    eid = self._get_row_prop(er, ['ID egreso', 'ID'])
+                eid = self._get_row_prop(er, ['ID egreso', 'ID'])
 
-                    if is_period_filtered and dt and dt < period_start:
-                        saldo_anterior_pagos += monto_pagado
-                        if is_direct_purchase:
-                            saldo_anterior_compras += monto
-                    elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
-                        seen_egr_ids.add(eid)
-                        filtered_egresos.append({
-                            'ID': eid,
+                if is_period_filtered and dt and dt < period_start:
+                    saldo_anterior_pagos += monto_pagado
+                    if is_direct_purchase:
+                        saldo_anterior_compras += monto
+                elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
+                    seen_egr_ids.add(eid)
+                    filtered_egresos.append({
+                        'ID': eid,
+                        'Fecha': f_date,
+                        'Forma de Pago': self._get_row_prop(er, ['Forma de Pago', 'Medio de Pago', 'Medio Pago', 'Medio pago']),
+                        'Descripción': self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']),
+                        'Total': monto,
+                        'Pagado': monto_pagado,
+                        'Estado': st_pago
+                    })
+                    tot_pagado += monto_pagado
+
+                    if is_direct_purchase:
+                        tot_comprado += monto
+                        if litros_direct > 0:
+                            tot_litros += litros_direct
+
+                        cat_raw = self._get_row_prop(er, ['Categoría / Rubro', 'Categoría', 'Rubro']) or 'Gasto Directo'
+                        det_raw = self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']) or 'Gasto operativo'
+                        filtered_ordenes.append({
+                            'ID orden': eid,
+                            'id': eid,
                             'Fecha': f_date,
-                            'Forma de Pago': self._get_row_prop(er, ['Forma de Pago', 'Medio de Pago', 'Medio Pago']),
-                            'Descripción': self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']),
+                            'Proveedor': proveedor_nombre,
+                            'Tipo insumo': cat_raw,
+                            'litros': litros_direct,
+                            'Cantidad/Litros': litros_direct,
+                            'Detalle': f"[Gasto Directo] {det_raw}",
                             'Total': monto,
-                            'Pagado': monto_pagado,
-                            'Estado': st_pago
+                            'Estado': 'Comprado'
                         })
-                        tot_pagado += monto_pagado
 
-                        if is_direct_purchase:
-                            tot_comprado += monto
-                            if litros_direct > 0:
-                                tot_litros += litros_direct
-
-                            cat_raw = self._get_row_prop(er, ['Categoría / Rubro', 'Categoría', 'Rubro']) or 'Gasto Directo'
-                            det_raw = self._get_row_prop(er, ['Descripción / Concepto', 'Descripción', 'Detalle']) or 'Gasto operativo'
-                            filtered_ordenes.append({
-                                'ID orden': eid,
-                                'id': eid,
-                                'Fecha': f_date,
-                                'Proveedor': proveedor_nombre,
-                                'Tipo insumo': cat_raw,
-                                'litros': litros_direct,
-                                'Cantidad/Litros': litros_direct,
-                                'Detalle': f"[Gasto Directo] {det_raw}",
-                                'Total': monto,
-                                'Estado': 'Comprado'
-                            })
-
-        # 2c. Fetch Vueltos recibidos in INGRESOS
+        # 2c. Fetch Vueltos recibidos in INGRESOS from Supabase
         tot_vueltos = 0.0
-        if 'INGRESOS' in wb.sheetnames:
-            _, i_rows = self._read_sheet_rows(wb['INGRESOS'])
-            for ir in i_rows:
-                p_name = clean_p(self._get_row_prop(ir, ['Cliente', 'Cliente / Origen', 'Proveedor', 'Origen']))
-                det_str = str(self._get_row_prop(ir, ['Actividad', 'Observaciones', 'Tipo comprobante', 'Detalle/Concepto', 'Concepto', 'Detalle']) or '').strip().lower()
-                if (prov_clean and (prov_clean in p_name or p_name in prov_clean or prov_clean in det_str)) and 'vuelto' in det_str:
-                    f_date = self._get_row_prop(ir, ['Fecha cobro', 'Fecha cobro/ingreso', 'Fecha emisión', 'Fecha'])
-                    dt = parse_dt(f_date)
-                    m_vuelto = self._to_float(self._get_row_prop(ir, ['Importe cobrado', 'Total', 'Monto cobrado ($)', 'Monto']))
+        _, i_rows = self.get_sheet_data('INGRESOS')
+        for ir in i_rows:
+            p_name = clean_p(self._get_row_prop(ir, ['Cliente', 'Cliente / Origen', 'Proveedor', 'Origen']))
+            det_str = str(self._get_row_prop(ir, ['Actividad', 'Observaciones', 'Tipo comprobante', 'Detalle/Concepto', 'Concepto', 'Detalle']) or '').strip().lower()
+            if prov_clean and (prov_matches(p_name, prov_clean) or prov_clean in det_str) and 'vuelto' in det_str:
+                f_date = self._get_row_prop(ir, ['Fecha cobro', 'Fecha cobro/ingreso', 'Fecha emisión', 'Fecha'])
+                dt = parse_dt(f_date)
+                m_vuelto = self._to_float(self._get_row_prop(ir, ['Importe cobrado', 'Total', 'Monto cobrado ($)', 'Monto']))
 
-                    if is_period_filtered and dt and dt < period_start:
-                        saldo_anterior_vueltos += m_vuelto
-                    elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
-                        tot_vueltos += m_vuelto
+                if is_period_filtered and dt and dt < period_start:
+                    saldo_anterior_vueltos += m_vuelto
+                elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
+                    tot_vueltos += m_vuelto
 
         saldo_anterior = round(saldo_anterior_compras - saldo_anterior_pagos, 2)
         tot_pagado_neto = round(tot_pagado, 2)
@@ -7889,155 +5472,9 @@ class DataManager:
         }
 
     # CHEQUES MODULE
-    def _ensure_cheques_sheet(self, wb):
-        headers = [
-            'ID cheque',
-            'Fecha ingreso',
-            'Tipo',
-            'Monto',
-            'Cliente / Emisor',
-            'CUIT emisor',
-            'Banco',
-            'N° Cheque',
-            'Fecha cobro',
-            'Endosado / Tenedor',
-            'Estado',
-            'Destino / Usado en',
-            'Fecha uso',
-            'ID egreso',
-            'ID ingreso origen',
-            'Observaciones'
-        ]
-        if 'CHEQUES' not in wb.sheetnames:
-            ws = wb.create_sheet('CHEQUES')
-            ws.cell(1, 1, 'ECONCATIVO - GESTIÓN DE CHEQUES Y E-CHEQS EN CARTERA')
-            ws.cell(2, 1, 'Registro de cheques de terceros recibidos y endosados')
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        else:
-            ws = wb['CHEQUES']
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-        return ws
-    def _is_duplicate_cheque(self, ws_chq, nro_cheque, banco=''):
-        """Checks if a cheque with the given number and bank is already registered in the active sheet."""
-        nro_clean = str(nro_cheque or '').strip()
-        if not nro_clean or nro_clean.lower() in ['a completar', 's/n', '0', '-']:
-            return False
-        banco_clean = str(banco or '').strip().lower()
-        for r in range(5, ws_chq.max_row + 1):
-            ex_nro = str(ws_chq.cell(r, 8).value or '').strip()
-            if ex_nro == nro_clean:
-                ex_banco = str(ws_chq.cell(r, 7).value or '').strip().lower()
-                if not banco_clean or not ex_banco or ex_banco == banco_clean:
-                    return True
-        return False
-
-    def _sync_missing_cheques_from_ingresos(self):
-        wb = self.load_wb(data_only=False)
-        ws_i = wb['INGRESOS']
-        ws_c = self._ensure_cheques_sheet(wb)
-
-        existing_ing_ids = set()
-        for r in range(5, ws_c.max_row + 1):
-            ing_id = str(ws_c.cell(r, 15).value or '').strip()
-            if ing_id:
-                existing_ing_ids.add(ing_id)
-
-        max_chq_num = 0
-        for r in range(5, ws_c.max_row + 1):
-            val = str(ws_c.cell(r, 1).value or '').strip()
-            if val.startswith('CHQ-') and not val.startswith('CHQP-'):
-                try:
-                    num = int(val.replace('CHQ-', ''))
-                    if num > max_chq_num:
-                        max_chq_num = num
-                except Exception:
-                    pass
-
-        added_count = 0
-        for r in range(5, ws_i.max_row + 1):
-            i_id = str(ws_i.cell(r, 1).value or '').strip()
-            if not i_id or i_id in existing_ing_ids:
-                continue
-            
-            medio = str(ws_i.cell(r, 20).value or '')
-            if 'cheque' in medio.lower() or 'echeq' in medio.lower() or 'e-cheq' in medio.lower():
-                match = re.search(r'(?:Cheque|E-Cheq|Echeq):\s*\$?([\d\.,]+)', medio, re.IGNORECASE)
-                monto = 0.0
-                if match:
-                    raw = match.group(1).strip()
-                    if ',' in raw and '.' in raw:
-                        if raw.rfind('.') > raw.rfind(','):
-                            raw = raw.replace(',', '')
-                        else:
-                            raw = raw.replace('.', '').replace(',', '.')
-                    elif ',' in raw:
-                        raw = raw.replace(',', '.')
-                    try:
-                        monto = float(raw)
-                    except Exception:
-                        monto = 0.0
-                
-                if monto <= 0:
-                    monto = self._to_float(ws_i.cell(r, 18).value)
-
-                if monto > 0:
-                    max_chq_num += 1
-                    cid = f"CHQ-{max_chq_num:06d}"
-                    fecha_cobro = str(ws_i.cell(r, 19).value or ws_i.cell(r, 2).value or '2026-09-17')
-                    cliente = str(ws_i.cell(r, 6).value or 'Cliente')
-                    cuit = str(ws_i.cell(r, 7).value or '')
-                    
-                    banco = 'A completar'
-                    if '-' in medio:
-                        banco = medio.split('-')[-1].strip()
-
-                    is_echeq = 'echeq' in medio.lower() or 'e-cheq' in medio.lower()
-                    tipo_chq = 'E-Cheq' if is_echeq else 'Cheque Físico'
-                    
-                    row_chq = [
-                        cid,
-                        fecha_cobro,
-                        tipo_chq,
-                        monto,
-                        cliente,
-                        cuit,
-                        banco,
-                        f"CHQ-{monto:.0f}",
-                        fecha_cobro,
-                        'ECONCATIVO S.A.S.',
-                        'Disponible',
-                        '',
-                        '',
-                        '',
-                        i_id,
-                        f"Cobro de Ingreso {i_id}"
-                    ]
-                    
-                    ws_c.append(row_chq)
-                    existing_ing_ids.add(i_id)
-                    added_count += 1
-
-        if added_count > 0:
-            wb.save(self.excel_path)
-
     def get_cheques(self):
-        # When Supabase is connected, avoid running legacy Excel sync that could recreate deleted cheques
-        if not (self.supabase_service and self.supabase_service.is_connected()):
-            try:
-                self._sync_missing_cheques_from_ingresos()
-            except Exception:
-                pass
-        headers, data = self.get_sheet_data('CHEQUES')
-        if not data:
-            try:
-                wb = self.load_wb(data_only=True)
-                ws = self._ensure_cheques_sheet(wb)
-                headers, data = self._read_sheet_rows(ws, start_row=5)
-            except Exception:
-                pass
-        
+        _, data = self.get_sheet_data('CHEQUES')
+
         rows = []
         for r in data:
             cid = self._get_row_prop(r, ['ID cheque', 'ID', 'id_cheque'])
@@ -8065,309 +5502,186 @@ class DataManager:
             })
         return sorted(rows, key=lambda x: str(x.get('id', '')), reverse=True)
 
-    def _get_next_cheque_id(self, ws):
-        max_num = 0
-        for r in range(5, ws.max_row + 1):
-            val = str(ws.cell(r, 1).value or '').strip()
-            if val.startswith('CHQ-'):
-                try:
-                    num = int(val.replace('CHQ-', ''))
-                    if num > max_num:
-                        max_num = num
-                except:
-                    pass
-        return f"CHQ-{max_num + 1:06d}"
-
     def update_cheque(self, cid, cdata):
-        """Updates cheque details (bank, cheque number, maturity date, endorsement, etc.)."""
+        """Updates cheque details atomically in Supabase."""
+        from sqlalchemy import text
         cid_clean = str(cid).strip()
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                update_fields = []
-                params = {"cid": cid_clean}
-                if 'tipo' in cdata:
-                    update_fields.append("tipo = :tipo")
-                    params["tipo"] = cdata['tipo']
-                if 'monto' in cdata:
-                    update_fields.append("monto = :monto")
-                    params["monto"] = self._to_float(cdata['monto'])
-                if 'cliente' in cdata:
-                    update_fields.append("cliente_emisor = :cliente")
-                    params["cliente"] = cdata['cliente']
-                if 'cuit_emisor' in cdata:
-                    update_fields.append("cuit_emisor = :cuit_emisor")
-                    params["cuit_emisor"] = cdata['cuit_emisor']
-                if 'banco' in cdata:
-                    update_fields.append("banco = :banco")
-                    params["banco"] = cdata['banco']
-                if 'nro_cheque' in cdata:
-                    update_fields.append("nro_cheque = :nro_cheque")
-                    params["nro_cheque"] = cdata['nro_cheque']
-                if 'fecha_cobro' in cdata:
-                    if cdata['fecha_cobro']:
-                        update_fields.append("fecha_cobro = CAST(:fecha_cobro AS date)")
-                        params["fecha_cobro"] = cdata['fecha_cobro']
-                    else:
-                        update_fields.append("fecha_cobro = NULL")
-                if 'endosado' in cdata:
-                    update_fields.append("endosado_tenedor = :endosado")
-                    params["endosado"] = cdata['endosado']
-                if 'observaciones' in cdata:
-                    update_fields.append("observaciones = :observaciones")
-                    params["observaciones"] = cdata['observaciones']
+        def _tx(conn):
+            update_fields = []
+            params = {"cid": cid_clean}
+            if 'tipo' in cdata:
+                update_fields.append("tipo = :tipo")
+                params["tipo"] = cdata['tipo']
+            if 'monto' in cdata:
+                update_fields.append("monto = :monto")
+                params["monto"] = self._to_float(cdata['monto'])
+            if 'cliente' in cdata:
+                update_fields.append("cliente_emisor = :cliente")
+                params["cliente"] = cdata['cliente']
+            if 'cuit_emisor' in cdata:
+                update_fields.append("cuit_emisor = :cuit_emisor")
+                params["cuit_emisor"] = cdata['cuit_emisor']
+            if 'banco' in cdata:
+                update_fields.append("banco = :banco")
+                params["banco"] = cdata['banco']
+            if 'nro_cheque' in cdata:
+                update_fields.append("nro_cheque = :nro_cheque")
+                params["nro_cheque"] = cdata['nro_cheque']
+            if 'fecha_cobro' in cdata:
+                if cdata['fecha_cobro']:
+                    update_fields.append("fecha_cobro = CAST(:fecha_cobro AS date)")
+                    params["fecha_cobro"] = sanitize_date_str(cdata['fecha_cobro'])
+                else:
+                    update_fields.append("fecha_cobro = NULL")
+            if 'endosado' in cdata:
+                update_fields.append("endosado_tenedor = :endosado")
+                params["endosado"] = cdata['endosado']
+            if 'observaciones' in cdata:
+                update_fields.append("observaciones = :observaciones")
+                params["observaciones"] = cdata['observaciones']
 
-                if update_fields:
-                    update_fields.append("updated_at = NOW()")
-                    sql_str = f"UPDATE cheques SET {', '.join(update_fields)} WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text(sql_str), params)
-            except Exception as e:
-                print(f"[DataManager] Error updating cheque in Supabase: {e}")
+            if update_fields:
+                update_fields.append("updated_at = NOW()")
+                sql_str = f"UPDATE cheques SET {', '.join(update_fields)} WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"
+                res = conn.execute(text(sql_str), params)
+                if res.rowcount == 0:
+                    return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
+            return {"status": "success", "id": cid_clean}
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_cheques_sheet(wb)
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip().lower() == cid_clean.lower():
-                    target_row = r
-                    break
-            if target_row:
-                if 'tipo' in cdata: ws.cell(target_row, 3, cdata['tipo'])
-                if 'monto' in cdata: ws.cell(target_row, 4, self._to_float(cdata['monto']))
-                if 'cliente' in cdata: ws.cell(target_row, 5, cdata['cliente'])
-                if 'cuit_emisor' in cdata: ws.cell(target_row, 6, cdata['cuit_emisor'])
-                if 'banco' in cdata: ws.cell(target_row, 7, cdata['banco'])
-                if 'nro_cheque' in cdata: ws.cell(target_row, 8, cdata['nro_cheque'])
-                if 'fecha_cobro' in cdata: ws.cell(target_row, 9, cdata['fecha_cobro'])
-                if 'endosado' in cdata: ws.cell(target_row, 10, cdata['endosado'])
-                if 'observaciones' in cdata: ws.cell(target_row, 16, cdata['observaciones'])
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on update_cheque: {e}")
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid_clean}
+        return self._run_tx('update_cheque', _tx)
 
     def usar_cheque(self, payload):
-        """Marks a cheque as Usado with tracking of destination/recipient from Maestros, and records an automatic entry in EGRESOS in Supabase & Excel."""
+        """Marks a cheque as Usado atomically in Supabase and creates/updates the corresponding Egreso."""
+        from sqlalchemy import text
         cid = str(payload.get('id') or '').strip()
         destino = payload.get('destino') or payload.get('proveedor') or 'Destinatario Registrado'
-        fecha_uso = payload.get('fecha_uso') or datetime.now().strftime('%Y-%m-%d')
-        monto = self._to_float(payload.get('monto') or 0)
-        nro_cheque = str(payload.get('nro_cheque') or '').strip()
-        banco_cheque = str(payload.get('banco') or '').strip()
+        fecha_uso = sanitize_date_str(payload.get('fecha_uso') or datetime.now().strftime('%Y-%m-%d'))
+        monto_in = self._to_float(payload.get('monto') or 0)
+        nro_cheque_in = str(payload.get('nro_cheque') or '').strip()
+        banco_cheque_in = str(payload.get('banco') or '').strip()
         concepto = payload.get('concepto') or f"Uso/Endoso de Cheque a {destino}"
-        egreso_id = None
         is_propio = cid.startswith('CHQP-')
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    chq_row = conn.execute(
-                        text("SELECT id_cheque, monto, nro_cheque, banco, id_egreso FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
-                        {"cid": cid}
-                    ).fetchone()
-                    if chq_row:
-                        cm = dict(chq_row._mapping)
-                        if not monto:
-                            monto = self._to_float(cm.get('monto') or 0)
-                        if not nro_cheque:
-                            nro_cheque = str(cm.get('nro_cheque') or '')
-                        if not banco_cheque:
-                            banco_cheque = str(cm.get('banco') or '')
-                        egreso_id = str(cm.get('id_egreso') or '').strip()
+        def _tx(conn):
+            chq_row = conn.execute(
+                text("SELECT id_cheque, monto, nro_cheque, banco, id_egreso FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid}
+            ).mappings().fetchone()
+            if not chq_row:
+                return {"status": "error", "message": f"Cheque {cid} no encontrado."}
 
-                if not egreso_id or not egreso_id.startswith('EGR-'):
-                    egreso_id = self.supabase_service.get_next_id('egresos', 'EGR', 'id_egreso')
+            monto = monto_in if monto_in > 0 else self._to_float(chq_row.get('monto') or 0)
+            nro_cheque = nro_cheque_in or str(chq_row.get('nro_cheque') or '')
+            banco_cheque = banco_cheque_in or str(chq_row.get('banco') or '')
+            egreso_id = str(chq_row.get('id_egreso') or '').strip()
 
-                dest_lower = str(destino).lower()
-                if 'empleado' in dest_lower or 'chofer' in dest_lower:
-                    rubro = 'Liquidación de Sueldos'
-                elif 'combustible' in dest_lower or 'ypf' in dest_lower or 'shell' in dest_lower:
-                    rubro = 'Combustible'
-                elif 'repuesto' in dest_lower or 'taller' in dest_lower or 'mantenimiento' in dest_lower:
-                    rubro = 'Reparaciones & Taller'
-                else:
-                    rubro = 'Otros'
+            if not egreso_id or not egreso_id.startswith('EGR-'):
+                egreso_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
 
-                medio_str = f"Cheque Propio - {banco_cheque}" if is_propio else (f"Cheque N° {nro_cheque}" if nro_cheque else "Cheque de Terceros")
+            dest_lower = str(destino).lower()
+            if 'empleado' in dest_lower or 'chofer' in dest_lower:
+                rubro = 'Liquidación de Sueldos'
+            elif 'combustible' in dest_lower or 'ypf' in dest_lower or 'shell' in dest_lower:
+                rubro = 'Combustible'
+            elif 'repuesto' in dest_lower or 'taller' in dest_lower or 'mantenimiento' in dest_lower:
+                rubro = 'Reparaciones & Taller'
+            else:
+                rubro = 'Otros'
 
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE cheques
-                        SET estado = 'Usado',
-                            destino_usado_en = :destino,
-                            fecha_uso = CAST(:fuso AS date),
-                            endosado_tenedor = :destino,
-                            id_egreso = :eid,
-                            observaciones = CASE 
-                                WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                ELSE observaciones || ' | ' || :obs
-                            END,
-                            updated_at = NOW()
-                        WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                    """), {
-                        "destino": destino,
-                        "fuso": fecha_uso,
-                        "eid": egreso_id,
-                        "obs": concepto,
-                        "cid": cid
-                    })
+            medio_str = f"Cheque Propio - {banco_cheque}" if is_propio else (f"Cheque N° {nro_cheque}" if nro_cheque else "Cheque de Terceros")
 
-                    egr_exists = conn.execute(
-                        text("SELECT id_egreso FROM egresos WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))"),
-                        {"eid": egreso_id}
-                    ).fetchone()
+            conn.execute(text("""
+                UPDATE cheques
+                SET estado = 'Usado',
+                    destino_usado_en = :destino,
+                    fecha_uso = CAST(:fuso AS date),
+                    endosado_tenedor = :destino,
+                    id_egreso = :eid,
+                    observaciones = CASE
+                        WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                        ELSE observaciones || ' | ' || :obs
+                    END,
+                    updated_at = NOW()
+                WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+            """), {
+                "destino": destino,
+                "fuso": fecha_uso,
+                "eid": egreso_id,
+                "obs": concepto,
+                "cid": cid
+            })
 
-                    egr_desc = f"[CHEQUE {'PROPIO ' if is_propio else ''}{cid}] {concepto}"
-                    egr_obs = f"Egreso generado automáticamente al registrar uso del cheque {cid} ({banco_cheque} N° {nro_cheque}). {concepto}".strip()
+            egr_exists = conn.execute(
+                text("SELECT id_egreso FROM egresos WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))"),
+                {"eid": egreso_id}
+            ).fetchone()
 
-                    if egr_exists:
-                        conn.execute(text("""
-                            UPDATE egresos
-                            SET fecha_comprobante = CAST(:fcomp AS date),
-                                categoria = :cat,
-                                proveedor = :prov,
-                                descripcion = :desc,
-                                neto = :neto,
-                                total = :total,
-                                estado_pago = 'Pagado',
-                                importe_pagado = :total,
-                                fecha_pago = CAST(:fcomp AS date),
-                                medio_pago = :medio,
-                                saldo = 0,
-                                observaciones = :obs,
-                                updated_at = NOW()
-                            WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))
-                        """), {
-                            "fcomp": fecha_uso,
-                            "cat": rubro,
-                            "prov": destino,
-                            "desc": egr_desc,
-                            "neto": monto,
-                            "total": monto,
-                            "medio": medio_str,
-                            "obs": egr_obs,
-                            "eid": egreso_id
-                        })
-                    else:
-                        conn.execute(text("""
-                            INSERT INTO egresos (
-                                id_egreso, fecha_comprobante, categoria, proveedor,
-                                tipo_comprobante, nro_comprobante, descripcion,
-                                neto, total, estado_pago, importe_pagado, fecha_pago,
-                                medio_pago, saldo, observaciones
-                            ) VALUES (
-                                :eid, CAST(:fcomp AS date), :cat, :prov,
-                                :tipo_comp, :cid, :desc,
-                                :neto, :total, 'Pagado', :total, CAST(:fcomp AS date),
-                                :medio, 0, :obs
-                            )
-                        """), {
-                            "eid": egreso_id,
-                            "fcomp": fecha_uso,
-                            "cat": rubro,
-                            "prov": destino,
-                            "tipo_comp": 'Cheque Propio' if is_propio else 'Cheque',
-                            "cid": cid,
-                            "desc": egr_desc,
-                            "neto": monto,
-                            "total": monto,
-                            "medio": medio_str,
-                            "obs": egr_obs
-                        })
-            except Exception as e:
-                print(f"[DataManager] Error in usar_cheque Supabase: {e}")
+            egr_desc = f"[CHEQUE {'PROPIO ' if is_propio else ''}{cid}] {concepto}"
+            egr_obs = f"Egreso generado automáticamente al registrar uso del cheque {cid} ({banco_cheque} N° {nro_cheque}). {concepto}".strip()
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_cheques_sheet(wb)
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip().lower() == cid.lower():
-                    target_row = r
-                    break
-            if target_row:
-                if not monto: monto = float(ws.cell(target_row, 4).value or 0)
-                if not nro_cheque: nro_cheque = str(ws.cell(target_row, 8).value or '')
-                if not banco_cheque: banco_cheque = str(ws.cell(target_row, 7).value or '')
-                if not egreso_id: egreso_id = str(ws.cell(target_row, 14).value or '').strip()
+            if egr_exists:
+                conn.execute(text("""
+                    UPDATE egresos
+                    SET fecha_comprobante = CAST(:fcomp AS date),
+                        categoria = :cat,
+                        proveedor = :prov,
+                        descripcion = :desc,
+                        neto = :neto,
+                        total = :total,
+                        estado_pago = 'Pagado',
+                        importe_pagado = :total,
+                        fecha_pago = CAST(:fcomp AS date),
+                        medio_pago = :medio,
+                        saldo = 0,
+                        observaciones = :obs,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))
+                """), {
+                    "fcomp": fecha_uso,
+                    "cat": rubro,
+                    "prov": destino,
+                    "desc": egr_desc,
+                    "neto": monto,
+                    "total": monto,
+                    "medio": medio_str,
+                    "obs": egr_obs,
+                    "eid": egreso_id
+                })
+            else:
+                conn.execute(text("""
+                    INSERT INTO egresos (
+                        id_egreso, fecha_comprobante, categoria, proveedor,
+                        tipo_comprobante, nro_comprobante, descripcion,
+                        neto, total, estado_pago, importe_pagado, fecha_pago,
+                        medio_pago, saldo, observaciones, created_at, updated_at
+                    ) VALUES (
+                        :eid, CAST(:fcomp AS date), :cat, :prov,
+                        :tipo_comp, :cid, :desc,
+                        :neto, :total, 'Pagado', :total, CAST(:fcomp AS date),
+                        :medio, 0, :obs, NOW(), NOW()
+                    )
+                """), {
+                    "eid": egreso_id,
+                    "fcomp": fecha_uso,
+                    "cat": rubro,
+                    "prov": destino,
+                    "tipo_comp": 'Cheque Propio' if is_propio else 'Cheque',
+                    "cid": cid,
+                    "desc": egr_desc,
+                    "neto": monto,
+                    "total": monto,
+                    "medio": medio_str,
+                    "obs": egr_obs
+                })
 
-                ws.cell(target_row, 5, destino)
-                ws.cell(target_row, 10, destino)
-                ws.cell(target_row, 11, 'Usado')
-                ws.cell(target_row, 12, destino)
-                ws.cell(target_row, 13, fecha_uso)
-                if concepto:
-                    ws.cell(target_row, 16, concepto)
+            return {"status": "success", "id": cid, "monto": monto, "destino": destino, "egreso_id": egreso_id}
 
-                ws_e = wb['EGRESOS'] if 'EGRESOS' in wb.sheetnames else None
-                if ws_e:
-                    if not egreso_id or not egreso_id.startswith('EGR-'):
-                        max_egr_num = 0
-                        for re_idx in range(5, ws_e.max_row + 1):
-                            ev = str(ws_e.cell(re_idx, 1).value or '').strip()
-                            if ev.startswith('EGR-'):
-                                try:
-                                    num = int(ev.split('-')[-1])
-                                    if num > max_egr_num: max_egr_num = num
-                                except: pass
-                        egreso_id = f"EGR-{max_egr_num + 1:06d}"
-                        ws.cell(target_row, 14, egreso_id)
-
-                        row_e_dict = {
-                            1: egreso_id,
-                            2: fecha_uso,
-                            4: 'Otros',
-                            6: destino,
-                            8: 'Cheque Propio' if is_propio else 'Cheque',
-                            9: cid,
-                            12: f"[CHEQUE {'PROPIO ' if is_propio else ''}{cid}] {concepto}",
-                            13: 0,
-                            16: monto,
-                            17: 'Pagado',
-                            18: monto,
-                            19: fecha_uso,
-                            20: f"Cheque N° {nro_cheque}" if nro_cheque else "Cheque",
-                            21: cid,
-                            24: f"Egreso generado automáticamente al registrar uso del cheque {cid}. {concepto}".strip()
-                        }
-                        target_egr_row = ws_e.max_row + 1
-                        for c_idx, c_val in row_e_dict.items():
-                            ws_e.cell(target_egr_row, c_idx, c_val)
-                    else:
-                        for re_idx in range(5, ws_e.max_row + 1):
-                            if str(ws_e.cell(re_idx, 1).value or '').strip() == egreso_id:
-                                ws_e.cell(re_idx, 2, fecha_uso)
-                                ws_e.cell(re_idx, 6, destino)
-                                ws_e.cell(re_idx, 12, f"[CHEQUE {cid}] {concepto}")
-                                ws_e.cell(re_idx, 16, monto)
-                                ws_e.cell(re_idx, 17, 'Pagado')
-                                ws_e.cell(re_idx, 18, monto)
-                                ws_e.cell(re_idx, 19, fecha_uso)
-                                break
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on usar_cheque: {e}")
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid, "monto": monto, "destino": destino, "egreso_id": egreso_id}
+        return self._run_tx('usar_cheque', _tx)
 
     def revertir_uso_cheque(self, payload):
-        """Reverts cheque usage with full support for bounced lifecycle:
-           - 'rechazado_pendiente': Rechazado - Pendiente
-           - 'representacion': En Re-presentación
-           - 'anulado_incobrable': Anulado / Incobrable
-           - 'disponible': Disponible (Error de Carga)
-        """
+        """Reverts cheque usage atomically in Supabase, updating linked Purchase Orders and Egresos."""
+        from sqlalchemy import text
         if isinstance(payload, str):
             cid = payload
             motivo = ''
@@ -8377,20 +5691,7 @@ class DataManager:
             motivo = payload.get('motivo', '')
             accion = payload.get('accion', 'rechazado_pendiente')
 
-        wb = self.load_wb(data_only=False)
-        if 'CHEQUES' not in wb.sheetnames:
-            return {"status": "error", "message": "Hoja CHEQUES no existe."}
-
-        ws = wb['CHEQUES']
-        target_row = None
-        for r in range(5, ws.max_row + 1):
-            if str(ws.cell(r, 1).value or '').strip() == str(cid).strip():
-                target_row = r
-                break
-
-        if not target_row:
-            return {"status": "error", "message": f"Cheque {cid} no encontrado."}
-
+        cid_clean = str(cid or '').strip()
         today_str = datetime.now().strftime('%Y-%m-%d')
 
         if accion == 'representacion':
@@ -8402,66 +5703,76 @@ class DataManager:
         else:
             nuevo_estado = 'Rechazado - Pendiente'
 
-        nro_cheque = str(ws.cell(target_row, 8).value or '').strip()
-        egreso_id = str(ws.cell(target_row, 14).value or '').strip()
-        destino = str(ws.cell(target_row, 12).value or '').strip()
-        cur_obs = str(ws.cell(target_row, 16).value or '').strip()
+        def _tx(conn):
+            chq = conn.execute(
+                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid_clean}
+            ).mappings().fetchone()
+            if not chq:
+                return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
 
-        # Extract any linked Orden de Compra ID from Destino or Obs (e.g. ORD-000001)
-        linked_oc_ids = set()
-        for text in [destino, cur_obs]:
-            found_ords = re.findall(r'ORD-\d+', text, re.IGNORECASE)
-            for f_ord in found_ords:
-                linked_oc_ids.add(f_ord.upper())
+            nro_cheque = str(chq.get('nro_cheque') or '').strip()
+            egreso_id = str(chq.get('id_egreso') or '').strip()
+            destino = str(chq.get('destino_usado_en') or '').strip()
+            cur_obs = str(chq.get('observaciones') or '').strip()
 
-        # 1. Revert linked Purchase Orders in ORDENES_COMPRA sheet
-        if 'ORDENES_COMPRA' in wb.sheetnames:
-            ws_oc = wb['ORDENES_COMPRA']
-            for r_oc in range(5, ws_oc.max_row + 1):
-                oc_id = str(ws_oc.cell(r_oc, 1).value or '').strip().upper()
-                oc_chq_id = str(ws_oc.cell(r_oc, 17).value or '').strip()
-                oc_chq_nro = str(ws_oc.cell(r_oc, 18).value or '').strip()
-                oc_egr_id = str(ws_oc.cell(r_oc, 14).value or '').strip()
+            linked_oc_ids = set()
+            for txt in [destino, cur_obs]:
+                for f_ord in re.findall(r'ORD-\d+', txt, re.IGNORECASE):
+                    linked_oc_ids.add(f_ord.upper())
 
-                is_match = False
-                if str(cid).strip() and oc_chq_id == str(cid).strip():
-                    is_match = True
-                elif nro_cheque and oc_chq_nro == nro_cheque:
-                    is_match = True
-                elif egreso_id and oc_egr_id == egreso_id:
-                    is_match = True
-                elif oc_id in linked_oc_ids:
-                    is_match = True
+            # 1. Revert linked Purchase Orders in PostgreSQL
+            oc_rows = conn.execute(text(
+                "SELECT id_orden, id_cheque, nro_cheque, id_egreso, observaciones FROM ordenes_compra"
+            )).mappings().fetchall()
+            for oc in oc_rows:
+                oc_id = str(oc.get('id_orden') or '').strip().upper()
+                oc_chq_id = str(oc.get('id_cheque') or '').strip()
+                oc_chq_nro = str(oc.get('nro_cheque') or '').strip()
+                oc_egr_id = str(oc.get('id_egreso') or '').strip()
 
+                is_match = (
+                    (cid_clean and oc_chq_id.lower() == cid_clean.lower())
+                    or (nro_cheque and oc_chq_nro == nro_cheque)
+                    or (egreso_id and oc_egr_id.lower() == egreso_id.lower())
+                    or (oc_id in linked_oc_ids)
+                )
                 if is_match:
-                    ws_oc.cell(r_oc, 12, 'Pendiente')  # Revert status to Pendiente (Por Pagar)
-                    ws_oc.cell(r_oc, 13, '')            # Clear fecha_pago
-                    ws_oc.cell(r_oc, 14, '')            # Clear egreso_id
-                    ws_oc.cell(r_oc, 17, '')            # Clear cheque_id
-                    ws_oc.cell(r_oc, 18, '')            # Clear nro_cheque
-                    oc_obs = str(ws_oc.cell(r_oc, 15).value or '').strip()
-                    ws_oc.cell(r_oc, 15, f"{oc_obs} | [Revertido uso de Cheque {cid}]".strip(' |'))
+                    oc_obs = str(oc.get('observaciones') or '').strip()
+                    new_oc_obs = f"{oc_obs} | [Revertido uso de Cheque {cid_clean}]".strip(' |')
+                    conn.execute(text("""
+                        UPDATE ordenes_compra SET
+                            estado = 'Pendiente',
+                            fecha_pago = NULL,
+                            id_egreso = NULL,
+                            id_cheque = NULL,
+                            nro_cheque = NULL,
+                            observaciones = :obs,
+                            updated_at = NOW()
+                        WHERE id_orden = :oid
+                    """), {"obs": new_oc_obs, "oid": oc.get('id_orden')})
                     if oc_id:
                         linked_oc_ids.add(oc_id)
 
-        # 2. Update or delete corresponding Egreso entries in EGRESOS sheet
-        if 'EGRESOS' in wb.sheetnames:
-            ws_e = wb['EGRESOS']
+            # 2. Update or delete linked Egresos in PostgreSQL
+            egr_rows = conn.execute(text(
+                "SELECT id_egreso, nro_comprobante, descripcion, total, observaciones FROM egresos"
+            )).mappings().fetchall()
             found_egreso = False
-            for re_idx in range(ws_e.max_row, 4, -1):
-                e_id = str(ws_e.cell(re_idx, 1).value or '').strip()
-                e_nro_comp = str(ws_e.cell(re_idx, 9).value or '').strip()
-                e_det = str(ws_e.cell(re_idx, 12).value or '').strip().upper()
-                e_chq_id = str(ws_e.cell(re_idx, 21).value or '').strip()
+            nro_chq_str = f" N° {nro_cheque}" if nro_cheque else ""
+            motivo_str = f" | Motivo: {motivo}" if motivo else ""
+
+            for er in egr_rows:
+                e_id = str(er.get('id_egreso') or '').strip()
+                e_nro_comp = str(er.get('nro_comprobante') or '').strip()
+                e_det = str(er.get('descripcion') or '').strip().upper()
 
                 should_match = False
-                if egreso_id and e_id == egreso_id:
+                if egreso_id and e_id.lower() == egreso_id.lower():
                     should_match = True
-                elif str(cid).strip() and e_chq_id == str(cid).strip():
+                elif cid_clean and (e_nro_comp.lower() == cid_clean.lower() or f"CHEQUE {cid_clean.upper()}" in e_det or f"CHEQUE PROPIO {cid_clean.upper()}" in e_det):
                     should_match = True
                 elif nro_cheque and (e_nro_comp == nro_cheque or f"N° {nro_cheque}" in e_det or f"Nº {nro_cheque}" in e_det):
-                    should_match = True
-                elif str(cid).strip() and f"CHEQUE {str(cid).strip().upper()}" in e_det:
                     should_match = True
                 else:
                     for oc_id in linked_oc_ids:
@@ -8472,216 +5783,176 @@ class DataManager:
                 if should_match:
                     found_egreso = True
                     if accion == 'disponible':
-                        # Error de carga: Hard delete row
-                        ws_e.delete_rows(re_idx)
+                        conn.execute(text("DELETE FROM egresos WHERE id_egreso = :eid"), {"eid": e_id})
                     else:
-                        # Bounced / Reverted Cheque: Keep row as REVERTIDO in Cuenta Corriente audit trail
-                        monto_original_egreso = self._to_float(ws_e.cell(re_idx, 16).value or 0)
-                        ws_e.cell(re_idx, 17, 'REVERTIDO')
-                        ws_e.cell(re_idx, 18, 0.0) # Importe Pagado = 0.0 so debt re-opens
-                        ws_e.cell(re_idx, 21, monto_original_egreso) # Saldo = full amount
-                        
-                        det_curr = str(ws_e.cell(re_idx, 12).value or '').strip()
-                        nro_chq_str = f" N° {nro_cheque}" if nro_cheque else ""
-                        motivo_str = f" | Motivo: {motivo}" if motivo else ""
-                        if "[REVERSIÓN" not in det_curr.upper():
-                            ws_e.cell(re_idx, 12, f"[REVERSIÓN CHEQUE{nro_chq_str}]{motivo_str} - {det_curr}".strip(' -'))
-                        
-                        obs_curr = str(ws_e.cell(re_idx, 24).value or '').strip()
-                        ws_e.cell(re_idx, 24, f"{obs_curr} | [{today_str}] Cheque revertido ({nuevo_estado}){motivo_str}".strip(' |'))
+                        det_curr = str(er.get('descripcion') or '').strip()
+                        new_det = det_curr if "[REVERSIÓN" in det_curr.upper() else f"[REVERSIÓN CHEQUE{nro_chq_str}]{motivo_str} - {det_curr}".strip(' -')
+                        obs_curr = str(er.get('observaciones') or '').strip()
+                        new_e_obs = f"{obs_curr} | [{today_str}] Cheque revertido ({nuevo_estado}){motivo_str}".strip(' |')
+                        conn.execute(text("""
+                            UPDATE egresos SET
+                                estado_pago = 'REVERTIDO',
+                                importe_pagado = 0,
+                                saldo = total,
+                                descripcion = :det,
+                                observaciones = :obs,
+                                updated_at = NOW()
+                            WHERE id_egreso = :eid
+                        """), {"det": new_det, "obs": new_e_obs, "eid": e_id})
 
-            # If no previous Egreso row existed and we have a target supplier (Destino) for a non-disponible reversal:
             if not found_egreso and accion != 'disponible' and destino:
-                reversal_e_id = self._get_next_entity_id(ws_e, 'EGR')
-                nro_chq_str = f" N° {nro_cheque}" if nro_cheque else ""
-                motivo_str = f" | Motivo: {motivo}" if motivo else ""
-                
-                target_e_row = ws_e.max_row + 1
-                row_data = {
-                    1: reversal_e_id,
-                    2: today_str,
-                    3: today_str,
-                    4: 'Devolución / Reversión',
-                    6: destino,
-                    12: f"[REVERSIÓN CHEQUE{nro_chq_str}]{motivo_str} | Deuda Reabierta",
-                    16: 0.0,
-                    17: 'REVERTIDO',
-                    18: 0.0,
-                    20: f"Cheque{nro_chq_str} (REVERTIDO)",
-                    21: 0.0,
-                    24: f"Reversión de cheque {cid} ({nuevo_estado}). {motivo}".strip()
-                }
-                for col_idx, val in row_data.items():
-                    ws_e.cell(target_e_row, col_idx, val)
+                reversal_e_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+                conn.execute(text("""
+                    INSERT INTO egresos (
+                        id_egreso, fecha_comprobante, categoria, proveedor, descripcion,
+                        neto, total, estado_pago, importe_pagado, medio_pago, saldo,
+                        observaciones, created_at, updated_at
+                    ) VALUES (
+                        :eid, CAST(:today AS date), 'Devolución / Reversión', :prov, :det,
+                        0, 0, 'REVERTIDO', 0, :medio, 0, :obs, NOW(), NOW()
+                    )
+                """), {
+                    "eid": reversal_e_id,
+                    "today": today_str,
+                    "prov": destino,
+                    "det": f"[REVERSIÓN CHEQUE{nro_chq_str}]{motivo_str} | Deuda Reabierta",
+                    "medio": f"Cheque{nro_chq_str} (REVERTIDO)",
+                    "obs": f"Reversión de cheque {cid_clean} ({nuevo_estado}). {motivo}".strip()
+                })
 
-        # Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    if nuevo_estado == 'Disponible':
-                        conn.execute(text("""
-                            UPDATE cheques
-                            SET estado = 'Disponible',
-                                destino_usado_en = NULL,
-                                fecha_uso = NULL,
-                                id_egreso = NULL,
-                                observaciones = CASE 
-                                    WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                    ELSE observaciones || ' | ' || :obs
-                                END,
-                                updated_at = NOW()
-                            WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                        """), {"obs": f"Revertido a disponible ({today_str})", "cid": str(cid).strip()})
+            # 3. Update Cheque row
+            motivo_lbl = f"Motivo: {motivo}" if motivo else ""
+            obs_entry = f"[{today_str}] Estado: {nuevo_estado} ({motivo_lbl})" if motivo_lbl else f"[{today_str}] Estado: {nuevo_estado}"
+            if nuevo_estado == 'Disponible':
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Disponible',
+                        destino_usado_en = NULL,
+                        fecha_uso = NULL,
+                        id_egreso = NULL,
+                        observaciones = CASE
+                            WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                            ELSE observaciones || ' | ' || :obs
+                        END,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                """), {"obs": obs_entry, "cid": cid_clean})
+            else:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = :st,
+                        observaciones = CASE
+                            WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                            ELSE observaciones || ' | ' || :obs
+                        END,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                """), {"st": nuevo_estado, "obs": obs_entry, "cid": cid_clean})
 
-                        if egreso_id and str(egreso_id).startswith('EGR-'):
-                            conn.execute(text("DELETE FROM egresos WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))"), {"eid": egreso_id})
-                    else:
-                        conn.execute(text("""
-                            UPDATE cheques
-                            SET estado = :st,
-                                observaciones = CASE 
-                                    WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                    ELSE observaciones || ' | ' || :obs
-                                END,
-                                updated_at = NOW()
-                            WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                        """), {"st": nuevo_estado, "obs": f"Estado: {nuevo_estado} ({motivo})", "cid": str(cid).strip()})
+            return {"status": "success", "id": cid_clean, "estado": nuevo_estado}
 
-                        if egreso_id and str(egreso_id).startswith('EGR-'):
-                            conn.execute(text("""
-                                UPDATE egresos
-                                SET estado_pago = 'REVERTIDO',
-                                    importe_pagado = 0,
-                                    saldo = total,
-                                    updated_at = NOW()
-                                WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))
-                            """), {"eid": egreso_id})
-            except Exception as e:
-                print(f"[DataManager] Error reverting cheque in Supabase: {e}")
-
-        # 3. Update CHEQUES sheet row
-        ws.cell(target_row, 11, nuevo_estado)
-        motivo_lbl = f"Motivo: {motivo}" if motivo else ""
-        new_obs = f"{cur_obs} | [{today_str}] Estado: {nuevo_estado} ({motivo_lbl})".strip(' |')
-        ws.cell(target_row, 16, new_obs)
-
-        if nuevo_estado == 'Disponible':
-            ws.cell(target_row, 12, '')  # Clear Destino
-            ws.cell(target_row, 13, '')  # Clear Fecha uso
-            ws.cell(target_row, 14, '')  # Clear ID egreso
-
-        wb.save(self.excel_path)
-        self._invalidate_cache()
-        return {"status": "success", "id": cid, "estado": nuevo_estado}
+        return self._run_tx('revertir_uso_cheque', _tx)
 
     def regularizar_cheque(self, payload):
-        """Regularises a rejected cheque via Transfer/Cash or Replacement Cheque."""
-        cid = payload.get('id')
-        metodo = payload.get('metodo') # 'efectivo', 'transferencia', 'nuevo_cheque'
-        fecha = payload.get('fecha') or datetime.now().strftime('%Y-%m-%d')
-        monto = self._to_float(payload.get('monto'))
-        concepto = payload.get('concepto') or f"Regularización de Cheque {cid}"
-        obs = payload.get('observaciones', '')
+        """Regularises a rejected cheque via Transfer/Cash/Acreditación or Replacement Cheque atomically in Supabase."""
+        from sqlalchemy import text
+        cid_clean = str(payload.get('id') or '').strip()
+        metodo = payload.get('metodo')
+        fecha = sanitize_date_str(payload.get('fecha') or datetime.now().strftime('%Y-%m-%d'))
+        monto_in = self._to_float(payload.get('monto'))
+        concepto = payload.get('concepto') or f"Regularización de Cheque {cid_clean}"
+        obs = str(payload.get('observaciones') or '').strip()
 
-        wb = self.load_wb(data_only=False)
-        ws_chq = self._ensure_cheques_sheet(wb)
+        if metodo not in ['efectivo', 'transferencia', 'acreditado', 'cobrado', 'acreditacion', 'nuevo_cheque']:
+            return {"status": "error", "message": f"Método de regularización no válido: {metodo}"}
 
-        target_row = None
-        for r in range(5, ws_chq.max_row + 1):
-            if str(ws_chq.cell(r, 1).value or '').strip() == str(cid).strip():
-                target_row = r
-                break
+        def _tx(conn):
+            chq = conn.execute(
+                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid_clean}
+            ).mappings().fetchone()
+            if not chq:
+                return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
 
-        if not target_row:
-            return {"status": "error", "message": f"Cheque {cid} no encontrado."}
+            cliente_emisor = str(chq.get('cliente_emisor') or '').strip()
+            cuit_emisor = str(chq.get('cuit_emisor') or '').strip()
+            nro_cheque = str(chq.get('nro_cheque') or '').strip()
+            egreso_id = str(chq.get('id_egreso') or '').strip()
+            destino = str(chq.get('destino_usado_en') or '').strip()
+            cur_obs = str(chq.get('observaciones') or '').strip()
+            monto_original = self._to_float(chq.get('monto') or 0)
+            monto_final = monto_in if monto_in > 0 else monto_original
 
-        cliente_emisor = str(ws_chq.cell(target_row, 5).value or '').strip()
-        cuit_emisor = str(ws_chq.cell(target_row, 6).value or '').strip()
-        nro_cheque = str(ws_chq.cell(target_row, 8).value or '').strip()
-        egreso_id = str(ws_chq.cell(target_row, 14).value or '').strip()
-        destino = str(ws_chq.cell(target_row, 12).value or '').strip()
-        monto_original = self._to_float(ws_chq.cell(target_row, 4).value or 0)
-        monto_final = monto if monto > 0 else monto_original
+            if metodo in ['efectivo', 'transferencia', 'acreditado', 'cobrado', 'acreditacion']:
+                nuevo_st = 'Regularizado - Cobrado'
+                lbl_met = "Acreditación 2° Intento" if metodo in ['acreditado', 'cobrado', 'acreditacion'] else metodo.capitalize()
 
-        if metodo in ['efectivo', 'transferencia', 'acreditado', 'cobrado', 'acreditacion']:
-            nuevo_st = 'Regularizado - Cobrado'
-            ws_chq.cell(target_row, 11, nuevo_st)
-            cur_obs = str(ws_chq.cell(target_row, 16).value or '').strip()
-            lbl_met = "Acreditación 2° Intento" if metodo in ['acreditado', 'cobrado', 'acreditacion'] else metodo.capitalize()
-            ws_chq.cell(target_row, 16, f"{cur_obs} | {lbl_met} ({fecha})".strip(' |'))
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = :st,
+                        observaciones = CASE
+                            WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                            ELSE observaciones || ' | ' || :obs
+                        END,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                """), {"st": nuevo_st, "obs": f"{lbl_met} ({fecha})", "cid": cid_clean})
 
-            # Supabase First
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.begin() as conn:
-                        conn.execute(text("""
-                            UPDATE cheques
-                            SET estado = 'Regularizado - Cobrado',
-                                observaciones = CASE 
-                                    WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                    ELSE observaciones || ' | ' || :obs
-                                END,
-                                updated_at = NOW()
-                            WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                        """), {"obs": f"{lbl_met} ({fecha})", "cid": str(cid).strip()})
-                except Exception as e:
-                    print(f"[DataManager] Error regularising cheque in Supabase: {e}")
+                linked_oc_ids = set()
+                for txt in [destino, cur_obs]:
+                    for f_ord in re.findall(r'ORD-\d+', txt, re.IGNORECASE):
+                        linked_oc_ids.add(f_ord.upper())
 
-            # Extract any linked Orden de Compra ID from Destino or Obs (e.g. ORD-000001)
-            linked_oc_ids = set()
-            for text in [destino, cur_obs]:
-                for f_ord in re.findall(r'ORD-\d+', text, re.IGNORECASE):
-                    linked_oc_ids.add(f_ord.upper())
+                # 1. Update matching Purchase Orders
+                oc_rows = conn.execute(text(
+                    "SELECT id_orden, id_cheque, nro_cheque, id_egreso, observaciones, proveedor, detalle, total FROM ordenes_compra"
+                )).mappings().fetchall()
+                matched_oc_meta = None
+                for oc in oc_rows:
+                    oc_id = str(oc.get('id_orden') or '').strip().upper()
+                    oc_chq_id = str(oc.get('id_cheque') or '').strip()
+                    oc_chq_nro = str(oc.get('nro_cheque') or '').strip()
+                    oc_egr_id = str(oc.get('id_egreso') or '').strip()
+                    oc_obs = str(oc.get('observaciones') or '').strip().upper()
 
-            # 1. Update matching Purchase Orders (ORDENES_COMPRA)
-            if 'ORDENES_COMPRA' in wb.sheetnames:
-                ws_oc = wb['ORDENES_COMPRA']
-                for r_oc in range(5, ws_oc.max_row + 1):
-                    oc_id = str(ws_oc.cell(r_oc, 1).value or '').strip().upper()
-                    oc_chq_id = str(ws_oc.cell(r_oc, 17).value or '').strip()
-                    oc_chq_nro = str(ws_oc.cell(r_oc, 18).value or '').strip()
-                    oc_egr_id = str(ws_oc.cell(r_oc, 14).value or '').strip()
-                    oc_obs = str(ws_oc.cell(r_oc, 15).value or '').strip().upper()
-
-                    is_oc_match = False
-                    if str(cid).strip() and oc_chq_id == str(cid).strip():
-                        is_oc_match = True
-                    elif nro_cheque and oc_chq_nro == nro_cheque:
-                        is_oc_match = True
-                    elif egreso_id and oc_egr_id == egreso_id:
-                        is_oc_match = True
-                    elif oc_id in linked_oc_ids:
-                        is_oc_match = True
-                    elif str(cid).strip() and f"CHEQUE {str(cid).strip().upper()}" in oc_obs:
-                        is_oc_match = True
-
+                    is_oc_match = (
+                        (cid_clean and oc_chq_id.lower() == cid_clean.lower())
+                        or (nro_cheque and oc_chq_nro == nro_cheque)
+                        or (egreso_id and oc_egr_id.lower() == egreso_id.lower())
+                        or (oc_id in linked_oc_ids)
+                        or (cid_clean and f"CHEQUE {cid_clean.upper()}" in oc_obs)
+                    )
                     if is_oc_match:
-                        ws_oc.cell(r_oc, 12, 'Pagado')
-                        ws_oc.cell(r_oc, 13, fecha)
-                        ws_oc.cell(r_oc, 17, cid)
-                        ws_oc.cell(r_oc, 18, nro_cheque)
+                        conn.execute(text("""
+                            UPDATE ordenes_compra SET
+                                estado = 'Pagado',
+                                fecha_pago = CAST(:fecha AS date),
+                                id_cheque = :cid,
+                                nro_cheque = :nro,
+                                updated_at = NOW()
+                            WHERE id_orden = :oid
+                        """), {"fecha": fecha, "cid": cid_clean, "nro": nro_cheque or None, "oid": oc.get('id_orden')})
                         if oc_id:
                             linked_oc_ids.add(oc_id)
+                        if not matched_oc_meta:
+                            matched_oc_meta = dict(oc)
 
-            # 2. Update or recreate matching EGRESOS row
-            found_linked_egreso = False
-            if 'EGRESOS' in wb.sheetnames:
-                ws_e = wb['EGRESOS']
-                for r_e in range(5, ws_e.max_row + 1):
-                    e_id = str(ws_e.cell(r_e, 1).value or '').strip()
-                    e_det = str(ws_e.cell(r_e, 12).value or '').strip().upper()
-                    e_chq_id = str(ws_e.cell(r_e, 21).value or '').strip()
+                # 2. Update or recreate matching EGRESOS row
+                found_linked_egreso = False
+                egr_rows = conn.execute(text(
+                    "SELECT id_egreso, nro_comprobante, descripcion, total FROM egresos"
+                )).mappings().fetchall()
+                for er in egr_rows:
+                    e_id = str(er.get('id_egreso') or '').strip()
+                    e_nro_comp = str(er.get('nro_comprobante') or '').strip()
+                    e_det = str(er.get('descripcion') or '').strip().upper()
 
                     is_e_match = False
-                    if egreso_id and e_id == egreso_id:
+                    if egreso_id and e_id.lower() == egreso_id.lower():
                         is_e_match = True
-                    elif str(cid).strip() and e_chq_id == str(cid).strip():
+                    elif cid_clean and (e_nro_comp.lower() == cid_clean.lower() or f"CHEQUE {cid_clean.upper()}" in e_det):
                         is_e_match = True
                     elif nro_cheque and f"N° {nro_cheque}" in e_det:
-                        is_e_match = True
-                    elif str(cid).strip() and f"CHEQUE {str(cid).strip().upper()}" in e_det:
                         is_e_match = True
                     else:
                         for oc_id in linked_oc_ids:
@@ -8691,337 +5962,226 @@ class DataManager:
 
                     if is_e_match:
                         found_linked_egreso = True
-                        m_total_e = self._to_float(ws_e.cell(r_e, 16).value or monto_final)
-                        ws_e.cell(r_e, 17, 'Pagado')
-                        ws_e.cell(r_e, 18, m_total_e if m_total_e > 0 else monto_final)
-                        ws_e.cell(r_e, 19, fecha)
-                        ws_e.cell(r_e, 20, f"Cheque N° {nro_cheque} (Acreditado)")
-
-            # If no existing EGRESOS row was found (e.g. if hard-deleted when reverted), recreate it now:
-            if not found_linked_egreso and (destino or linked_oc_ids):
-                ws_e = wb['EGRESOS'] if 'EGRESOS' in wb.sheetnames else wb.create_sheet('EGRESOS')
-                new_e_id = egreso_id if egreso_id else self._get_next_entity_id(ws_e, 'EGR')
-                target_dest = destino if destino else "Proveedor"
-
-                prov_oc = ""
-                oc_detail = ""
-                monto_oc = 0.0
-                if 'ORDENES_COMPRA' in wb.sheetnames:
-                    ws_oc = wb['ORDENES_COMPRA']
-                    for r_oc in range(5, ws_oc.max_row + 1):
-                        oc_id = str(ws_oc.cell(r_oc, 1).value or '').strip().upper()
-                        if oc_id in linked_oc_ids:
-                            prov_oc = str(ws_oc.cell(r_oc, 3).value or '').strip()
-                            oc_detail = str(ws_oc.cell(r_oc, 7).value or '').strip()
-                            monto_oc = self._to_float(ws_oc.cell(r_oc, 10).value or 0)
-                            ws_oc.cell(r_oc, 14, new_e_id)
-
-                final_prov = prov_oc if prov_oc else target_dest
-                final_monto = monto_oc if monto_oc > 0 else monto_final
-                oc_label = f" [ORDEN DE COMPRA {list(linked_oc_ids)[0]}]" if linked_oc_ids else ""
-                nro_chq_str = f" N° {nro_cheque}" if nro_cheque else ""
-
-                target_e_row = ws_e.max_row + 1
-                row_data = {
-                    1: new_e_id,
-                    2: fecha,
-                    3: fecha,
-                    4: 'Combustible / Insumos',
-                    6: final_prov,
-                    12: f"Pago de Compra{oc_label} vía Cheque{nro_chq_str} Acreditado".strip(),
-                    16: final_monto,
-                    17: 'Pagado',
-                    18: final_monto,
-                    19: fecha,
-                    20: f"Cheque{nro_chq_str} (Acreditado)",
-                    21: cid,
-                    24: f"Egreso restablecido al acreditar cheque {cid} en 2° intento.".strip()
-                }
-                for col_idx, val in row_data.items():
-                    ws_e.cell(target_e_row, col_idx, val)
-
-                ws_chq.cell(target_row, 14, new_e_id)
-
-            # Record in INGRESOS sheet if this was a client third-party cheque cobro
-            if cliente_emisor and not destino and not linked_oc_ids:
-                ws_i = wb['INGRESOS']
-                target_i_row = None
-                for r in range(5, ws_i.max_row + 1):
-                    if not ws_i.cell(r, 1).value and not ws_i.cell(r, 4).value:
-                        target_i_row = r
-                        break
-                if not target_i_row:
-                    target_i_row = ws_i.max_row + 1
-
-                ingreso_id = self._get_next_entity_id(ws_i, 'ING')
-                medio_cobro_lbl = "Efectivo" if metodo == 'efectivo' else ("Cheque Acreditado (2° Intento)" if metodo in ['acreditado', 'cobrado', 'acreditacion'] else "Transferencia Bancaria")
-
-                row_data = {
-                    1: ingreso_id,
-                    2: fecha,
-                    3: fecha,
-                    4: cliente_emisor,
-                    5: cuit_emisor,
-                    6: concepto,
-                    7: 'Regularización Cheque',
-                    8: monto_final,
-                    9: 0,
-                    10: 0,
-                    11: monto_final,
-                    12: 'SI',
-                    13: medio_cobro_lbl,
-                    14: 'Cobrado',
-                    15: monto_final,
-                    16: f"Regularización de Cheque {cid}. {obs}".strip()
-                }
-                for col_idx, val in row_data.items():
-                    ws_i.cell(target_i_row, col_idx, val)
-
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-            return {"status": "success", "id": cid, "estado": nuevo_st}
-
-        elif metodo == 'nuevo_cheque':
-            ws_chq.cell(target_row, 11, 'Regularizado - Sustituido')
-            cur_obs = str(ws_chq.cell(target_row, 16).value or '').strip()
-            ws_chq.cell(target_row, 16, f"{cur_obs} | Sustituido por nuevo cheque ({fecha})".strip(' |'))
-
-            # Supabase First
-            if self.supabase_service and self.supabase_service.is_connected():
-                from sqlalchemy import text
-                try:
-                    with self.supabase_service.engine.begin() as conn:
+                        m_total_e = self._to_float(er.get('total') or 0)
+                        pay_amt = m_total_e if m_total_e > 0 else monto_final
                         conn.execute(text("""
-                            UPDATE cheques
-                            SET estado = 'Regularizado - Sustituido',
-                                observaciones = CASE 
-                                    WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                    ELSE observaciones || ' | ' || :obs
-                                END,
+                            UPDATE egresos SET
+                                estado_pago = 'Pagado',
+                                importe_pagado = :amt,
+                                fecha_pago = CAST(:fecha AS date),
+                                medio_pago = :medio,
+                                saldo = 0,
                                 updated_at = NOW()
-                            WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                        """), {"obs": f"Sustituido por nuevo cheque ({fecha})", "cid": str(cid).strip()})
-
-                        new_cid_sup = self.supabase_service.get_next_id('cheques', 'CHQ', 'id_cheque')
-                        conn.execute(text("""
-                            INSERT INTO cheques (
-                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor,
-                                banco, nro_cheque, fecha_cobro, endosado_tenedor, estado,
-                                observaciones
-                            ) VALUES (
-                                :id_cheque, CAST(:fecha_ingreso AS date), :tipo, :monto, :cliente_emisor, :cuit_emisor,
-                                :banco, :nro_cheque, CAST(:fecha_cobro AS date), 'ECONCATIVO S.A.S.', 'Disponible',
-                                :obs
-                            )
+                            WHERE id_egreso = :eid
                         """), {
-                            "id_cheque": new_cid_sup,
-                            "fecha_ingreso": fecha,
-                            "tipo": payload.get('tipo_nuevo', 'Cheque Físico'),
-                            "monto": monto_final,
-                            "cliente_emisor": cliente_emisor,
-                            "cuit_emisor": cuit_emisor,
-                            "banco": payload.get('banco_nuevo', ''),
-                            "nro_cheque": payload.get('nro_nuevo', ''),
-                            "fecha_cobro": payload.get('vencimiento_nuevo', fecha),
-                            "obs": f"Reemplazo de Cheque Rebotado {cid}. {obs}".strip()
+                            "amt": pay_amt,
+                            "fecha": fecha,
+                            "medio": f"Cheque N° {nro_cheque} (Acreditado)" if nro_cheque else "Cheque (Acreditado)",
+                            "eid": e_id
                         })
-                except Exception as e:
-                    print(f"[DataManager] Error regularising with new cheque in Supabase: {e}")
 
-            # Insert replacement cheque
-            new_cid = self._get_next_cheque_id(ws_chq)
-            target_chq_row = ws_chq.max_row + 1
-            new_chq_data = {
-                1: new_cid,
-                2: fecha,
-                3: payload.get('tipo_nuevo', 'Cheque Físico'),
-                4: monto_final,
-                5: cliente_emisor,
-                6: cuit_emisor,
-                7: payload.get('banco_nuevo', ''),
-                8: payload.get('nro_nuevo', ''),
-                9: payload.get('vencimiento_nuevo', ''),
-                10: 'ECONCATIVO S.A.S.',
-                11: 'Disponible',
-                16: f"Reemplazo de Cheque Rebotado {cid}. {obs}".strip()
-            }
-            for col_idx, val in new_chq_data.items():
-                ws_chq.cell(target_chq_row, col_idx, val)
+                if not found_linked_egreso and (destino or linked_oc_ids):
+                    new_e_id = egreso_id if (egreso_id and egreso_id.startswith('EGR-')) else self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+                    final_prov = (matched_oc_meta.get('proveedor') if matched_oc_meta else None) or destino or "Proveedor"
+                    final_monto = self._to_float(matched_oc_meta.get('total') if matched_oc_meta else 0) or monto_final
+                    oc_label = f" [ORDEN DE COMPRA {sorted(linked_oc_ids)[0]}]" if linked_oc_ids else ""
+                    nro_chq_str = f" N° {nro_cheque}" if nro_cheque else ""
 
-            wb.save(self.excel_path)
-            return {"status": "success", "id": cid, "estado": "Regularizado - Sustituido", "nuevo_cheque_id": new_cid}
+                    conn.execute(text("""
+                        INSERT INTO egresos (
+                            id_egreso, fecha_comprobante, categoria, proveedor, tipo_comprobante, nro_comprobante,
+                            descripcion, neto, total, estado_pago, importe_pagado, fecha_pago,
+                            medio_pago, saldo, observaciones, created_at, updated_at
+                        ) VALUES (
+                            :eid, CAST(:fecha AS date), 'Combustible / Insumos', :prov, 'Cheque', :cid,
+                            :det, :monto, :monto, 'Pagado', :monto, CAST(:fecha AS date),
+                            :medio, 0, :obs, NOW(), NOW()
+                        )
+                        ON CONFLICT (id_egreso) DO UPDATE SET
+                            estado_pago = 'Pagado',
+                            importe_pagado = EXCLUDED.importe_pagado,
+                            fecha_pago = EXCLUDED.fecha_pago,
+                            medio_pago = EXCLUDED.medio_pago,
+                            saldo = 0,
+                            updated_at = NOW()
+                    """), {
+                        "eid": new_e_id,
+                        "fecha": fecha,
+                        "prov": final_prov,
+                        "cid": cid_clean,
+                        "det": f"Pago de Compra{oc_label} vía Cheque{nro_chq_str} Acreditado".strip(),
+                        "monto": final_monto,
+                        "medio": f"Cheque{nro_chq_str} (Acreditado)",
+                        "obs": f"Egreso restablecido al acreditar cheque {cid_clean} en 2° intento."
+                    })
 
-        else:
-            return {"status": "error", "message": f"Método de regularización no válido: {metodo}"}
+                    conn.execute(text(
+                        "UPDATE cheques SET id_egreso = :eid, updated_at = NOW() WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"
+                    ), {"eid": new_e_id, "cid": cid_clean})
+                    for oc_id in linked_oc_ids:
+                        conn.execute(text(
+                            "UPDATE ordenes_compra SET id_egreso = :eid, updated_at = NOW() WHERE UPPER(id_orden) = :oid"
+                        ), {"eid": new_e_id, "oid": oc_id})
+
+                # 3. Record in INGRESOS if this was a client third-party cheque cobro (not endorsed to provider)
+                if cliente_emisor and not destino and not linked_oc_ids:
+                    ingreso_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
+                    medio_cobro_lbl = (
+                        "Efectivo" if metodo == 'efectivo'
+                        else ("Cheque Acreditado (2° Intento)" if metodo in ['acreditado', 'cobrado', 'acreditacion'] else "Transferencia Bancaria")
+                    )
+                    conn.execute(text("""
+                        INSERT INTO ingresos (
+                            id_ingreso, fecha_emision, tipo_comprobante, cliente, cuit_cuil, actividad,
+                            neto, iva_pct, iva, total, estado_cobro, importe_cobrado, fecha_cobro,
+                            medio_cobro, saldo, observaciones, created_at, updated_at
+                        ) VALUES (
+                            :iid, CAST(:fecha AS date), 'Regularización Cheque', :cliente, :cuit, :concepto,
+                            :monto, 0, 0, :monto, 'COBRADO', :monto, CAST(:fecha AS date),
+                            :medio, 0, :obs, NOW(), NOW()
+                        )
+                    """), {
+                        "iid": ingreso_id,
+                        "fecha": fecha,
+                        "cliente": cliente_emisor,
+                        "cuit": cuit_emisor or None,
+                        "concepto": concepto,
+                        "monto": monto_final,
+                        "medio": medio_cobro_lbl,
+                        "obs": f"Regularización de Cheque {cid_clean}. {obs}".strip()
+                    })
+
+                return {"status": "success", "id": cid_clean, "estado": nuevo_st}
+
+            else:  # metodo == 'nuevo_cheque'
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        estado = 'Regularizado - Sustituido',
+                        observaciones = CASE
+                            WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                            ELSE observaciones || ' | ' || :obs
+                        END,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                """), {"obs": f"Sustituido por nuevo cheque ({fecha})", "cid": cid_clean})
+
+                new_cid = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
+                venc_nuevo = sanitize_date_str(payload.get('vencimiento_nuevo') or fecha)
+                conn.execute(text("""
+                    INSERT INTO cheques (
+                        id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor,
+                        banco, nro_cheque, fecha_cobro, endosado_tenedor, estado,
+                        observaciones, created_at, updated_at
+                    ) VALUES (
+                        :id_cheque, CAST(:fecha_ingreso AS date), :tipo, :monto, :cliente_emisor, :cuit_emisor,
+                        :banco, :nro_cheque, CAST(:fecha_cobro AS date), 'ECONCATIVO S.A.S.', 'Disponible',
+                        :obs, NOW(), NOW()
+                    )
+                """), {
+                    "id_cheque": new_cid,
+                    "fecha_ingreso": fecha,
+                    "tipo": payload.get('tipo_nuevo', 'Cheque Físico'),
+                    "monto": monto_final,
+                    "cliente_emisor": cliente_emisor,
+                    "cuit_emisor": cuit_emisor or None,
+                    "banco": payload.get('banco_nuevo', ''),
+                    "nro_cheque": payload.get('nro_nuevo', ''),
+                    "fecha_cobro": venc_nuevo,
+                    "obs": f"Reemplazo de Cheque Rebotado {cid_clean}. {obs}".strip()
+                })
+                return {"status": "success", "id": cid_clean, "estado": "Regularizado - Sustituido", "nuevo_cheque_id": new_cid}
+
+        return self._run_tx('regularizar_cheque', _tx)
 
     def representar_cheque(self, payload):
-        """Sets cheque status to En Re-presentación."""
+        """Sets cheque status to En Re-presentación atomically in Supabase."""
+        from sqlalchemy import text
         cid = payload.get('id') if isinstance(payload, dict) else payload
         cid_clean = str(cid).strip()
         obs_msg = f"Re-presentado al banco ({datetime.now().strftime('%Y-%m-%d')})"
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE cheques
-                        SET estado = 'En Re-presentación',
-                            observaciones = CASE 
-                                WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                ELSE observaciones || ' | ' || :obs
-                            END,
-                            updated_at = NOW()
-                        WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                    """), {"obs": obs_msg, "cid": cid_clean})
-            except Exception as e:
-                print(f"[DataManager] Error representing cheque in Supabase: {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE cheques
+                SET estado = 'En Re-presentación',
+                    observaciones = CASE
+                        WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                        ELSE observaciones || ' | ' || :obs
+                    END,
+                    updated_at = NOW()
+                WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+            """), {"obs": obs_msg, "cid": cid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
+            return {"status": "success", "id": cid_clean, "estado": "En Re-presentación"}
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_cheques_sheet(wb)
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip().lower() == cid_clean.lower():
-                    target_row = r
-                    break
-            if target_row:
-                ws.cell(target_row, 11, 'En Re-presentación')
-                cur_obs = str(ws.cell(target_row, 16).value or '').strip()
-                ws.cell(target_row, 16, f"{cur_obs} | {obs_msg}".strip(' |'))
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on representar_cheque: {e}")
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid_clean, "estado": "En Re-presentación"}
+        return self._run_tx('representar_cheque', _tx)
 
     def marcar_incobrable_cheque(self, payload):
-        """Marks cheque as Anulado / Incobrable."""
+        """Marks cheque as Anulado / Incobrable atomically in Supabase."""
+        from sqlalchemy import text
         cid = payload.get('id') if isinstance(payload, dict) else payload
         cid_clean = str(cid).strip()
         obs_msg = f"Declarado Incobrable ({datetime.now().strftime('%Y-%m-%d')})"
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE cheques
-                        SET estado = 'Anulado / Incobrable',
-                            observaciones = CASE 
-                                WHEN observaciones IS NULL OR observaciones = '' THEN :obs
-                                ELSE observaciones || ' | ' || :obs
-                            END,
-                            updated_at = NOW()
-                        WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
-                    """), {"obs": obs_msg, "cid": cid_clean})
-            except Exception as e:
-                print(f"[DataManager] Error marking cheque incobrable in Supabase: {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE cheques
+                SET estado = 'Anulado / Incobrable',
+                    observaciones = CASE
+                        WHEN observaciones IS NULL OR observaciones = '' THEN :obs
+                        ELSE observaciones || ' | ' || :obs
+                    END,
+                    updated_at = NOW()
+                WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+            """), {"obs": obs_msg, "cid": cid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
+            return {"status": "success", "id": cid_clean, "estado": "Anulado / Incobrable"}
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws = self._ensure_cheques_sheet(wb)
-            target_row = None
-            for r in range(5, ws.max_row + 1):
-                if str(ws.cell(r, 1).value or '').strip().lower() == cid_clean.lower():
-                    target_row = r
-                    break
-            if target_row:
-                ws.cell(target_row, 11, 'Anulado / Incobrable')
-                cur_obs = str(ws.cell(target_row, 16).value or '').strip()
-                ws.cell(target_row, 16, f"{cur_obs} | {obs_msg}".strip(' |'))
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on marcar_incobrable_cheque: {e}")
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid_clean, "estado": "Anulado / Incobrable"}
+        return self._run_tx('marcar_incobrable_cheque', _tx)
 
     def delete_cheque(self, cid):
-        """Deletes a Cheque entry from Supabase and Excel, and its associated Egreso if present."""
+        """Deletes a Cheque entry atomically in Supabase, clears OC link, and removes its associated auto-Egreso."""
+        from sqlalchemy import text
         cid_clean = str(cid).strip()
-        deleted = False
-        egreso_id = None
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    row = conn.execute(
-                        text("SELECT id_cheque, id_egreso FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
-                        {"cid": cid_clean}
-                    ).fetchone()
-                    if row:
-                        deleted = True
-                        if row[1]:
-                            egreso_id = str(row[1]).strip()
-                        conn.execute(
-                            text("DELETE FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
-                            {"cid": cid_clean}
-                        )
-                        # Revert any linked Orden de Compra
-                        conn.execute(
-                            text("UPDATE ordenes_compra SET id_cheque = NULL, nro_cheque = NULL WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
-                            {"cid": cid_clean}
-                        )
-                        # If there was an associated auto-generated Egreso, delete it
-                        if egreso_id and egreso_id.startswith('EGR-'):
-                            conn.execute(
-                                text("DELETE FROM egresos WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))"),
-                                {"eid": egreso_id}
-                            )
-            except Exception as e:
-                print(f"[DataManager] Error deleting cheque {cid_clean} from Supabase: {e}")
+        def _tx(conn):
+            row = conn.execute(
+                text("SELECT id_cheque, id_egreso FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid_clean}
+            ).fetchone()
+            if not row:
+                return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
 
-        # 2. Excel Mirror / Backup
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'CHEQUES' in wb.sheetnames:
-                ws = wb['CHEQUES']
-                target_row = None
-                for r in range(5, ws.max_row + 1):
-                    val = str(ws.cell(r, 1).value or '').strip()
-                    if val.lower() == cid_clean.lower():
-                        target_row = r
-                        if not egreso_id:
-                            egreso_id = str(ws.cell(r, 14).value or '').strip()
-                        break
-                if target_row:
-                    deleted = True
-                    ws.delete_rows(target_row)
+            egreso_id = str(row[1] or '').strip() if row[1] else None
+            conn.execute(
+                text("DELETE FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid_clean}
+            )
+            conn.execute(
+                text("UPDATE ordenes_compra SET id_cheque = NULL, nro_cheque = NULL, updated_at = NOW() WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                {"cid": cid_clean}
+            )
+            if egreso_id and egreso_id.startswith('EGR-'):
+                conn.execute(
+                    text("DELETE FROM egresos WHERE TRIM(LOWER(id_egreso)) = TRIM(LOWER(:eid))"),
+                    {"eid": egreso_id}
+                )
+            return {"status": "success", "id": cid_clean}
 
-                if egreso_id and 'EGRESOS' in wb.sheetnames:
-                    ws_e = wb['EGRESOS']
-                    for r in range(5, ws_e.max_row + 1):
-                        if str(ws_e.cell(r, 1).value or '').strip().lower() == egreso_id.lower():
-                            ws_e.delete_rows(r)
-                            break
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on delete_cheque: {e}")
-
-        if not deleted:
-            return {"status": "error", "message": f"Cheque {cid} no encontrado."}
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid_clean}
+        return self._run_tx('delete_cheque', _tx)
 
     def add_adelanto_viaje(self, viaje_id, fecha, monto, medio_pago, comprobante='', observaciones='', cuenta_tesoreria='', cheque_banco='', cheque_numero='', cheque_vencimiento=''):
-        """Registers an advance payment for a Viaje and immediately creates an entry in INGRESOS as COBRADO in Supabase."""
-        import json
-        viaje_id_clean = str(viaje_id).strip()
+        """Registers an advance payment for a Viaje and immediately creates an entry in INGRESOS (+ CHEQUES if cheque) atomically in Supabase."""
+        viaje_id_clean = str(viaje_id or '').strip()
         monto_float = self._to_float(monto)
-        fecha_str = fecha or datetime.now().strftime('%Y-%m-%d')
+        fecha_str = sanitize_date_str(fecha)
 
         med_lower = str(medio_pago or '').lower()
         is_cheque = 'cheque' in med_lower or 'echeq' in med_lower or 'e-cheq' in med_lower
 
+        chq_nro = ''
         if is_cheque:
             cuenta_tesoreria = "Cartera de Cheques"
             chq_nro = str(cheque_numero or comprobante or '').replace('CHQ N°', '').replace('CHQ', '').strip()
@@ -9045,194 +6205,85 @@ class DataManager:
             "comprobante": comprobante,
             "observaciones": observaciones
         }
-
-        # 1. Fetch Voyage & Client Info (Supabase First)
-        v_cliente = 'Cliente'
-        v_chofer = '-'
-        v_unidad = '-'
-        v_actividad = 'Viaje'
-        cuit = ''
-
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    v_res = conn.execute(text("SELECT cliente, chofer, unidad, actividad, carga FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean}).fetchone()
-                    if v_res:
-                        vm = dict(v_res._mapping)
-                        v_cliente = vm.get('cliente') or 'Cliente'
-                        v_chofer = vm.get('chofer') or '-'
-                        v_unidad = vm.get('unidad') or '-'
-                        v_actividad = vm.get('actividad') or 'Viaje'
-                    
-                    p_res = conn.execute(text("SELECT cuit FROM presupuestos WHERE id_viaje_asociado = :vid LIMIT 1"), {'vid': viaje_id_clean}).fetchone()
-                    if p_res:
-                        cuit = p_res[0] or ''
-            except Exception as e:
-                print(f"[add_adelanto_viaje Supabase fetch error] {e}")
-
-        # 2. Get unique Ingreso ID and Recibo ID
-        if self.supabase_service and self.supabase_service.is_connected():
-            ingreso_id = self.supabase_service.get_next_id('ingresos', 'ING', 'id_ingreso')
-            recibo_id = self.supabase_service.get_next_id('ingresos', 'REC', 'id_acuerdo')
-        else:
-            ingreso_id = f"ING-{datetime.now().strftime('%f')[:6]}"
-            recibo_id = f"REC-{datetime.now().strftime('%f')[:6]}"
-
         obs_adelanto = f"Adelanto / Seña por Viaje {viaje_id_clean}. {observaciones}".strip()
 
-        # 3. Direct insert to Supabase INGRESOS
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO ingresos (
-                            id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
-                            nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
-                            neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
-                            fecha_cobro, medio_cobro, saldo, id_acuerdo, observaciones,
-                            created_at, updated_at
-                        ) VALUES (
-                            :id_ingreso, CAST(:fecha AS date), 'Adelanto / Seña', '0001',
-                            :comprobante, :cliente, :cuit, :actividad, :chofer, :unidad,
-                            :monto, 0, 0, :monto, 'COBRADO', :monto,
-                            CAST(:fecha AS date), :medio, 0, :recibo_id, :obs,
-                            NOW(), NOW()
-                        )
-                        ON CONFLICT (id_ingreso) DO UPDATE SET
-                            total = EXCLUDED.total,
-                            importe_cobrado = EXCLUDED.importe_cobrado,
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id_ingreso': ingreso_id,
-                        'fecha': fecha_str,
-                        'comprobante': comprobante or 'SEÑA-PREVIA',
-                        'cliente': v_cliente,
-                        'cuit': cuit or None,
-                        'actividad': f"Seña / Adelanto - {v_actividad}",
-                        'chofer': v_chofer,
-                        'unidad': v_unidad,
-                        'monto': monto_float,
-                        'medio': medio_str,
-                        'recibo_id': recibo_id,
-                        'obs': obs_adelanto
-                    })
+        def _tx(conn):
+            v_res = conn.execute(
+                text("SELECT cliente, chofer, unidad, actividad FROM viajes WHERE id_viaje = :vid"),
+                {'vid': viaje_id_clean}
+            ).mappings().fetchone()
+            v_cliente = (v_res.get('cliente') if v_res else None) or 'Cliente'
+            v_chofer = (v_res.get('chofer') if v_res else None) or '-'
+            v_unidad = (v_res.get('unidad') if v_res else None) or '-'
+            v_actividad = (v_res.get('actividad') if v_res else None) or 'Viaje'
 
-                    # If cheque/echeq, insert to cheques table in Supabase
-                    chq_id = None
-                    tipo_chq = None
-                    f_cobro = fecha_str
-                    if is_cheque:
-                        chq_id = self.supabase_service.get_next_id('cheques', 'CHQ', 'id_cheque')
-                        tipo_chq = 'E-Cheq' if ('echeq' in med_lower or 'e-cheq' in med_lower) else 'Cheque Físico'
-                        f_cobro = cheque_vencimiento or fecha_str
-                        chq_nro = str(cheque_numero or comprobante or '').replace('CHQ N°', '').replace('CHQ', '').strip()
-                        conn.execute(text("""
-                            INSERT INTO cheques (
-                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
-                                cuit_emisor, banco, nro_cheque, fecha_cobro, endosado_tenedor,
-                                estado, id_ingreso_origen, observaciones, created_at, updated_at
-                            ) VALUES (
-                                :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
-                                :cuit, :banco, :nro, CAST(:f_cobro AS date), 'ECONCATIVO S.A.S.',
-                                'Disponible', :iid, :obs, NOW(), NOW()
-                            ) ON CONFLICT (id_cheque) DO NOTHING;
-                        """), {
-                            'cid': chq_id,
-                            'fecha': fecha_str,
-                            'tipo': tipo_chq,
-                            'monto': monto_float,
-                            'cliente': v_cliente,
-                            'cuit': cuit or None,
-                            'banco': cheque_banco or '',
-                            'nro': chq_nro,
-                            'f_cobro': f_cobro,
-                            'iid': ingreso_id,
-                            'obs': f"Seña / Adelanto por Viaje {viaje_id_clean} - {v_cliente}"
-                        })
-            except Exception as e:
-                print(f"[add_adelanto_viaje Supabase Error] {e}")
+            p_res = conn.execute(
+                text("SELECT cuit FROM presupuestos WHERE id_viaje_asociado = :vid LIMIT 1"),
+                {'vid': viaje_id_clean}
+            ).fetchone()
+            cuit = (p_res[0] if p_res else '') or ''
 
-        # 4. Mirror to Excel gracefully
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_v = wb['VIAJES']
-            target_v_row = None
-            for r in range(5, ws_v.max_row + 1):
-                if str(ws_v.cell(r, 1).value or '').strip() == viaje_id_clean:
-                    target_v_row = r
-                    break
-            if target_v_row:
-                existing_json = str(ws_v.cell(target_v_row, 19).value or ws_v.cell(target_v_row, 15).value or '').strip()
-                adelantos_list = []
-                if existing_json and existing_json.startswith('['):
-                    try: adelantos_list = json.loads(existing_json)
-                    except Exception: pass
-                adelantos_list.append(new_adelanto)
-                ws_v.cell(target_v_row, 19, json.dumps(adelantos_list, ensure_ascii=False))
+            ingreso_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
+            recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
 
-                if 'INGRESOS' in wb.sheetnames:
-                    ws_i = wb['INGRESOS']
-                    target_i_row = ws_i.max_row + 1
-                    row_i_dict = {
-                        1: ingreso_id,
-                        2: fecha_str,
-                        3: 'Adelanto / Seña',
-                        4: '0001',
-                        5: comprobante or 'SEÑA-PREVIA',
-                        6: v_cliente,
-                        7: cuit,
-                        8: f"Seña / Adelanto - {v_actividad}",
-                        9: v_chofer,
-                        10: v_unidad,
-                        13: monto_float,
-                        14: 0,
-                        15: 0,
-                        16: monto_float,
-                        17: 'COBRADO',
-                        18: monto_float,
-                        19: fecha_str,
-                        20: medio_str,
-                        21: 0,
-                        22: recibo_id,
-                        28: obs_adelanto
-                    }
-                    for col_idx, col_val in row_i_dict.items():
-                        ws_i.cell(target_i_row, col_idx, col_val)
+            conn.execute(text("""
+                INSERT INTO ingresos (
+                    id_ingreso, fecha_emision, tipo_comprobante, punto_venta,
+                    nro_factura_arca, cliente, cuit_cuil, actividad, chofer, unidad,
+                    neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
+                    fecha_cobro, medio_cobro, saldo, id_acuerdo, observaciones,
+                    created_at, updated_at
+                ) VALUES (
+                    :id_ingreso, CAST(:fecha AS date), 'Adelanto / Seña', '0001',
+                    :comprobante, :cliente, :cuit, :actividad, :chofer, :unidad,
+                    :monto, 0, 0, :monto, 'COBRADO', :monto,
+                    CAST(:fecha AS date), :medio, 0, :recibo_id, :obs,
+                    NOW(), NOW()
+                )
+            """), {
+                'id_ingreso': ingreso_id, 'fecha': fecha_str,
+                'comprobante': comprobante or 'SEÑA-PREVIA', 'cliente': v_cliente,
+                'cuit': cuit or None, 'actividad': f"Seña / Adelanto - {v_actividad}",
+                'chofer': v_chofer, 'unidad': v_unidad, 'monto': monto_float,
+                'medio': medio_str, 'recibo_id': recibo_id, 'obs': obs_adelanto
+            })
 
-                if is_cheque and 'CHEQUES' in wb.sheetnames:
-                    ws_c = wb['CHEQUES']
-                    target_c_row = ws_c.max_row + 1
-                    row_c_dict = {
-                        1: chq_id or f"CHQ-{datetime.now().strftime('%f')[:6]}",
-                        2: fecha_str,
-                        3: tipo_chq or 'Cheque Físico',
-                        4: monto_float,
-                        5: v_cliente,
-                        6: cuit,
-                        7: cheque_banco or '',
-                        8: chq_nro,
-                        9: f_cobro,
-                        10: 'ECONCATIVO S.A.S.',
-                        11: 'Disponible',
-                        15: ingreso_id,
-                        16: f"Seña / Adelanto por Viaje {viaje_id_clean} - {v_cliente}"
-                    }
-                    for col_idx, col_val in row_c_dict.items():
-                        ws_c.cell(target_c_row, col_idx, col_val)
+            chq_id = None
+            if is_cheque:
+                chq_id = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
+                tipo_chq = 'E-Cheq' if ('echeq' in med_lower or 'e-cheq' in med_lower) else 'Cheque Físico'
+                f_cobro = sanitize_date_str(cheque_vencimiento or fecha_str)
+                conn.execute(text("""
+                    INSERT INTO cheques (
+                        id_cheque, fecha_ingreso, tipo, monto, cliente_emisor,
+                        cuit_emisor, banco, nro_cheque, fecha_cobro, endosado_tenedor,
+                        estado, id_ingreso_origen, observaciones, created_at, updated_at
+                    ) VALUES (
+                        :cid, CAST(:fecha AS date), :tipo, :monto, :cliente,
+                        :cuit, :banco, :nro, CAST(:f_cobro AS date), 'ECONCATIVO S.A.S.',
+                        'Disponible', :iid, :obs, NOW(), NOW()
+                    )
+                """), {
+                    'cid': chq_id, 'fecha': fecha_str, 'tipo': tipo_chq, 'monto': monto_float,
+                    'cliente': v_cliente, 'cuit': cuit or None, 'banco': cheque_banco or '',
+                    'nro': chq_nro, 'f_cobro': f_cobro, 'iid': ingreso_id,
+                    'obs': f"Seña / Adelanto por Viaje {viaje_id_clean} - {v_cliente}"
+                })
 
-                wb.save(self.excel_path)
-        except Exception as excel_err:
-            print(f"[add_adelanto_viaje Excel mirror warning] {excel_err}")
+            return {
+                "status": "success",
+                "id": ingreso_id,
+                "viaje_id": viaje_id_clean,
+                "ingreso_id": ingreso_id,
+                "cheque_id": chq_id,
+                "adelanto": new_adelanto
+            }
 
-        return {"status": "success", "viaje_id": viaje_id_clean, "ingreso_id": ingreso_id, "adelanto": new_adelanto}
+        return self._run_tx("add_adelanto_viaje", _tx)
 
     def add_adicional_viaje(self, viaje_id, concepto, monto):
-        """Adds an additional concept/cost to a Viaje before it is finalized."""
-        import json
-        viaje_id_clean = str(viaje_id).strip()
+        """Adds an additional concept/cost to a Viaje atomically in Supabase (persisting structured adicionales_json)."""
+        viaje_id_clean = str(viaje_id or '').strip()
         monto_float = self._to_float(monto)
         new_adicional = {
             "concepto": concepto or "Hora Extra / Adicional",
@@ -9240,68 +6291,37 @@ class DataManager:
             "fecha": datetime.now().strftime('%Y-%m-%d')
         }
         add_note = f"Extra: {new_adicional['concepto']} (${monto_float:,.2f})"
+        item_json = json.dumps([new_adicional], ensure_ascii=False)
 
-        # 1. Direct update to Supabase
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE viajes SET
-                            valor_servicio = COALESCE(valor_servicio, 0) + :extra_monto,
-                            observaciones = CASE 
-                                WHEN observaciones IS NULL OR observaciones = '' THEN :nota
-                                WHEN observaciones NOT LIKE :nota_like THEN observaciones || ' | ' || :nota
-                                ELSE observaciones
-                            END,
-                            updated_at = NOW()
-                        WHERE id_viaje = :vid;
-                    """), {
-                        'vid': viaje_id_clean,
-                        'extra_monto': monto_float,
-                        'nota': add_note,
-                        'nota_like': f"%{add_note}%"
-                    })
-            except Exception as e:
-                print(f"[add_adicional_viaje Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE viajes SET
+                    valor_servicio = COALESCE(valor_servicio, 0) + :extra_monto,
+                    gastos_viaje = COALESCE(gastos_viaje, 0) + :extra_monto,
+                    adicionales_json = COALESCE(adicionales_json, '[]'::jsonb) || CAST(:item_json AS jsonb),
+                    observaciones = CASE
+                        WHEN observaciones IS NULL OR observaciones = '' THEN :nota
+                        WHEN observaciones NOT LIKE :nota_like THEN observaciones || ' | ' || :nota
+                        ELSE observaciones
+                    END,
+                    updated_at = NOW()
+                WHERE id_viaje = :vid
+            """), {
+                'vid': viaje_id_clean,
+                'extra_monto': monto_float,
+                'item_json': item_json,
+                'nota': add_note,
+                'nota_like': f"%{add_note}%"
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Viaje {viaje_id_clean} no encontrado."}
+            return {"status": "success", "id": viaje_id_clean, "viaje_id": viaje_id_clean, "adicional": new_adicional}
 
-        # 2. Mirror to Excel
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_v = wb['VIAJES']
-            target_v_row = None
-            for r in range(5, ws_v.max_row + 1):
-                if str(ws_v.cell(r, 1).value or '').strip() == viaje_id_clean:
-                    target_v_row = r
-                    break
-            if target_v_row:
-                existing_json = str(ws_v.cell(target_v_row, 18).value or '').strip()
-                adicionales_list = []
-                if existing_json and existing_json.startswith('['):
-                    try: adicionales_list = json.loads(existing_json)
-                    except Exception: pass
-                adicionales_list.append(new_adicional)
-                ws_v.cell(target_v_row, 18, json.dumps(adicionales_list, ensure_ascii=False))
-
-                tot_adicionales = sum(float(a.get('monto', 0)) for a in adicionales_list)
-                base_val = self._to_float(ws_v.cell(target_v_row, 20).value)
-                ws_v.cell(target_v_row, 20, max(base_val, tot_adicionales))
-
-                cur_obs = str(ws_v.cell(target_v_row, 23).value or '').strip()
-                if add_note not in cur_obs:
-                    ws_v.cell(target_v_row, 23, f"{cur_obs} | {add_note}".strip(' |'))
-
-                wb.save(self.excel_path)
-        except Exception as excel_err:
-            print(f"[add_adicional_viaje Excel mirror warning] {excel_err}")
-
-        return {"status": "success", "viaje_id": viaje_id_clean, "adicional": new_adicional}
+        return self._run_tx("add_adicional_viaje", _tx)
 
     def get_viaje_facturacion_summary(self, viaje_id):
-        """Returns complete financial & operational summary of a Viaje for billing (Base + Adicionales - Adelantos = Saldo) Supabase-First."""
-        import json
-        import re
-        viaje_id_clean = str(viaje_id).strip()
+        """Returns complete financial & operational summary of a Viaje (Base + Adicionales - Adelantos = Saldo) 100% from Supabase."""
+        viaje_id_clean = str(viaje_id or '').strip()
         v_data = None
         assoc_pdata = {}
         items_pdata = []
@@ -9309,149 +6329,91 @@ class DataManager:
         adicionales = []
         adelantos = []
 
-        # 1. Supabase First Lookup
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    # Viaje row
-                    v_row = conn.execute(text("SELECT * FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean}).fetchone()
-                    if v_row:
-                        vr = dict(v_row._mapping)
-                        v_data = {
-                            'id': viaje_id_clean,
-                            'fecha': str(vr.get('fecha_salida') or datetime.now().strftime('%Y-%m-%d')),
-                            'chofer': vr.get('chofer') or '-',
-                            'unidad': vr.get('unidad') or '-',
-                            'origen': vr.get('origen') or '',
-                            'destino': vr.get('destino') or '',
-                            'cliente': vr.get('cliente') or 'Cliente',
-                            'tipo_op': vr.get('actividad') or 'Viaje',
-                            'carga': vr.get('carga') or '',
-                            'remito': vr.get('nro_remito') or '',
-                            'cpe': vr.get('cpe') or '',
-                            'km_hs': str(vr.get('km_recorridos') or ''),
-                            'valor_servicio': float(vr.get('valor_servicio') or 0),
-                            'observaciones': vr.get('observaciones') or ''
-                        }
+        with self._read_conn() as conn:
+            v_row = conn.execute(text("SELECT * FROM viajes WHERE id_viaje = :vid"), {'vid': viaje_id_clean}).mappings().fetchone()
+            if not v_row:
+                return None
 
-                    # Associated Budget row
-                    p_row = conn.execute(text("""
-                        SELECT * FROM presupuestos 
-                        WHERE id_viaje_asociado = :vid
-                        ORDER BY id_presupuesto DESC LIMIT 1
-                    """), {'vid': viaje_id_clean}).fetchone()
-                    if not p_row and v_data and v_data.get('carga'):
-                        m = re.search(r'(PRE-\d+)', str(v_data.get('carga')))
-                        if m:
-                            p_row = conn.execute(text("SELECT * FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': m.group(1)}).fetchone()
+            raw_adic = v_row.get('adicionales_json')
+            if isinstance(raw_adic, list):
+                adicionales = raw_adic
+            elif isinstance(raw_adic, str) and raw_adic.strip().startswith('['):
+                try:
+                    adicionales = json.loads(raw_adic)
+                except Exception:
+                    adicionales = []
 
-                    if p_row:
-                        pr = dict(p_row._mapping)
-                        cuit = str(pr.get('cuit') or '')
-                        raw_items = str(pr.get('items_json') or '')
-                        if raw_items and raw_items.startswith('['):
-                            try: items_pdata = json.loads(raw_items)
-                            except Exception: pass
-                        assoc_pdata = {
-                            'id_presupuesto': pr.get('id_presupuesto'),
-                            'cliente': pr.get('cliente'),
-                            'cuit': cuit,
-                            'total_neto': float(pr.get('total') or 0),
-                            'iva_pct': float(pr.get('iva_pct') or 21.0),
-                            'detalle': pr.get('detalle_concepto')
-                        }
+            v_data = {
+                'id': viaje_id_clean,
+                'fecha': str(v_row.get('fecha_salida') or datetime.now().strftime('%Y-%m-%d')),
+                'chofer': v_row.get('chofer') or '-',
+                'unidad': v_row.get('unidad') or '-',
+                'origen': v_row.get('origen') or '',
+                'destino': v_row.get('destino') or '',
+                'cliente': v_row.get('cliente') or 'Cliente',
+                'tipo_op': v_row.get('actividad') or 'Viaje',
+                'carga': v_row.get('carga') or '',
+                'remito': v_row.get('nro_remito') or '',
+                'cpe': v_row.get('cpe') or '',
+                'km_hs': str(v_row.get('km_hs_texto') or v_row.get('km_recorridos') or ''),
+                'valor_servicio': float(v_row.get('valor_servicio') or 0),
+                'observaciones': v_row.get('observaciones') or ''
+            }
 
-                    # Advances / Adelantos from Supabase ingresos table
-                    adv_rows = conn.execute(text("""
-                        SELECT id_ingreso, fecha_emision, total, medio_cobro, observaciones
-                        FROM ingresos
-                        WHERE observaciones ILIKE :obs_pattern
-                          AND (tipo_comprobante ILIKE '%Adelanto%' OR tipo_comprobante ILIKE '%Seña%')
-                    """), {'obs_pattern': f'%{viaje_id_clean}%'}).fetchall()
-                    for adv in adv_rows:
-                        adv_d = dict(adv._mapping)
-                        adelantos.append({
-                            'id': adv_d.get('id_ingreso'),
-                            'fecha': str(adv_d.get('fecha_emision') or ''),
-                            'monto': float(adv_d.get('total') or 0),
-                            'medio_pago': adv_d.get('medio_cobro') or '',
-                            'observaciones': adv_d.get('observaciones') or ''
-                        })
-            except Exception as e:
-                print(f"[get_viaje_facturacion_summary Supabase error] {e}")
+            p_row = conn.execute(text("""
+                SELECT * FROM presupuestos
+                WHERE id_viaje_asociado = :vid
+                ORDER BY id_presupuesto DESC LIMIT 1
+            """), {'vid': viaje_id_clean}).mappings().fetchone()
+            if not p_row and v_data.get('carga'):
+                m = re.search(r'(PRE-\d+)', str(v_data.get('carga')))
+                if m:
+                    p_row = conn.execute(text("SELECT * FROM presupuestos WHERE id_presupuesto = :pid"), {'pid': m.group(1)}).mappings().fetchone()
 
-        # 2. Fallback to Excel if not found in Supabase
-        if not v_data:
-            try:
-                wb = self.load_wb(data_only=True)
-                ws_v = wb['VIAJES']
-                for r in range(5, ws_v.max_row + 1):
-                    if str(ws_v.cell(r, 1).value or '').strip() == viaje_id_clean:
-                        v_data = {
-                            'id': viaje_id_clean,
-                            'fecha': ws_v.cell(r, 2).value,
-                            'chofer': ws_v.cell(r, 4).value or '-',
-                            'unidad': ws_v.cell(r, 5).value or '-',
-                            'origen': ws_v.cell(r, 6).value or '',
-                            'destino': ws_v.cell(r, 7).value or '',
-                            'cliente': ws_v.cell(r, 8).value or 'Cliente',
-                            'tipo_op': ws_v.cell(r, 9).value or 'Viaje',
-                            'carga': ws_v.cell(r, 10).value or '',
-                            'remito': ws_v.cell(r, 11).value or '',
-                            'cpe': ws_v.cell(r, 12).value or '',
-                            'km_hs': ws_v.cell(r, 15).value or '',
-                            'adicionales_raw': ws_v.cell(r, 18).value,
-                            'adelantos_raw': ws_v.cell(r, 19).value,
-                            'valor_servicio': ws_v.cell(r, 20).value
-                        }
-                        break
+            if p_row:
+                cuit = str(p_row.get('cuit') or '')
+                raw_items = str(p_row.get('items_json') or '')
+                if raw_items and raw_items.startswith('['):
+                    try:
+                        items_pdata = json.loads(raw_items)
+                    except Exception:
+                        pass
+                assoc_pdata = {
+                    'id_presupuesto': p_row.get('id_presupuesto'),
+                    'cliente': p_row.get('cliente'),
+                    'cuit': cuit,
+                    'total_neto': float(p_row.get('total') or 0),
+                    'iva_pct': float(p_row.get('iva_pct')) if p_row.get('iva_pct') is not None else 21.0,
+                    'detalle': p_row.get('detalle_concepto')
+                }
 
-                if not v_data:
-                    return None
+            adv_rows = conn.execute(text("""
+                SELECT id_ingreso, fecha_emision, total, medio_cobro, observaciones
+                FROM ingresos
+                WHERE observaciones ILIKE :obs_pattern
+                  AND (tipo_comprobante ILIKE '%Adelanto%' OR tipo_comprobante ILIKE '%Seña%')
+            """), {'obs_pattern': f'%{viaje_id_clean}%'}).mappings().fetchall()
+            for adv in adv_rows:
+                adelantos.append({
+                    'id': adv.get('id_ingreso'),
+                    'fecha': str(adv.get('fecha_emision') or ''),
+                    'monto': float(adv.get('total') or 0),
+                    'medio_pago': adv.get('medio_cobro') or '',
+                    'observaciones': adv.get('observaciones') or ''
+                })
 
-                if v_data.get('adicionales_raw') and str(v_data['adicionales_raw']).startswith('['):
-                    try: adicionales = json.loads(v_data['adicionales_raw'])
-                    except Exception: pass
-
-                if not adelantos and v_data.get('adelantos_raw') and str(v_data['adelantos_raw']).startswith('['):
-                    try: adelantos = json.loads(v_data['adelantos_raw'])
-                    except Exception: pass
-
-                if not assoc_pdata and 'PRESUPUESTOS' in wb.sheetnames:
-                    ws_p = wb['PRESUPUESTOS']
-                    for rp in range(5, ws_p.max_row + 1):
-                        if str(ws_p.cell(rp, 12).value or '').strip() == viaje_id_clean:
-                            cuit = str(ws_p.cell(rp, 4).value or '')
-                            tot = self._to_float(ws_p.cell(rp, 7).value)
-                            iva_pct = self._to_float(ws_p.cell(rp, 8).value, 21)
-                            raw_items = str(ws_p.cell(rp, 14).value or ws_p.cell(rp, 12).value or '')
-                            if raw_items and raw_items.startswith('['):
-                                try: items_pdata = json.loads(raw_items)
-                                except Exception: pass
-                            assoc_pdata = {
-                                'id_presupuesto': ws_p.cell(rp, 1).value,
-                                'cliente': ws_p.cell(rp, 3).value,
-                                'cuit': cuit,
-                                'total_neto': tot,
-                                'iva_pct': iva_pct,
-                                'detalle': ws_p.cell(rp, 6).value
-                            }
-                            break
-            except Exception as e:
-                print(f"[get_viaje_facturacion_summary Excel fallback error] {e}")
-
-        if not v_data:
-            return None
-
-        # 3. Calculate Financial Summary
-        base_neto = assoc_pdata.get('total_neto') or self._to_float(v_data.get('valor_servicio'))
         tot_adicionales = sum(float(a.get('monto', 0)) for a in adicionales)
+        if assoc_pdata.get('total_neto') is not None and float(assoc_pdata.get('total_neto') or 0) > 0:
+            base_neto = float(assoc_pdata['total_neto'])
+        else:
+            # valor_servicio ya incluye los adicionales agregados en add_adicional_viaje
+            base_neto = max(0.0, self._to_float(v_data.get('valor_servicio')) - tot_adicionales)
+
         subtotal_neto = base_neto + tot_adicionales
         iva_pct = assoc_pdata.get('iva_pct', 21.0)
         iva_amt = subtotal_neto * (iva_pct / 100.0)
         total_con_iva = subtotal_neto + iva_amt
-        
+
         tot_adelantos = sum(float(ad.get('monto', 0)) for ad in adelantos)
         saldo_neto_facturar = max(0.0, total_con_iva - tot_adelantos)
 
@@ -9482,41 +6444,10 @@ class DataManager:
         }
 
     # CUENTAS CORRIENTES DE CLIENTES MODULE
-    def _ensure_cuentas_corrientes_sheet(self, wb):
-        if 'CUENTAS_CORRIENTES' not in wb.sheetnames:
-            ws = wb.create_sheet('CUENTAS_CORRIENTES')
-            ws.cell(1, 1, 'ECONCATIVO - LIBRO MAYOR DE CUENTAS CORRIENTES DE CLIENTES')
-            ws.cell(2, 1, 'Generado automáticamente por Antigravity Control System')
-            headers = [
-                'ID movimiento',
-                'Fecha',
-                'Fecha vencimiento',
-                'Cliente',
-                'CUIT',
-                'Tipo comprobante',
-                'Referencia ID',
-                'Concepto',
-                'Debe',
-                'Haber',
-                'Observaciones'
-            ]
-            for col_idx, h in enumerate(headers, 1):
-                ws.cell(4, col_idx, h)
-            return ws
-        return wb['CUENTAS_CORRIENTES']
-
     def get_cuenta_corriente_cliente(self, cliente_nombre, fecha_desde=None, fecha_hasta=None):
-        """Returns chronological statement of account (Libro Mayor) for a specific client (Supabase First)."""
-        wb = None
-        try:
-            wb = self.load_wb(data_only=True)
-        except Exception:
-            pass
-
+        """Returns chronological statement of account (Libro Mayor) for a specific client (100% Supabase)."""
+        from sqlalchemy import text
         _, raw_rows = self.get_sheet_data('CUENTAS_CORRIENTES')
-        if not raw_rows and wb:
-            ws_cc = self._ensure_cuentas_corrientes_sheet(wb)
-            _, raw_rows = self._read_sheet_rows(ws_cc)
 
         client_norm = str(cliente_nombre or '').strip().lower()
 
@@ -9541,13 +6472,19 @@ class DataManager:
 
         # Also pull billed trips and invoices from INGRESOS if not explicitly logged in CUENTAS_CORRIENTES
         _, ing_rows = self.get_sheet_data('INGRESOS')
-        if not ing_rows and wb and 'INGRESOS' in wb.sheetnames:
-            _, ing_rows = self._read_sheet_rows(wb['INGRESOS'])
 
         logged_refs = set(m['ref_id'] for m in all_movs if m.get('ref_id'))
+        explicit_sf_debe_by_ref = {}
+        for m in all_movs:
+            ref_m = str(m.get('ref_id') or '').strip()
+            tipo_m = str(m.get('tipo') or '').strip().lower()
+            if ref_m and 'aplicaci' in tipo_m and 'saldo a favor' in tipo_m and m.get('debe', 0) > 0:
+                explicit_sf_debe_by_ref[ref_m] = explicit_sf_debe_by_ref.get(ref_m, 0.0) + float(m['debe'])
+
+        sf_remaining_by_rec = {}
         for r in (ing_rows or []):
             tipo_comp = str(self._get_row_prop(r, ['Tipo comprobante', 'Tipo']) or '').strip()
-            
+
             # Skip 'Entrega CC' rows (which are cash inflows generated by CC payments)
             if tipo_comp == 'Entrega CC':
                 continue
@@ -9562,7 +6499,7 @@ class DataManager:
                     ref_cc = str(self._get_row_prop(r, ['ID acuerdo', 'Observaciones']) or '').strip()
                     nro_fact = self._get_row_prop(r, ['N° factura ARCA', 'Factura', 'nro_factura_arca'])
                     fact_label = f"Factura {nro_fact}" if nro_fact and nro_fact != ing_id else f"Factura {ing_id}"
-                    
+
                     m_tot = self._to_float(self._get_row_prop(r, ['Total', 'Importe total con IVA', 'Total con IVA', 'Importe total', 'Total con IVA ($)', 'Monto Total']))
                     if m_tot <= 0:
                         m_neto = self._to_float(self._get_row_prop(r, ['Neto', 'Importe neto', 'Neto gravado']))
@@ -9576,7 +6513,7 @@ class DataManager:
 
                     m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'Monto']))
                     is_adelanto = self._is_adelanto_entry(r)
-                    
+
                     # Invoice charge (DEBE) - ONLY if NOT an advance payment receipt!
                     if m_fact > 0 and not is_adelanto:
                         desc_fact = f"{fact_label} - {con}".strip(' -')
@@ -9594,40 +6531,40 @@ class DataManager:
                             'observaciones': ''
                         })
 
-                    # Payment credit (HABER) ONLY for direct cash/bank cobros (deducting Saldo a Favor applied)
-                    medio_str = str(self._get_row_prop(r, ['Medio cobro', 'Medio de cobro', 'Medio', 'Medio pago', 'Medio de Pago']) or '').strip()
+                    rec_id_row, has_batch_tag_row, medio_str = self._extract_recibo_ref(r)
                     medio_lower = medio_str.lower()
-                    
+
                     sf_amt = 0.0
                     if 'saldo a favor' in medio_lower or 'saldo' in medio_lower:
                         sf_match = re.search(r'Saldo a Favor C\/C:\s*\$?([\d\.,]+)', medio_str, re.IGNORECASE)
                         if sf_match:
-                            raw_sf = sf_match.group(1).strip()
-                            if ',' in raw_sf and '.' in raw_sf:
-                                if raw_sf.rfind('.') > raw_sf.rfind(','):
-                                    raw_sf = raw_sf.replace(',', '')
-                                else:
-                                    raw_sf = raw_sf.replace('.', '').replace(',', '.')
-                            elif ',' in raw_sf:
-                                raw_sf = raw_sf.replace(',', '.')
-                            try:
-                                sf_amt = float(raw_sf)
-                            except Exception:
-                                sf_amt = 0.0
+                            sf_amt = self._to_float(sf_match.group(1).strip())
 
-                    real_cash_cobro = max(0.0, m_cob - sf_amt)
+                    sf_deduct = 0.0
+                    if sf_amt > 0.0:
+                        if rec_id_row and explicit_sf_debe_by_ref.get(rec_id_row, 0.0) > 0.01:
+                            sf_deduct = 0.0
+                        elif rec_id_row and has_batch_tag_row:
+                            if rec_id_row not in sf_remaining_by_rec:
+                                sf_remaining_by_rec[rec_id_row] = sf_amt
+                            sf_deduct = min(m_cob, sf_remaining_by_rec[rec_id_row])
+                            sf_remaining_by_rec[rec_id_row] = max(0.0, round(sf_remaining_by_rec[rec_id_row] - sf_deduct, 2))
+                        else:
+                            sf_deduct = sf_amt
+
+                    real_cash_cobro = max(0.0, m_cob - sf_deduct)
 
                     if ('cobrado' in est_cobro or 'parcial' in est_cobro) and real_cash_cobro > 0 and not (ref_cc.startswith('CC-') or 'Cuentas Corrientes' in ref_cc):
                         f_cobro = self._get_row_prop(r, ['Fecha cobro / depósito', 'Fecha cobro']) or f_ing
-                        if sf_amt > 0:
+                        if sf_deduct > 0:
                             cash_part_str = re.sub(r'\s*\+\s*Saldo a Favor C\/C:\s*\$?[\d\.,]+', '', medio_str, flags=re.IGNORECASE).strip()
-                            sf_formatted = f"${sf_amt:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
+                            sf_formatted = f"${sf_deduct:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
                             pago_tipo = f"Pago Parcial / {cash_part_str}" if 'parcial' in est_cobro else f"Pago / {cash_part_str}"
                             pago_concepto = f"Cobro Parcial de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)"
                         else:
                             pago_tipo = f"Seña / Adelanto ({medio_str})" if is_adelanto else (f"Pago Parcial / {medio_str}" if 'parcial' in est_cobro else f"Pago / {medio_str}")
                             pago_concepto = f"Seña / Adelanto cobrado vía {medio_str}" if is_adelanto else (f"Cobro Parcial de {fact_label} vía {medio_str}" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {medio_str}")
-                        
+
                         all_movs.append({
                             'id': f"CC-PAGO-{ing_id}",
                             'fecha': f_cobro,
@@ -9648,7 +6585,7 @@ class DataManager:
         # Calculate initial balance (prior to fecha_desde) and period movements
         saldo_anterior = 0.0
         movimientos_periodo = []
-        
+
         for m in all_movs:
             f = str(m.get('fecha') or '')
             if fecha_desde and f < fecha_desde:
@@ -9677,42 +6614,24 @@ class DataManager:
         else:
             estado_saldo = "SALDO ACREEDOR"
 
-        # Resolve client CUIT/CUIL (Supabase First, then CLIENTES sheet, then movements, then INGRESOS)
+        # Resolve client CUIT/CUIL from Supabase
         client_cuit = None
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    res_c = conn.execute(text("""
-                        SELECT cuit_cuil FROM clientes 
-                        WHERE LOWER(TRIM(razon_social)) = :cname
-                        LIMIT 1
-                    """), {"cname": client_norm}).fetchone()
-                    if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
-                        client_cuit = str(res_c[0]).strip()
-                    else:
-                        res_c = conn.execute(text("""
-                            SELECT cuit_cuil FROM clientes 
-                            WHERE LOWER(TRIM(razon_social)) LIKE :cname
-                            LIMIT 1
-                        """), {"cname": f"%{client_norm}%"}).fetchone()
-                        if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
-                            client_cuit = str(res_c[0]).strip()
-            except Exception as e:
-                print(f"[get_cuenta_corriente_cliente] Warning fetching CUIT from Supabase: {e}")
-
-        if not client_cuit:
-            try:
-                _, c_rows = self.get_sheet_data('CLIENTES')
-                for cr in c_rows:
-                    cname = str(self._get_row_prop(cr, ['razon_social', 'Razon social / Nombre', 'Cliente', 'Nombre']) or '').strip().lower()
-                    if cname == client_norm or (cname and (client_norm in cname or cname in client_norm)):
-                        cval = self._get_row_prop(cr, ['cuit_cuil', 'CUIT/CUIL', 'CUIT', 'cuit'])
-                        if cval and str(cval).strip().lower() not in ['none', 'null', '-', '']:
-                            client_cuit = str(cval).strip()
-                            break
-            except Exception:
-                pass
+        with self._read_conn() as conn:
+            res_c = conn.execute(text("""
+                SELECT cuit_cuil FROM clientes
+                WHERE LOWER(TRIM(razon_social)) = :cname
+                LIMIT 1
+            """), {"cname": client_norm}).fetchone()
+            if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
+                client_cuit = str(res_c[0]).strip()
+            else:
+                res_c = conn.execute(text("""
+                    SELECT cuit_cuil FROM clientes
+                    WHERE LOWER(TRIM(razon_social)) LIKE :cname
+                    LIMIT 1
+                """), {"cname": f"%{client_norm}%"}).fetchone()
+                if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
+                    client_cuit = str(res_c[0]).strip()
 
         if not client_cuit:
             for m in all_movs:
@@ -9722,30 +6641,23 @@ class DataManager:
                     break
 
         if not client_cuit:
-            try:
-                _, ing_rows_all = self.get_sheet_data('INGRESOS')
-                for ir in ing_rows_all:
-                    ir_name = str(self._get_row_prop(ir, ['Cliente', 'Razon social / Nombre', 'Nombre']) or '').strip().lower()
-                    if ir_name == client_norm or (ir_name and (client_norm in ir_name or ir_name in client_norm)):
-                        cval = self._get_row_prop(ir, ['CUIT / CUIL', 'cuit_cuil', 'CUIT', 'cuit'])
-                        if cval and str(cval).strip().lower() not in ['none', 'null', '-', '']:
-                            client_cuit = str(cval).strip()
-                            break
-            except Exception:
-                pass
+            for ir in (ing_rows or []):
+                ir_name = str(self._get_row_prop(ir, ['Cliente', 'Razon social / Nombre', 'Nombre']) or '').strip().lower()
+                if ir_name == client_norm or (ir_name and (client_norm in ir_name or ir_name in client_norm)):
+                    cval = self._get_row_prop(ir, ['CUIT / CUIL', 'cuit_cuil', 'CUIT', 'cuit'])
+                    if cval and str(cval).strip().lower() not in ['none', 'null', '-', '']:
+                        client_cuit = str(cval).strip()
+                        break
 
         if not client_cuit:
-            try:
-                _, pres_rows = self.get_sheet_data('PRESUPUESTOS')
-                for pr in pres_rows:
-                    pr_name = str(self._get_row_prop(pr, ['Cliente', 'Razon social / Nombre']) or '').strip().lower()
-                    if pr_name == client_norm or (pr_name and (client_norm in pr_name or pr_name in client_norm)):
-                        cval = self._get_row_prop(pr, ['CUIT', 'cuit', 'CUIT / CUIL'])
-                        if cval and str(cval).strip().lower() not in ['none', 'null', '-', '']:
-                            client_cuit = str(cval).strip()
-                            break
-            except Exception:
-                pass
+            _, pres_rows = self.get_sheet_data('PRESUPUESTOS')
+            for pr in pres_rows:
+                pr_name = str(self._get_row_prop(pr, ['Cliente', 'Razon social / Nombre']) or '').strip().lower()
+                if pr_name == client_norm or (pr_name and (client_norm in pr_name or pr_name in client_norm)):
+                    cval = self._get_row_prop(pr, ['CUIT', 'cuit', 'CUIT / CUIL'])
+                    if cval and str(cval).strip().lower() not in ['none', 'null', '-', '']:
+                        client_cuit = str(cval).strip()
+                        break
 
         # Format CUIT as XX-XXXXXXXX-X if 11 digits
         clean_digits = re.sub(r'\D', '', client_cuit) if client_cuit else ''
@@ -9771,21 +6683,13 @@ class DataManager:
         }
 
     def get_unpaid_invoices_client(self, cliente_nombre):
-        """Returns list of pending/unpaid invoices for a client to allow direct payment imputation (Supabase First)."""
-        wb = None
-        try:
-            wb = self.load_wb(data_only=True)
-        except Exception:
-            pass
-        
+        """Returns list of pending/unpaid invoices for a client (100% Supabase)."""
         client_norm = str(cliente_nombre or '').strip().lower()
         _, ing_rows = self.get_sheet_data('INGRESOS')
-        if not ing_rows and wb and 'INGRESOS' in wb.sheetnames:
-            _, ing_rows = self._read_sheet_rows(wb['INGRESOS'])
-        
+
         unpaid = []
         for r in ing_rows:
-            c_name = self._get_row_prop(r, ['Cliente', 'Razó­n social / Nombre', 'Nombre'])
+            c_name = self._get_row_prop(r, ['Cliente', 'Razón social / Nombre', 'Razon social / Nombre', 'Nombre'])
             if str(c_name or '').strip().lower() == client_norm:
                 est = str(self._get_row_prop(r, ['Estado cobro', 'Estado']) or '').strip().upper()
                 tipo_comp = str(self._get_row_prop(r, ['Tipo comprobante', 'Tipo']) or '').strip()
@@ -9801,7 +6705,7 @@ class DataManager:
                     saldo = self._to_float(self._get_row_prop(r, ['Saldo']))
                     if saldo <= 0 and tot > 0:
                         saldo = max(0.0, tot - cob)
-                    
+
                     if tot > 0 and (est != 'COBRADO' or saldo > 0):
                         unpaid.append({
                             'id': ing_id,
@@ -9816,326 +6720,204 @@ class DataManager:
         return sorted(unpaid, key=lambda x: str(x.get('fecha') or ''))
 
     def add_pago_cuenta_corriente(self, payload):
-        """Registers a payment or credit note in Cuenta Corriente, inserts cheque if applicable, and imputes to target invoice in Supabase and Excel."""
+        """Registers a payment or credit note in Cuenta Corriente atomically in Supabase."""
+        from sqlalchemy import text
         cliente = payload.get('cliente')
         if not cliente:
             return {"status": "error", "message": "Cliente es requerido."}
 
         metodo_raw = str(payload.get('metodo') or '').lower().strip()
-        fecha = payload.get('fecha') or datetime.now().strftime('%Y-%m-%d')
-        vencimiento = payload.get('vencimiento') or fecha
+        fecha = sanitize_date_str(payload.get('fecha') or datetime.now().strftime('%Y-%m-%d'))
+        vencimiento = sanitize_date_str(payload.get('vencimiento') or fecha)
         monto = self._to_float(payload.get('monto'))
         concepto = payload.get('concepto') or f"Entrega a cuenta ({metodo_raw.capitalize()})"
         cuit = payload.get('cuit', '')
         imputar_id = payload.get('imputar_a_ingreso_id') or payload.get('ingreso_id') or ''
         obs = payload.get('observaciones', '')
 
-        # Auto-lookup CUIT from master lists if omitted
         if not cuit:
-            try:
-                masters = self.get_master_lists()
-                cli_info = masters.get('clientes_dict', {}).get(cliente, {})
-                cuit = cli_info.get('cuit', '')
-            except Exception:
-                cuit = ''
+            masters = self.get_master_lists()
+            cli_info = masters.get('clientes_dict', {}).get(cliente, {})
+            cuit = cli_info.get('cuit', '')
 
-        tipo_lbl = f"Entrega / {metodo_raw.replace('_', ' ').title()}"
-        ref_id = ""
         is_cheque = any(k in metodo_raw for k in ['cheque', 'echeq', 'e_cheq', 'e-cheq', 'chq'])
-        chq_id = None
         tipo_chq = 'E-Cheq' if ('echeq' in metodo_raw or 'e_cheq' in metodo_raw or 'e-cheq' in metodo_raw) else 'Cheque Físico'
         banco = payload.get('banco') or 'A completar'
-        nro_chq = payload.get('nro_cheque') or payload.get('nro_chq') or ''
+        nro_chq = str(payload.get('nro_cheque') or payload.get('nro_chq') or '').strip()
 
-        # 1. Supabase Master Execution
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                cc_id = self.supabase_service.get_next_id('cuentas_corrientes', 'CC', 'id_movimiento')
-                new_ing_id = self.supabase_service.get_next_id('ingresos', 'ING', 'id_ingreso')
+        medio_clean = metodo_raw.replace('_', ' ').title()
+        cuenta_tesoreria = payload.get('cuenta_tesoreria') or payload.get('cuenta_destino') or ''
+        if cuenta_tesoreria:
+            medio_clean = f"{medio_clean} - {cuenta_tesoreria}" if cuenta_tesoreria.lower() not in medio_clean.lower() else cuenta_tesoreria
 
-                with self.supabase_service.engine.begin() as conn:
-                    if is_cheque:
-                        # Check duplicate
-                        if nro_chq and banco:
-                            dup = conn.execute(text("SELECT id_cheque FROM cheques WHERE nro_cheque = :nro AND LOWER(banco) = LOWER(:banco)"), {
-                                'nro': str(nro_chq).strip(),
-                                'banco': str(banco).strip()
-                            }).fetchone()
-                            if dup:
-                                return {"status": "error", "message": f"El cheque N° {nro_chq} ({banco}) ya se encuentra registrado en el sistema."}
+        def _tx(conn):
+            cc_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
+            new_ing_id = self._db().next_id_in_tx(conn, 'ingresos', 'ING', 'id_ingreso')
 
-                        chq_id = self.supabase_service.get_next_id('cheques', 'CHQ', 'id_cheque')
-                        ref_id = chq_id
-                        tipo_lbl = f"Entrega {tipo_chq} ({nro_chq or chq_id})"
+            tipo_lbl = f"Entrega / {metodo_raw.replace('_', ' ').title()}"
+            ref_id = ""
+            if is_cheque:
+                if nro_chq and banco:
+                    dup = conn.execute(
+                        text("SELECT id_cheque FROM cheques WHERE nro_cheque = :nro AND LOWER(banco) = LOWER(:banco)"),
+                        {'nro': nro_chq, 'banco': str(banco).strip()}
+                    ).fetchone()
+                    if dup:
+                        return {"status": "error", "message": f"El cheque N° {nro_chq} ({banco}) ya se encuentra registrado en el sistema."}
 
-                        conn.execute(text("""
-                            INSERT INTO cheques (
-                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor, banco,
-                                nro_cheque, fecha_cobro, endosado_tenedor, estado, id_ingreso_origen, observaciones, created_at, updated_at
-                            ) VALUES (
-                                :cid, CAST(:fecha AS date), :tipo_chq, :monto, :cliente, :cuit, :banco,
-                                :nro_chq, CAST(:vencimiento AS date), 'ECONCATIVO S.A.S.', 'Disponible', :cc_id, :obs_chq, NOW(), NOW()
-                            )
-                        """), {
-                            'cid': chq_id,
-                            'fecha': fecha,
-                            'tipo_chq': tipo_chq,
-                            'monto': monto,
-                            'cliente': cliente,
-                            'cuit': cuit,
-                            'banco': banco,
-                            'nro_chq': nro_chq,
-                            'vencimiento': vencimiento,
-                            'cc_id': cc_id,
-                            'obs_chq': f"Ingresado como entrega a cuenta de {cliente}. {obs}".strip()
-                        })
-
-                    # Insert Cuentas Corrientes
-                    conn.execute(text("""
-                        INSERT INTO cuentas_corrientes (
-                            id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
-                            tipo_comprobante, referencia_id, concepto, debe, haber, observaciones, created_at
-                        ) VALUES (
-                            :cc_id, CAST(:fecha AS date), CAST(:vencimiento AS date), :cliente, :cuit,
-                            :tipo_lbl, :ref_id, :concepto, 0.0, :monto, :obs, NOW()
-                        )
-                    """), {
-                        'cc_id': cc_id,
-                        'fecha': fecha,
-                        'vencimiento': vencimiento,
-                        'cliente': cliente,
-                        'cuit': cuit,
-                        'tipo_lbl': tipo_lbl,
-                        'ref_id': ref_id,
-                        'concepto': concepto,
-                        'monto': monto,
-                        'obs': obs
-                    })
-
-                    # Insert Ingreso
-                    medio_clean = metodo_raw.replace('_', ' ').title()
-                    cuenta_tesoreria = payload.get('cuenta_tesoreria') or payload.get('cuenta_destino') or ''
-                    if cuenta_tesoreria:
-                        medio_clean = f"{medio_clean} - {cuenta_tesoreria}" if cuenta_tesoreria.lower() not in medio_clean.lower() else cuenta_tesoreria
-
-                    conn.execute(text("""
-                        INSERT INTO ingresos (
-                            id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca, cliente, cuit_cuil,
-                            actividad, neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
-                            fecha_cobro, medio_cobro, saldo, id_acuerdo, observaciones, created_at, updated_at
-                        ) VALUES (
-                            :iid, CAST(:fecha AS date), 'Entrega CC', :cc_id, :cliente, :cuit,
-                            :concepto, :monto, 0, 0, :monto, 'COBRADO', :monto,
-                            CAST(:fecha AS date), :medio_clean, 0, :cc_id, :obs_ing, NOW(), NOW()
-                        )
-                    """), {
-                        'iid': new_ing_id,
-                        'fecha': fecha,
-                        'cc_id': cc_id,
-                        'cliente': cliente,
-                        'cuit': cuit,
-                        'concepto': concepto,
-                        'monto': monto,
-                        'medio_clean': medio_clean,
-                        'obs_ing': f"Entrega a cuenta Cuentas Corrientes ({cc_id}). {obs}".strip()
-                    })
-
-                    # Handle invoice imputation in Supabase
-                    if imputar_id:
-                        if imputar_id == 'auto_fifo':
-                            unpaid_rows = conn.execute(text("""
-                                SELECT id_ingreso, total, importe_cobrado FROM ingresos 
-                                WHERE LOWER(cliente) = LOWER(:cli) AND (estado_cobro != 'COBRADO' OR estado_cobro IS NULL)
-                                ORDER BY fecha_emision ASC, id_ingreso ASC
-                            """), {'cli': cliente}).fetchall()
-                            rem_monto = monto
-                            for u_row in unpaid_rows:
-                                if rem_monto <= 0: break
-                                u_id = str(u_row[0])
-                                tot_val = float(u_row[1] or 0.0)
-                                prev_cob_val = float(u_row[2] or 0.0)
-                                pend_val = max(0.0, tot_val - prev_cob_val)
-                                apply_amt = min(rem_monto, pend_val if pend_val > 0 else tot_val)
-                                new_cob = prev_cob_val + apply_amt
-                                new_saldo = max(0.0, tot_val - new_cob)
-                                new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
-                                conn.execute(text("""
-                                    UPDATE ingresos SET
-                                        importe_cobrado = :cob,
-                                        fecha_cobro = CAST(:fecha AS date),
-                                        medio_cobro = :medio,
-                                        saldo = :saldo,
-                                        estado_cobro = :st,
-                                        id_acuerdo = :cc_id,
-                                        updated_at = NOW()
-                                    WHERE id_ingreso = :iid
-                                """), {
-                                    'cob': new_cob,
-                                    'fecha': fecha,
-                                    'medio': medio_clean,
-                                    'saldo': new_saldo,
-                                    'st': new_st,
-                                    'cc_id': cc_id,
-                                    'iid': u_id
-                                })
-                                rem_monto -= apply_amt
-                        else:
-                            inv_row = conn.execute(text("SELECT total, importe_cobrado FROM ingresos WHERE id_ingreso = :iid"), {'iid': imputar_id}).fetchone()
-                            if inv_row:
-                                tot_val = float(inv_row[0] or 0.0)
-                                prev_cob_val = float(inv_row[1] or 0.0)
-                                new_cob = prev_cob_val + monto
-                                new_saldo = max(0.0, tot_val - new_cob)
-                                new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
-                                conn.execute(text("""
-                                    UPDATE ingresos SET
-                                        importe_cobrado = :cob,
-                                        fecha_cobro = CAST(:fecha AS date),
-                                        medio_cobro = :medio,
-                                        saldo = :saldo,
-                                        estado_cobro = :st,
-                                        id_acuerdo = :cc_id,
-                                        updated_at = NOW()
-                                    WHERE id_ingreso = :iid
-                                """), {
-                                    'cob': new_cob,
-                                    'fecha': fecha,
-                                    'medio': medio_clean,
-                                    'saldo': new_saldo,
-                                    'st': new_st,
-                                    'cc_id': cc_id,
-                                    'iid': imputar_id
-                                })
-            except Exception as e:
-                print(f"[add_pago_cuenta_corriente Supabase Error] {e}")
-                cc_id = f"CC-{datetime.now().strftime('%y%m%d%H%M%S')}"
-        else:
-            cc_id = None
-
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_cc = self._ensure_cuentas_corrientes_sheet(wb)
-            if not cc_id:
-                cc_id = self._get_next_entity_id(ws_cc, 'CC')
-
-            if is_cheque and not ref_id:
-                ws_chq = self._ensure_cheques_sheet(wb)
-                if not chq_id:
-                    chq_id = self._get_next_cheque_id(ws_chq)
+                chq_id = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
                 ref_id = chq_id
                 tipo_lbl = f"Entrega {tipo_chq} ({nro_chq or chq_id})"
-                ws_chq.append([
-                    chq_id, fecha, tipo_chq, monto, cliente, cuit,
-                    banco, nro_chq, vencimiento, 'ECONCATIVO S.A.S.', 'Disponible',
-                    '', '', '', cc_id, f"Ingresado como entrega a cuenta de {cliente}. {obs}".strip()
-                ])
 
-            ws_cc.append([
-                cc_id, fecha, vencimiento, cliente, cuit,
-                tipo_lbl, ref_id, concepto, 0.0, monto, obs
-            ])
+                conn.execute(text("""
+                    INSERT INTO cheques (
+                        id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor, banco,
+                        nro_cheque, fecha_cobro, endosado_tenedor, estado, id_ingreso_origen, observaciones, created_at, updated_at
+                    ) VALUES (
+                        :cid, CAST(:fecha AS date), :tipo_chq, :monto, :cliente, :cuit, :banco,
+                        :nro_chq, CAST(:vencimiento AS date), 'ECONCATIVO S.A.S.', 'Disponible', :cc_id, :obs_chq, NOW(), NOW()
+                    )
+                """), {
+                    'cid': chq_id,
+                    'fecha': fecha,
+                    'tipo_chq': tipo_chq,
+                    'monto': monto,
+                    'cliente': cliente,
+                    'cuit': cuit or None,
+                    'banco': banco,
+                    'nro_chq': nro_chq,
+                    'vencimiento': vencimiento,
+                    'cc_id': cc_id,
+                    'obs_chq': f"Ingresado como entrega a cuenta de {cliente}. {obs}".strip()
+                })
 
-            if 'INGRESOS' in wb.sheetnames:
-                ws_i = wb['INGRESOS']
-                next_ing_row = ws_i.max_row + 1
-                new_ing_id = f"ING-{next_ing_row - 4:06d}"
-                medio_clean = metodo_raw.replace('_', ' ').title()
-                cuenta_tesoreria = payload.get('cuenta_tesoreria') or payload.get('cuenta_destino') or ''
-                if cuenta_tesoreria:
-                    medio_clean = f"{medio_clean} - {cuenta_tesoreria}" if cuenta_tesoreria.lower() not in medio_clean.lower() else cuenta_tesoreria
+            conn.execute(text("""
+                INSERT INTO cuentas_corrientes (
+                    id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
+                    tipo_comprobante, referencia_id, concepto, debe, haber, observaciones, created_at
+                ) VALUES (
+                    :cc_id, CAST(:fecha AS date), CAST(:vencimiento AS date), :cliente, :cuit,
+                    :tipo_lbl, :ref_id, :concepto, 0.0, :monto, :obs, NOW()
+                )
+            """), {
+                'cc_id': cc_id,
+                'fecha': fecha,
+                'vencimiento': vencimiento,
+                'cliente': cliente,
+                'cuit': cuit or None,
+                'tipo_lbl': tipo_lbl,
+                'ref_id': ref_id,
+                'concepto': concepto,
+                'monto': monto,
+                'obs': obs
+            })
 
-                row_ing = {
-                    1: new_ing_id, 2: fecha, 3: 'Entrega CC', 4: '', 5: cc_id,
-                    6: cliente, 7: cuit, 8: concepto, 9: '', 10: '', 11: 0, 12: 0,
-                    13: monto, 14: 0, 15: 0, 16: monto, 17: 'COBRADO', 18: monto,
-                    19: fecha, 20: medio_clean, 21: 0, 22: cc_id,
-                    28: f"Entrega a cuenta Cuentas Corrientes ({cc_id}). {obs}".strip()
-                }
-                for col_idx, val in row_ing.items():
-                    ws_i.cell(next_ing_row, col_idx, val)
+            conn.execute(text("""
+                INSERT INTO ingresos (
+                    id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca, cliente, cuit_cuil,
+                    actividad, neto, iva_pct, iva, total, estado_cobro, importe_cobrado,
+                    fecha_cobro, medio_cobro, saldo, id_acuerdo, observaciones, created_at, updated_at
+                ) VALUES (
+                    :iid, CAST(:fecha AS date), 'Entrega CC', :cc_id, :cliente, :cuit,
+                    :concepto, :monto, 0, 0, :monto, 'COBRADO', :monto,
+                    CAST(:fecha AS date), :medio_clean, 0, :cc_id, :obs_ing, NOW(), NOW()
+                )
+            """), {
+                'iid': new_ing_id,
+                'fecha': fecha,
+                'cc_id': cc_id,
+                'cliente': cliente,
+                'cuit': cuit or None,
+                'concepto': concepto,
+                'monto': monto,
+                'medio_clean': medio_clean,
+                'obs_ing': f"Entrega a cuenta Cuentas Corrientes ({cc_id}). {obs}".strip()
+            })
 
-                if imputar_id:
-                    if imputar_id == 'auto_fifo':
-                        unpaid = self.get_unpaid_invoices_client(cliente)
-                        rem_monto = monto
-                        for inv in unpaid:
-                            if rem_monto <= 0: break
-                            target_id = inv['id']
-                            for r_idx in range(5, ws_i.max_row + 1):
-                                if str(ws_i.cell(r_idx, 1).value or '').strip() == str(target_id).strip():
-                                    tot = self._to_float(ws_i.cell(r_idx, 16).value)
-                                    prev_cob = self._to_float(ws_i.cell(r_idx, 18).value)
-                                    pend = max(0.0, tot - prev_cob)
-                                    apply_amt = min(rem_monto, pend if pend > 0 else tot)
-                                    new_cob = prev_cob + apply_amt
-                                    new_saldo = max(0.0, tot - new_cob)
-                                    ws_i.cell(r_idx, 18, new_cob)
-                                    ws_i.cell(r_idx, 19, fecha)
-                                    ws_i.cell(r_idx, 20, medio_clean)
-                                    ws_i.cell(r_idx, 21, new_saldo)
-                                    ws_i.cell(r_idx, 22, cc_id)
-                                    ws_i.cell(r_idx, 17, 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL')
-                                    rem_monto -= apply_amt
-                                    break
-                    else:
-                        for r_idx in range(5, ws_i.max_row + 1):
-                            if str(ws_i.cell(r_idx, 1).value or '').strip() == str(imputar_id).strip():
-                                tot = self._to_float(ws_i.cell(r_idx, 16).value)
-                                prev_cob = self._to_float(ws_i.cell(r_idx, 18).value)
-                                new_cob = prev_cob + monto
-                                new_saldo = max(0.0, tot - new_cob)
-                                ws_i.cell(r_idx, 18, new_cob)
-                                ws_i.cell(r_idx, 19, fecha)
-                                ws_i.cell(r_idx, 20, medio_clean)
-                                ws_i.cell(r_idx, 21, new_saldo)
-                                ws_i.cell(r_idx, 22, cc_id)
-                                ws_i.cell(r_idx, 17, 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL')
-                                break
+            if imputar_id:
+                if imputar_id == 'auto_fifo':
+                    unpaid_rows = conn.execute(text("""
+                        SELECT id_ingreso, total, importe_cobrado FROM ingresos
+                        WHERE LOWER(cliente) = LOWER(:cli)
+                          AND COALESCE(tipo_comprobante, '') <> 'Entrega CC'
+                          AND (estado_cobro != 'COBRADO' OR estado_cobro IS NULL)
+                        ORDER BY fecha_emision ASC, id_ingreso ASC
+                    """), {'cli': cliente}).fetchall()
+                    rem_monto = monto
+                    for u_row in unpaid_rows:
+                        if rem_monto <= 0:
+                            break
+                        u_id = str(u_row[0])
+                        tot_val = float(u_row[1] or 0.0)
+                        prev_cob_val = float(u_row[2] or 0.0)
+                        pend_val = max(0.0, tot_val - prev_cob_val)
+                        apply_amt = min(rem_monto, pend_val if pend_val > 0 else tot_val)
+                        new_cob = prev_cob_val + apply_amt
+                        new_saldo = max(0.0, tot_val - new_cob)
+                        new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
+                        conn.execute(text("""
+                            UPDATE ingresos SET
+                                importe_cobrado = :cob,
+                                fecha_cobro = CAST(:fecha AS date),
+                                medio_cobro = :medio,
+                                saldo = :saldo,
+                                estado_cobro = :st,
+                                id_acuerdo = :cc_id,
+                                updated_at = NOW()
+                            WHERE id_ingreso = :iid
+                        """), {
+                            'cob': new_cob,
+                            'fecha': fecha,
+                            'medio': medio_clean,
+                            'saldo': new_saldo,
+                            'st': new_st,
+                            'cc_id': cc_id,
+                            'iid': u_id
+                        })
+                        rem_monto -= apply_amt
+                else:
+                    inv_row = conn.execute(
+                        text("SELECT total, importe_cobrado FROM ingresos WHERE id_ingreso = :iid"),
+                        {'iid': imputar_id}
+                    ).fetchone()
+                    if inv_row:
+                        tot_val = float(inv_row[0] or 0.0)
+                        prev_cob_val = float(inv_row[1] or 0.0)
+                        new_cob = prev_cob_val + monto
+                        new_saldo = max(0.0, tot_val - new_cob)
+                        new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
+                        conn.execute(text("""
+                            UPDATE ingresos SET
+                                importe_cobrado = :cob,
+                                fecha_cobro = CAST(:fecha AS date),
+                                medio_cobro = :medio,
+                                saldo = :saldo,
+                                estado_cobro = :st,
+                                id_acuerdo = :cc_id,
+                                updated_at = NOW()
+                            WHERE id_ingreso = :iid
+                        """), {
+                            'cob': new_cob,
+                            'fecha': fecha,
+                            'medio': medio_clean,
+                            'saldo': new_saldo,
+                            'st': new_st,
+                            'cc_id': cc_id,
+                            'iid': imputar_id
+                        })
 
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[add_pago_cuenta_corriente Excel Warning] {e}")
+            return {
+                'status': 'success',
+                'cc_id': cc_id,
+                'ref_id': ref_id,
+                'cliente': cliente,
+                'monto': monto,
+                'fecha': fecha
+            }
 
-        return {
-            'status': 'success',
-            'cc_id': cc_id,
-            'ref_id': ref_id,
-            'cliente': cliente,
-            'monto': monto,
-            'fecha': fecha
-        }
+        return self._run_tx('add_pago_cuenta_corriente', _tx)
 
     # TESORERIA & CONCILIACION BANCARIA / CAJA MODULE
-    def _ensure_tesoreria_sheets(self, wb):
-        if 'TESORERIA' not in wb.sheetnames:
-            ws_t = wb.create_sheet('TESORERIA')
-            ws_t.cell(1, 1, 'ECONCATIVO - CATÁLOGO DE CUENTAS Y SALDOS DE TESORERÍA')
-            ws_t.cell(2, 1, 'Generado automáticamente por Antigravity Control System')
-            headers_t = ['ID cuenta', 'Nombre cuenta', 'Tipo', 'N° Cuenta / CBU / Alias', 'Saldo inicial', 'Saldo real cotejado', 'Fecha ultimo cotejo', 'Observaciones']
-            for col_idx, h in enumerate(headers_t, 1):
-                ws_t.cell(4, col_idx, h)
-            
-            default_accounts = [
-                ['CTA-001', 'Caja Chica Efectivo', 'Efectivo', 'Efectivo en Caja', 0.0, 0.0, '', 'Caja Chica para Gastos Minoristas'],
-                ['CTA-002', 'Banco Galicia Cta Cte', 'Banco', 'CBU Galicia Cta Cte 001', 0.0, 0.0, '', 'Cuenta Corriente Bancaria Principal'],
-                ['CTA-003', 'Banco Macro Cta Cte', 'Banco', 'CBU Macro Cta Cte 002', 0.0, 0.0, '', 'Cuenta Corriente Secundaria'],
-                ['CTA-004', 'Mercado Pago / Billetera Digital', 'Billetera', 'Alias Mercado Pago', 0.0, 0.0, '', 'Billetera Digital y Cobros Virtuales'],
-                ['CTA-005', 'Cartera de Cheques', 'Cheques', 'Valores Físicos y E-Cheqs', 0.0, 0.0, '', 'Sincronizado automáticamente con Cartera Cheques']
-            ]
-            for r_idx, acc in enumerate(default_accounts, 5):
-                for c_idx, val in enumerate(acc, 1):
-                    ws_t.cell(r_idx, c_idx, val)
-
-        if 'MOVIMIENTOS_TESORERIA' not in wb.sheetnames:
-            ws_m = wb.create_sheet('MOVIMIENTOS_TESORERIA')
-            ws_m.cell(1, 1, 'ECONCATIVO - REGISTRO DE MOVIMIENTOS Y TRANSFERENCIAS INTERNAS DE TESORERÍA')
-            ws_m.cell(2, 1, 'Generado automáticamente por Antigravity Control System')
-            headers_m = ['ID movimiento', 'Fecha', 'Cuenta origen', 'Cuenta destino', 'Monto', 'Concepto', 'Observaciones']
-            for col_idx, h in enumerate(headers_m, 1):
-                ws_m.cell(4, col_idx, h)
 
     def _extract_income_for_account(self, ing, acc, accounts):
         """Extracts the amount of an income entry attributed to a given treasury account, handling combined payment method breakdowns."""
@@ -10164,8 +6946,8 @@ class DataManager:
             part_l = part_str.lower()
             target_l = target_acc.lower().strip()
             
-            # Protección de Tesorería: Retenciones impositivas y saldos a favor NUNCA suman a cuentas bancarias o cajas
-            if any(k in lbl_l or k in part_l for k in ['retenci', 'retencion', 'retención', 'saldo a favor', 'credito fiscal', 'descuento', 'ganancias', 'iibb', 'suss']):
+            # Protección de Tesorería: Retenciones impositivas, excedentes y saldos a favor NUNCA suman a cuentas bancarias o cajas
+            if any(k in lbl_l or k in part_l for k in ['retenci', 'retencion', 'retención', 'saldo a favor', 'excedente', 'credito fiscal', 'descuento', 'ganancias', 'iibb', 'suss']):
                 return False
 
             # Los cheques físicos y e-cheqs NUNCA suman a Efectivo ni a Bancos (se gestionan en Cartera de Cheques)
@@ -10248,48 +7030,20 @@ class DataManager:
 
             return False
 
-        if '|' in med_orig:
-            parts = [p.strip() for p in med_orig.split('|')]
-            matched_amount = 0.0
-            for part in parts:
-                match = re.search(r'^(.*?):\s*\$?([\d\.,]+)(?:\s*-\s*(.*))?$', part)
-                if match:
-                    label = match.group(1).strip()
-                    amt_str = match.group(2).strip()
-                    target_acc = (match.group(3) or '').strip()
-                    item_amt = self._to_float(amt_str)
-                    if matches_acc(label, part, target_acc):
-                        matched_amount += item_amt
-                else:
-                    target_acc = ''
-                    if ' - ' in part:
-                        p_parts = part.split(' - ')
-                        label = p_parts[0].strip()
-                        target_acc = p_parts[1].strip()
+        matched_amount = 0.0
+        chained_parts = self._split_chained_medio_parts(med_orig)
+        for ch_part in chained_parts:
+            fallback_amt = m_total if len(chained_parts) == 1 else 0.0
+            segs = self._parse_medio_segments(ch_part, fallback_total=fallback_amt)
+            for seg in segs:
+                if seg['is_excedente'] or seg['is_saldo_favor'] or seg['is_retencion'] or seg['is_cheque']:
+                    continue
+                if matches_acc(seg['label'], seg['raw'], seg['account']):
+                    if seg['has_explicit_amount']:
+                        matched_amount += seg['amount']
                     else:
-                        label = part
-                    if matches_acc(label, part, target_acc):
-                        matched_amount += m_total
-            return matched_amount
-        else:
-            match = re.search(r'^(.*?):\s*\$?([\d\.,]+)(?:\s*-\s*(.*))?$', med_orig)
-            if match:
-                label = match.group(1).strip()
-                target_acc = (match.group(3) or '').strip()
-                if matches_acc(label, med_orig, target_acc):
-                    return m_total
-                return 0.0
-            else:
-                target_acc = ''
-                if ' - ' in med_orig:
-                    p_parts = med_orig.split(' - ')
-                    label = p_parts[0].strip()
-                    target_acc = p_parts[1].strip()
-                else:
-                    label = med_orig
-                if matches_acc(label, med_orig, target_acc):
-                    return m_total
-                return 0.0
+                        matched_amount += (seg['amount'] if seg['amount'] > 0 else m_total)
+        return matched_amount
 
     
 
@@ -10356,8 +7110,8 @@ class DataManager:
         return True, 0.0, cuenta_clean, None
 
     def get_tesoreria_summary(self):
-        """Calculates real-time financial balances and reconciliation state for all company treasury accounts."""
-        # 1. Accounts (Supabase First)
+        """Calculates real-time financial balances and reconciliation state exclusively from Supabase."""
+        from sqlalchemy import text
         accounts = []
         _, tes_rows = self.get_sheet_data('TESORERIA')
         for r_idx, r in enumerate(tes_rows, 5):
@@ -10375,41 +7129,16 @@ class DataManager:
                     'row_idx': r_idx
                 })
 
-        if not accounts:
-            try:
-                wb = self.load_wb(data_only=True)
-                self._ensure_tesoreria_sheets(wb)
-                ws_t = wb['TESORERIA']
-                for r in range(5, ws_t.max_row + 1):
-                    cid = str(ws_t.cell(r, 1).value or '').strip()
-                    if cid.startswith('CTA-'):
-                        accounts.append({
-                            'id': cid,
-                            'nombre': str(ws_t.cell(r, 2).value or ''),
-                            'tipo': str(ws_t.cell(r, 3).value or 'Banco'),
-                            'cbu': str(ws_t.cell(r, 4).value or ''),
-                            'saldo_inicial': self._to_float(ws_t.cell(r, 5).value),
-                            'saldo_real': self._to_float(ws_t.cell(r, 6).value),
-                            'fecha_cotejo': str(ws_t.cell(r, 7).value or '-'),
-                            'observaciones': str(ws_t.cell(r, 8).value or ''),
-                            'row_idx': r
-                        })
-            except Exception:
-                pass
+        # Load Cheques early so receipt-level grouping can use them if needed for verifiable conflict resolution
+        _, chq_data = self.get_sheet_data('CHEQUES')
 
-        # Calculate Income by Account / Method
-        ingresos_raw = []
+        # Calculate Income by Account / Method (grouped by REC-... so Cobranza Múltiple is counted once per receipt)
         _, ing_data = self.get_sheet_data('INGRESOS')
-        for r in ing_data:
-            iid = str(self._get_row_prop(r, ['ID ingreso', 'ID']) or '').strip()
-            if iid.startswith('ING-'):
-                st = str(self._get_row_prop(r, ['Estado cobro', 'Estado']) or '').upper()
-                monto_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado']))
-                if monto_cob <= 0 and 'COBRADO' in st:
-                    monto_cob = self._to_float(self._get_row_prop(r, ['Total', 'Importe total']))
-                medio = str(self._get_row_prop(r, ['Medio cobro', 'Tipo comprobante']) or '').strip()
-                cliente = str(self._get_row_prop(r, ['Cliente', 'Nombre']) or '')
-                ingresos_raw.append({'monto': monto_cob, 'medio': medio, 'cliente': cliente, 'estado': st})
+        ing_valid_rows = [
+            r for r in (ing_data or [])
+            if str(self._get_row_prop(r, ['ID ingreso', 'ID']) or '').strip().startswith('ING-')
+        ]
+        ingresos_raw, tes_ambiguous = self._group_ingresos_by_recibo(ing_valid_rows, chq_rows=chq_data)
 
         # Calculate Expenses by Account / Method
         egresos_raw = []
@@ -10426,7 +7155,6 @@ class DataManager:
                 egresos_raw.append({'monto': monto_pag, 'medio': medio, 'proveedor': prov, 'categoria': cat})
 
         # Calculate Debited Own Checks (Cheques Propios Debitados)
-        _, chq_data = self.get_sheet_data('CHEQUES')
         for r in chq_data:
             cid = str(self._get_row_prop(r, ['ID cheque', 'ID']) or '').strip()
             st = str(self._get_row_prop(r, ['Estado']) or '').strip()
@@ -10442,90 +7170,40 @@ class DataManager:
                     'categoria': 'Cheque Propio Debitado'
                 })
 
-        # Calculate Internal Transfers (Supabase First)
+        # Calculate Internal Transfers & Third-Party Check Portfolio Totals from Supabase
         transfers_raw = []
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    tr_rows = conn.execute(text("SELECT id_movimiento, fecha, cuenta_origen, cuenta_destino, monto, concepto FROM tesoreria_movimientos WHERE id_movimiento LIKE 'TRF-%'")).fetchall()
-                    for tr in tr_rows:
-                        trm = dict(tr._mapping)
-                        transfers_raw.append({
-                            'id': trm.get('id_movimiento'),
-                            'fecha': str(trm.get('fecha') or ''),
-                            'origen': str(trm.get('cuenta_origen') or ''),
-                            'destino': str(trm.get('cuenta_destino') or ''),
-                            'monto': self._to_float(trm.get('monto')),
-                            'concepto': str(trm.get('concepto') or '')
-                        })
-            except Exception as e:
-                print(f"[get_tesoreria_summary transfers Supabase error] {e}")
-
-        if not transfers_raw:
-            try:
-                wb = self.load_wb(data_only=True)
-                if 'MOVIMIENTOS_TESORERIA' in wb.sheetnames:
-                    ws_m = wb['MOVIMIENTOS_TESORERIA']
-                    for r in range(5, ws_m.max_row + 1):
-                        if ws_m.cell(r, 1).value and str(ws_m.cell(r, 1).value).startswith('TRF-'):
-                            transfers_raw.append({
-                                'id': ws_m.cell(r, 1).value,
-                                'fecha': str(ws_m.cell(r, 2).value or ''),
-                                'origen': str(ws_m.cell(r, 3).value or ''),
-                                'destino': str(ws_m.cell(r, 4).value or ''),
-                                'monto': self._to_float(ws_m.cell(r, 5).value),
-                                'concepto': str(ws_m.cell(r, 6).value or '')
-                            })
-            except Exception:
-                pass
-
-        # Calculate Check Portfolio Total (Disponible)
         total_cheques_disponibles = 0.0
         total_cheques_ingresados = 0.0
         total_cheques_usados = 0.0
 
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-                    res_disp = conn.execute(text("""
-                        SELECT COALESCE(SUM(monto), 0)
-                        FROM cheques
-                        WHERE LOWER(TRIM(estado)) IN ('disponible', 'en cartera')
-                          AND (id_cheque NOT LIKE 'CHQP-%')
-                    """)).scalar()
-                    total_cheques_disponibles = float(res_disp or 0.0)
+        with self._read_conn() as conn:
+            tr_rows = conn.execute(text(
+                "SELECT id_movimiento, fecha, cuenta_origen, cuenta_destino, monto, concepto "
+                "FROM tesoreria_movimientos WHERE id_movimiento LIKE 'TRF-%'"
+            )).fetchall()
+            for tr in tr_rows:
+                trm = dict(tr._mapping)
+                transfers_raw.append({
+                    'id': trm.get('id_movimiento'),
+                    'fecha': str(trm.get('fecha') or ''),
+                    'origen': str(trm.get('cuenta_origen') or ''),
+                    'destino': str(trm.get('cuenta_destino') or ''),
+                    'monto': self._to_float(trm.get('monto')),
+                    'concepto': str(trm.get('concepto') or '')
+                })
 
-                    res_ing = conn.execute(text("""
-                        SELECT COALESCE(SUM(monto), 0)
-                        FROM cheques
-                        WHERE id_cheque NOT LIKE 'CHQP-%'
-                    """)).scalar()
-                    total_cheques_ingresados = float(res_ing or 0.0)
-
-                    res_used = conn.execute(text("""
-                        SELECT COALESCE(SUM(monto), 0)
-                        FROM cheques
-                        WHERE id_cheque NOT LIKE 'CHQP-%'
-                          AND LOWER(TRIM(estado)) NOT IN ('disponible', 'en cartera', 'anulado')
-                    """)).scalar()
-                    total_cheques_usados = float(res_used or 0.0)
-            except Exception as e:
-                print(f"[get_tesoreria_summary cheques Supabase error] {e}")
-
-        if total_cheques_disponibles == 0.0 and chq_data:
-            for r in chq_data:
-                cid = str(self._get_row_prop(r, ['ID cheque', 'ID', 'id_cheque']) or '').strip()
-                if cid.startswith('CHQP-'):
-                    continue
-                monto = self._to_float(self._get_row_prop(r, ['Monto', 'monto', 'Importe / Monto', 'Importe', 'Total']))
-                st = str(self._get_row_prop(r, ['Estado', 'estado']) or '').strip().lower()
-                total_cheques_ingresados += monto
-                if st in ('disponible', 'en cartera'):
-                    total_cheques_disponibles += monto
-                elif st not in ('anulado',):
-                    total_cheques_usados += monto
+            chq_agg = conn.execute(text("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN LOWER(TRIM(estado)) IN ('disponible', 'en cartera') THEN monto ELSE 0 END), 0) AS disp,
+                    COALESCE(SUM(monto), 0) AS ing,
+                    COALESCE(SUM(CASE WHEN LOWER(TRIM(estado)) NOT IN ('disponible', 'en cartera', 'anulado') THEN monto ELSE 0 END), 0) AS used
+                FROM cheques
+                WHERE id_cheque NOT LIKE 'CHQP-%'
+            """)).first()
+            if chq_agg:
+                total_cheques_disponibles = float(chq_agg[0] or 0.0)
+                total_cheques_ingresados = float(chq_agg[1] or 0.0)
+                total_cheques_usados = float(chq_agg[2] or 0.0)
 
         # Process Each Account
         result_accounts = []
@@ -10534,7 +7212,7 @@ class DataManager:
             nomb = acc['nombre']
             tipo = acc['tipo']
             s_init = acc['saldo_inicial']
-            
+
             tot_ing = 0.0
             tot_egr = 0.0
             tot_trf_in = 0.0
@@ -10545,11 +7223,9 @@ class DataManager:
                 tot_ing = total_cheques_ingresados
                 tot_egr = total_cheques_usados
             else:
-                # Sum income attributed to this account
                 for ing in ingresos_raw:
                     tot_ing += self._extract_income_for_account(ing, acc, accounts)
 
-                # Sum expenses attributed to this account
                 for egr in egresos_raw:
                     m = egr['monto']
                     if m <= 0:
@@ -10566,7 +7242,7 @@ class DataManager:
                         is_primary = (cid == 'CTA-002' or 'galicia' in nomb_l)
                         nomb_words = [w for w in re.split(r'\s+', nomb_l) if w not in ['banco', 'cta', 'cte', 'caja', 'ahorro', 'de', 'el', 'la', 'y']]
                         matches_specific = any(w in med for w in nomb_words if len(w) > 2) or (acc['cbu'] and acc['cbu'].lower() in med)
-                        
+
                         other_bank_mentioned = False
                         for other_acc in accounts:
                             if other_acc['id'] != cid and other_acc['tipo'] == 'Banco':
@@ -10575,19 +7251,18 @@ class DataManager:
                                 if any(w in med for w in other_words if len(w) > 2):
                                     other_bank_mentioned = True
                                     break
-                                    
+
                         if matches_specific:
                             tot_egr += m
                         elif is_primary and not other_bank_mentioned and ('banco' in med or 'transfer' in med):
                             tot_egr += m
 
-                # Sum internal transfers
                 for trf in transfers_raw:
                     m = trf['monto']
                     orig = trf['origen'].lower()
                     dest = trf['destino'].lower()
                     nomb_l = nomb.lower()
-                    
+
                     if nomb_l in dest or cid.lower() in dest:
                         tot_trf_in += m
                     if nomb_l in orig or cid.lower() in orig:
@@ -10597,7 +7272,7 @@ class DataManager:
 
             s_real = acc['saldo_real']
             dif = round(s_real - s_calc, 2) if s_real > 0 else 0.0
-            
+
             if s_real <= 0:
                 estado_conciliacion = 'SIN_COTEJO'
             elif abs(dif) < 0.01:
@@ -10638,317 +7313,160 @@ class DataManager:
                 'total_efectivo': round(total_efectivo, 2),
                 'total_billeteras': round(total_billeteras, 2),
                 'total_cheques': round(total_cheques, 2)
-            }
+            },
+            'ambiguous_recibos': tes_ambiguous
         }
 
     def update_saldos_iniciales_tesoreria(self, saldos_dict):
-        """Updates opening initial balances for treasury accounts in Supabase and Excel mirror."""
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    for cid, saldo in saldos_dict.items():
-                        conn.execute(text("UPDATE tesoreria_cuentas SET saldo_inicial = :saldo WHERE id_cuenta = :cid"), {
-                            'saldo': self._to_float(saldo),
-                            'cid': str(cid).strip()
-                        })
-            except Exception as e:
-                print(f"[update_saldos_iniciales_tesoreria Supabase Error] {e}")
+        """Updates opening initial balances for treasury accounts atomically in Supabase."""
+        from sqlalchemy import text
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            self._ensure_tesoreria_sheets(wb)
-            ws_t = wb['TESORERIA']
-            for r in range(5, ws_t.max_row + 1):
-                cid = str(ws_t.cell(r, 1).value or '').strip()
-                if cid in saldos_dict:
-                    ws_t.cell(r, 5, self._to_float(saldos_dict[cid]))
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[update_saldos_iniciales_tesoreria Excel Warning] {e}")
+        def _tx(conn):
+            for cid, saldo in (saldos_dict or {}).items():
+                conn.execute(
+                    text("UPDATE tesoreria_cuentas SET saldo_inicial = :saldo WHERE id_cuenta = :cid"),
+                    {'saldo': self._to_float(saldo), 'cid': str(cid).strip()}
+                )
+            return {"status": "success", "message": "Saldos iniciales actualizados correctamente."}
 
-        return {"status": "success", "message": "Saldos iniciales actualizados correctamente."}
+        return self._run_tx('update_saldos_iniciales_tesoreria', _tx)
 
     def update_saldo_real_tesoreria(self, account_id, saldo_real, fecha_cotejo=None):
-        """Updates Home Banking / Cash count real balance in Supabase and Excel mirror."""
-        f_str = fecha_cotejo or datetime.now().strftime('%Y-%m-%d')
+        """Updates Home Banking / Cash count real balance atomically in Supabase."""
+        from sqlalchemy import text
+        f_str = sanitize_date_str(fecha_cotejo or datetime.now().strftime('%Y-%m-%d'))
         saldo_fl = self._to_float(saldo_real)
         aid_clean = str(account_id).strip()
 
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        UPDATE tesoreria_cuentas SET 
-                            saldo_real_cotejado = :saldo,
-                            fecha_ultimo_cotejo = CAST(NULLIF(:f_str, '') AS date)
-                        WHERE id_cuenta = :cid
-                    """), {
-                        'saldo': saldo_fl,
-                        'f_str': f_str,
-                        'cid': aid_clean
-                    })
-            except Exception as e:
-                print(f"[update_saldo_real_tesoreria Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE tesoreria_cuentas SET
+                    saldo_real_cotejado = :saldo,
+                    fecha_ultimo_cotejo = CAST(NULLIF(:f_str, '') AS date)
+                WHERE id_cuenta = :cid
+            """), {'saldo': saldo_fl, 'f_str': f_str, 'cid': aid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Cuenta {aid_clean} no encontrada."}
+            return {"status": "success", "account_id": aid_clean, "saldo_real": saldo_fl}
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            self._ensure_tesoreria_sheets(wb)
-            ws_t = wb['TESORERIA']
-            target_row = None
-            for r in range(5, ws_t.max_row + 1):
-                if str(ws_t.cell(r, 1).value or '').strip() == aid_clean:
-                    target_row = r
-                    break
-            if target_row:
-                ws_t.cell(target_row, 6, saldo_fl)
-                ws_t.cell(target_row, 7, f_str)
-                wb.save(self.excel_path)
-                self._invalidate_cache()
-        except Exception as e:
-            print(f"[update_saldo_real_tesoreria Excel Warning] {e}")
-
-        return {"status": "success", "account_id": aid_clean, "saldo_real": saldo_fl}
+        return self._run_tx('update_saldo_real_tesoreria', _tx)
 
     def registrar_transferencia_tesoreria(self, origen, destino, monto, fecha=None, concepto=None, observaciones=None):
-        """Registers an internal funds transfer between treasury accounts in Supabase and Excel mirror."""
-        f_str = fecha or datetime.now().strftime('%Y-%m-%d')
+        """Registers an internal funds transfer between treasury accounts atomically in Supabase."""
+        from sqlalchemy import text
+        f_str = sanitize_date_str(fecha or datetime.now().strftime('%Y-%m-%d'))
         monto_fl = self._to_float(monto)
         origen_str = str(origen or 'Caja Chica Efectivo')
         destino_str = str(destino or 'Banco Galicia Cta Cte')
         concepto_str = str(concepto or 'Transferencia Interna / Ajuste de Fondos')
         obs_str = str(observaciones or '')
 
-        # 1. Supabase Master Insert
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                m_id = self.supabase_service.get_next_id('tesoreria_movimientos', 'TRF', 'id_movimiento')
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO tesoreria_movimientos (
-                            id_movimiento, fecha, cuenta_origen, cuenta_destino, monto, concepto, observaciones, created_at
-                        ) VALUES (
-                            :mid, CAST(:fecha AS date), :origen, :destino, :monto, :concepto, :obs, NOW()
-                        )
-                    """), {
-                        'mid': m_id,
-                        'fecha': f_str,
-                        'origen': origen_str,
-                        'destino': destino_str,
-                        'monto': monto_fl,
-                        'concepto': concepto_str,
-                        'obs': obs_str
-                    })
-            except Exception as e:
-                print(f"[registrar_transferencia_tesoreria Supabase Error] {e}")
-                m_id = f"TRF-{datetime.now().strftime('%y%m%d%H%M%S')}"
-        else:
-            m_id = None
+        def _tx(conn):
+            m_id = self._db().next_id_in_tx(conn, 'tesoreria_movimientos', 'TRF', 'id_movimiento')
+            conn.execute(text("""
+                INSERT INTO tesoreria_movimientos (
+                    id_movimiento, fecha, cuenta_origen, cuenta_destino, monto, concepto, observaciones, created_at
+                ) VALUES (
+                    :mid, CAST(:fecha AS date), :origen, :destino, :monto, :concepto, :obs, NOW()
+                )
+            """), {
+                'mid': m_id,
+                'fecha': f_str,
+                'origen': origen_str,
+                'destino': destino_str,
+                'monto': monto_fl,
+                'concepto': concepto_str,
+                'obs': obs_str
+            })
+            return {"status": "success", "id": m_id, "monto": monto_fl}
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            self._ensure_tesoreria_sheets(wb)
-            ws_m = wb['MOVIMIENTOS_TESORERIA']
-            if not m_id:
-                m_id = self._get_next_entity_id(ws_m, 'TRF')
-            row_vals = [
-                m_id,
-                f_str,
-                origen_str,
-                destino_str,
-                monto_fl,
-                concepto_str,
-                obs_str
-            ]
-            ws_m.append(row_vals)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[registrar_transferencia_tesoreria Excel Warning] {e}")
-
-        return {"status": "success", "id": m_id, "monto": monto_fl}
+        return self._run_tx('registrar_transferencia_tesoreria', _tx)
 
     def add_gasto_bancario_tesoreria(self, cuenta_nombre, monto, fecha=None, concepto=None, observaciones=None):
-        """Batch/consolidated entry of bank commissions into Supabase EGRESOS and Excel mirror."""
-        f_str = fecha or datetime.now().strftime('%Y-%m-%d')
+        """Batch/consolidated entry of bank commissions atomically into Supabase EGRESOS."""
+        from sqlalchemy import text
+        f_str = sanitize_date_str(fecha or datetime.now().strftime('%Y-%m-%d'))
         monto_fl = self._to_float(monto)
         det = concepto or f"Gastos Bancarios y Comisiones Mantenimiento - {cuenta_nombre}"
         obs = observaciones or f"Carga consolidada de comisiones bancarias para {cuenta_nombre}"
         cuenta_str = str(cuenta_nombre or 'Entidad Bancaria')
         medio_str = f"Transferencia - {cuenta_str}"
 
-        # 1. Supabase Master Insert
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                egr_id = self.supabase_service.get_next_id('egresos', 'EGR', 'id_egreso')
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO egresos (
-                            id_egreso, fecha_comprobante, tipo_comprobante, nro_comprobante, categoria, subcategoria,
-                            proveedor, descripcion, neto, total, estado_pago, importe_pagado, fecha_pago,
-                            medio_pago, saldo, observaciones, created_at, updated_at
-                        ) VALUES (
-                            :eid, CAST(:fecha AS date), 'Comprobante Bancario', 'GASTO-BANCARIO', 'Gastos Bancarios', 'Comisiones',
-                            :cuenta, :det, :monto, :monto, 'Pagado', :monto, CAST(:fecha AS date),
-                            :medio, 0, :obs, NOW(), NOW()
-                        )
-                    """), {
-                        'eid': egr_id,
-                        'fecha': f_str,
-                        'cuenta': cuenta_str,
-                        'det': det,
-                        'monto': monto_fl,
-                        'medio': medio_str,
-                        'obs': obs
-                    })
-            except Exception as e:
-                print(f"[add_gasto_bancario_tesoreria Supabase Error] {e}")
-                egr_id = f"EGR-{datetime.now().strftime('%y%m%d%H%M%S')}"
-        else:
-            egr_id = None
+        def _tx(conn):
+            egr_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+            conn.execute(text("""
+                INSERT INTO egresos (
+                    id_egreso, fecha_comprobante, tipo_comprobante, nro_comprobante, categoria, subcategoria,
+                    proveedor, descripcion, neto, total, estado_pago, importe_pagado, fecha_pago,
+                    medio_pago, saldo, observaciones, created_at, updated_at
+                ) VALUES (
+                    :eid, CAST(:fecha AS date), 'Comprobante Bancario', 'GASTO-BANCARIO', 'Gastos Bancarios', 'Comisiones',
+                    :cuenta, :det, :monto, :monto, 'Pagado', :monto, CAST(:fecha AS date),
+                    :medio, 0, :obs, NOW(), NOW()
+                )
+            """), {
+                'eid': egr_id,
+                'fecha': f_str,
+                'cuenta': cuenta_str,
+                'det': det,
+                'monto': monto_fl,
+                'medio': medio_str,
+                'obs': obs
+            })
+            return {"status": "success", "id": egr_id, "monto": monto_fl}
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            ws_e = wb['EGRESOS']
-            if not egr_id:
-                egr_id = self._get_next_entity_id(ws_e, 'EGR')
-            row_dict = {
-                1: egr_id,
-                2: f_str,
-                3: 'Comprobante Bancario',
-                4: '0001',
-                5: 'GASTO-BANCARIO',
-                6: cuenta_str,
-                7: 'Gastos y Comisiones Bancarias',
-                8: 'Gastos Bancarios',
-                13: monto_fl,
-                14: 0,
-                15: 0,
-                16: monto_fl,
-                17: 'PAGADO',
-                18: monto_fl,
-                19: f_str,
-                20: medio_str,
-                28: obs
-            }
-            target_r = ws_e.max_row + 1
-            for col_idx, val in row_dict.items():
-                ws_e.cell(target_r, col_idx, val)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[add_gasto_bancario_tesoreria Excel Warning] {e}")
-
-        return {"status": "success", "id": egr_id, "monto": monto_fl}
+        return self._run_tx('add_gasto_bancario_tesoreria', _tx)
 
     def add_tesoreria_account(self, nombre, tipo='Banco', cbu='', saldo_inicial=0.0, observaciones=''):
-        """Adds a new bank account, cash box, or digital wallet to Supabase and Excel mirror."""
+        """Adds a new bank account, cash box, or digital wallet atomically in Supabase."""
+        from sqlalchemy import text
         s_init = self._to_float(saldo_inicial)
         nom_str = str(nombre or 'Nueva Cuenta').strip()
         tipo_str = str(tipo or 'Banco').strip()
         cbu_str = str(cbu or '').strip()
         obs_str = str(observaciones or '').strip()
 
-        # 1. Supabase Master Insert
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                acc_id = self.supabase_service.get_next_id('tesoreria_cuentas', 'CTA', 'id_cuenta')
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO tesoreria_cuentas (
-                            id_cuenta, nombre_cuenta, tipo, nro_cuenta_cbu_alias, saldo_inicial,
-                            saldo_real_cotejado, fecha_ultimo_cotejo, observaciones, created_at
-                        ) VALUES (
-                            :cid, :nombre, :tipo, :cbu, :s_init, 0.0, NULL, :obs, NOW()
-                        )
-                    """), {
-                        'cid': acc_id,
-                        'nombre': nom_str,
-                        'tipo': tipo_str,
-                        'cbu': cbu_str,
-                        's_init': s_init,
-                        'obs': obs_str
-                    })
-            except Exception as e:
-                print(f"[add_tesoreria_account Supabase Error] {e}")
-                acc_id = f"CTA-{datetime.now().strftime('%y%m%d%H%M%S')}"
-        else:
-            acc_id = None
+        def _tx(conn):
+            acc_id = self._db().next_id_in_tx(conn, 'tesoreria_cuentas', 'CTA', 'id_cuenta')
+            conn.execute(text("""
+                INSERT INTO tesoreria_cuentas (
+                    id_cuenta, nombre_cuenta, tipo, nro_cuenta_cbu_alias, saldo_inicial,
+                    saldo_real_cotejado, fecha_ultimo_cotejo, observaciones, created_at
+                ) VALUES (
+                    :cid, :nombre, :tipo, :cbu, :s_init, 0.0, NULL, :obs, NOW()
+                )
+            """), {
+                'cid': acc_id,
+                'nombre': nom_str,
+                'tipo': tipo_str,
+                'cbu': cbu_str,
+                's_init': s_init,
+                'obs': obs_str
+            })
+            return {"status": "success", "id": acc_id, "nombre": nom_str, "saldo_inicial": s_init}
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            self._ensure_tesoreria_sheets(wb)
-            ws_t = wb['TESORERIA']
-            if not acc_id:
-                acc_id = self._get_next_entity_id(ws_t, 'CTA')
-            row_vals = [
-                acc_id,
-                nom_str,
-                tipo_str,
-                cbu_str,
-                s_init,
-                0.0,
-                None,
-                obs_str
-            ]
-            ws_t.append(row_vals)
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[add_tesoreria_account Excel Warning] {e}")
-
-        return {"status": "success", "id": acc_id, "nombre": nom_str, "saldo_inicial": s_init}
+        return self._run_tx('add_tesoreria_account', _tx)
 
     def delete_tesoreria_account(self, account_id):
-        """Deletes/removes a user-created account from Supabase and Excel (protects CTA-005 Cartera de Cheques)."""
+        """Deletes a user-created account atomically in Supabase (protects CTA-005 Cartera de Cheques)."""
+        from sqlalchemy import text
         aid_clean = str(account_id).strip()
         if aid_clean == 'CTA-005':
             return {"status": "error", "message": "No se puede eliminar la Cartera de Cheques del sistema."}
 
-        # 1. Supabase Master Delete
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("DELETE FROM tesoreria_cuentas WHERE id_cuenta = :cid"), {'cid': aid_clean})
-            except Exception as e:
-                print(f"[delete_tesoreria_account Supabase Error] {e}")
+        def _tx(conn):
+            res = conn.execute(text("DELETE FROM tesoreria_cuentas WHERE id_cuenta = :cid"), {'cid': aid_clean})
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Cuenta {aid_clean} no encontrada."}
+            return {"status": "success", "account_id": aid_clean, "message": "Cuenta eliminada correctamente."}
 
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            self._ensure_tesoreria_sheets(wb)
-            ws_t = wb['TESORERIA']
-            target_row = None
-            for r in range(5, ws_t.max_row + 1):
-                if str(ws_t.cell(r, 1).value or '').strip() == aid_clean:
-                    target_row = r
-                    break
-            if target_row:
-                ws_t.delete_rows(target_row)
-                wb.save(self.excel_path)
-                self._invalidate_cache()
-        except Exception as e:
-            print(f"[delete_tesoreria_account Excel Warning] {e}")
-
-        return {"status": "success", "account_id": aid_clean, "message": "Cuenta eliminada correctamente."}
+        return self._run_tx('delete_tesoreria_account', _tx)
 
     def add_cheque_propio(self, payload):
-        """Issues a new own check (Cheque Propio / Chequera) into Cheques Disponibles in company chequera."""
-        fecha_emision = payload.get('fecha_emision') or payload.get('fecha') or datetime.now().strftime('%Y-%m-%d')
-        fecha_cobro = payload.get('fecha_cobro') or payload.get('vencimiento') or fecha_emision
+        """Issues a new own check (Cheque Propio / Chequera) atomically in Supabase."""
+        from sqlalchemy import text
+        fecha_emision = sanitize_date_str(payload.get('fecha_emision') or payload.get('fecha') or datetime.now().strftime('%Y-%m-%d'))
+        fecha_cobro = sanitize_date_str(payload.get('fecha_cobro') or payload.get('vencimiento') or fecha_emision)
         monto_fl = self._to_float(payload.get('monto', 0))
         banco = payload.get('banco', 'Banco Galicia Cta Cte')
         beneficiario = payload.get('beneficiario') or 'En Chequera (Sin Asignar)'
@@ -10960,229 +7478,326 @@ class DataManager:
         cuit = payload.get('cuit', '')
         id_egreso = payload.get('id_egreso', '')
         obs_total = f"{concepto} | {obs}".strip(' |')
-        chq_id = None
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                chq_id = self.supabase_service.get_next_id('cheques', 'CHQP', 'id_cheque')
-                with self.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO cheques (
-                            id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor,
-                            banco, nro_cheque, fecha_cobro, endosado_tenedor, estado,
-                            destino_usado_en, fecha_uso, id_egreso, id_ingreso_origen, observaciones
-                        ) VALUES (
-                            :id_cheque, CAST(:fecha_ingreso AS date), :tipo, :monto, :cliente_emisor, :cuit_emisor,
-                            :banco, :nro_cheque, CAST(:fecha_cobro AS date), :endosado_tenedor, :estado,
-                            :destino_usado_en, CAST(:fecha_uso AS date), :id_egreso, :id_ingreso_origen, :observaciones
-                        )
-                    """), {
-                        "id_cheque": chq_id,
-                        "fecha_ingreso": fecha_emision,
-                        "tipo": tipo_chq,
-                        "monto": monto_fl,
-                        "cliente_emisor": beneficiario,
-                        "cuit_emisor": cuit,
-                        "banco": banco,
-                        "nro_cheque": nro_chq,
-                        "fecha_cobro": fecha_cobro,
-                        "endosado_tenedor": beneficiario,
-                        "estado": estado,
-                        "destino_usado_en": f"Emisión Propia ({banco})",
-                        "fecha_uso": fecha_emision,
-                        "id_egreso": id_egreso,
-                        "id_ingreso_origen": '',
-                        "observaciones": obs_total
-                    })
-            except Exception as e:
-                print(f"[DataManager] Error inserting cheque propio to Supabase: {e}")
+        def _tx(conn):
+            chq_id = self._db().next_id_in_tx(conn, 'cheques', 'CHQP', 'id_cheque')
+            conn.execute(text("""
+                INSERT INTO cheques (
+                    id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor,
+                    banco, nro_cheque, fecha_cobro, endosado_tenedor, estado,
+                    destino_usado_en, fecha_uso, id_egreso, id_ingreso_origen, observaciones,
+                    created_at, updated_at
+                ) VALUES (
+                    :id_cheque, CAST(:fecha_ingreso AS date), :tipo, :monto, :cliente_emisor, :cuit_emisor,
+                    :banco, :nro_cheque, CAST(:fecha_cobro AS date), :endosado_tenedor, :estado,
+                    :destino_usado_en, CAST(:fecha_uso AS date), :id_egreso, :id_ingreso_origen, :observaciones,
+                    NOW(), NOW()
+                )
+            """), {
+                "id_cheque": chq_id,
+                "fecha_ingreso": fecha_emision,
+                "tipo": tipo_chq,
+                "monto": monto_fl,
+                "cliente_emisor": beneficiario,
+                "cuit_emisor": cuit or None,
+                "banco": banco,
+                "nro_cheque": nro_chq,
+                "fecha_cobro": fecha_cobro,
+                "endosado_tenedor": beneficiario,
+                "estado": estado,
+                "destino_usado_en": f"Emisión Propia ({banco})",
+                "fecha_uso": fecha_emision,
+                "id_egreso": id_egreso or None,
+                "id_ingreso_origen": '',
+                "observaciones": obs_total
+            })
+            return {"status": "success", "id": chq_id, "monto": monto_fl, "banco": banco, "estado": estado}
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'CHEQUES' in wb.sheetnames:
-                ws_c = wb['CHEQUES']
-                if not chq_id:
-                    chq_id = self._get_next_entity_id(ws_c, 'CHQP')
-
-                row_vals = [
-                    chq_id,
-                    fecha_emision,
-                    tipo_chq,
-                    monto_fl,
-                    beneficiario,
-                    cuit,
-                    banco,
-                    nro_chq,
-                    fecha_cobro,
-                    beneficiario,
-                    estado,
-                    f"Emisión Propia ({banco})",
-                    fecha_emision,
-                    id_egreso,
-                    '',
-                    obs_total,
-                    'Propio'
-                ]
-
-                target_r = None
-                for r in range(5, ws_c.max_row + 2):
-                    val_id = str(ws_c.cell(r, 1).value or '')
-                    if not val_id or val_id.strip() == '':
-                        target_r = r
-                        break
-                if not target_r:
-                    target_r = ws_c.max_row + 1
-
-                for col_idx, val in enumerate(row_vals, 1):
-                    ws_c.cell(target_r, col_idx, val)
-
-                wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on add_cheque_propio: {e}")
-
-        self._invalidate_cache()
-        return {"status": "success", "id": chq_id, "monto": monto_fl, "banco": banco, "estado": estado}
+        return self._run_tx('add_cheque_propio', _tx)
 
     def marcar_cheque_propio_debitado(self, cheque_id, fecha_debito=None):
-        """Marks an own check as cleared/debited from bank account."""
+        """Marks an own check as cleared/debited from bank account atomically in Supabase."""
+        from sqlalchemy import text
         cid_clean = str(cheque_id).strip()
-        f_str = fecha_debito or datetime.now().strftime('%Y-%m-%d')
-        found = False
+        f_str = sanitize_date_str(fecha_debito or datetime.now().strftime('%Y-%m-%d'))
 
-        # 1. Supabase First
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
+        def _tx(conn):
+            res = conn.execute(text("""
+                UPDATE cheques
+                SET estado = 'Debitado / Pagado',
+                    fecha_uso = CAST(:fdeb AS date),
+                    observaciones = CASE
+                        WHEN observaciones IS NULL OR observaciones = '' THEN :obs_new
+                        ELSE observaciones || ' | ' || :obs_new
+                    END,
+                    updated_at = NOW()
+                WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+            """), {
+                "fdeb": f_str,
+                "obs_new": f"Debitado en banco ({f_str})",
+                "cid": cid_clean
+            })
+            if res.rowcount == 0:
+                return {"status": "error", "message": f"Cheque {cheque_id} no encontrado."}
+            return {"status": "success", "id": cid_clean, "estado": "Debitado / Pagado"}
+
+        return self._run_tx('marcar_cheque_propio_debitado', _tx)
+
+    def add_egreso(self, payload):
+        """Registers an expense (Egreso) atomically in Supabase, handling cheque endorsements and overpayment vueltos."""
+        from sqlalchemy import text
+        payload = payload or {}
+        fecha_val = sanitize_date_str(payload.get('fecha') or datetime.now().strftime('%Y-%m-%d'))
+        total_val = self._to_float(payload.get('total', 0))
+        if total_val <= 0:
+            return {"status": "error", "http_status": 400, "message": "El importe total del egreso debe ser mayor a 0."}
+
+        litros_val = payload.get('cantidad_litros', '')
+        litros_float_val = None
+        if litros_val not in (None, ''):
             try:
-                with self.supabase_service.engine.begin() as conn:
-                    res = conn.execute(text("""
-                        UPDATE cheques
-                        SET estado = 'Debitado / Pagado',
-                            fecha_uso = CAST(:fdeb AS date),
-                            observaciones = CASE 
-                                WHEN observaciones IS NULL OR observaciones = '' THEN :obs_new
-                                ELSE observaciones || ' | ' || :obs_new
-                            END,
-                            updated_at = NOW()
-                        WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                litros_float_val = float(str(litros_val).replace(',', '.'))
+                if litros_float_val < 0:
+                    return {"status": "error", "http_status": 400, "message": "La cantidad de litros no puede ser un valor negativo."}
+            except ValueError:
+                litros_float_val = None
+
+        est_pago = str(payload.get('estado_pago') or 'Pagado')
+        prov_val = str(payload.get('proveedor') or '')
+        cheque_id = str(payload.get('cheque_id') or '').strip()
+        cuenta_tes = str(payload.get('cuenta_tesoreria') or payload.get('medio_pago') or 'Efectivo')
+
+        saldo_favor_aplicado = self._to_float(payload.get('saldo_favor_aplicado', 0))
+        monto_neto_desembolso = self._to_float(payload.get('monto_neto_desembolso', total_val)) if cuenta_tes != 'Saldo a Favor C/C' else 0.0
+
+        if saldo_favor_aplicado > 0:
+            imp_pagado = round(monto_neto_desembolso, 2)
+            if monto_neto_desembolso == 0:
+                cuenta_tes = 'Saldo a Favor C/C'
+            elif 'Saldo a Favor' not in cuenta_tes:
+                cuenta_tes = f"{cuenta_tes} (Neto: ${monto_neto_desembolso:,.2f} | Saldo Favor C/C: ${saldo_favor_aplicado:,.2f})"
+        else:
+            imp_pagado = total_val if est_pago.lower() == 'pagado' else 0.0
+
+        # Enforce treasury funds availability validation (skip when paying by cheque)
+        if imp_pagado > 0 and not cheque_id:
+            is_valid, disp_amt, acc_name, err_msg = self.validate_treasury_disponibilidad(cuenta_tes, imp_pagado)
+            if not is_valid:
+                return {"status": "error", "http_status": 400, "message": err_msg}
+
+        saldo_rem = 0.0 if est_pago.lower() == 'pagado' else max(0.0, total_val - imp_pagado)
+
+        def _tx(conn):
+            new_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+            nro_cheque = ''
+            monto_cheque = 0.0
+            medio_final = cuenta_tes
+
+            if cheque_id:
+                chq_row = conn.execute(
+                    text("SELECT nro_cheque, monto FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                    {'cid': cheque_id}
+                ).first()
+                if not chq_row:
+                    return {"status": "error", "http_status": 400, "message": f"Cheque {cheque_id} no encontrado."}
+                nro_cheque = str(chq_row[0] or '').strip()
+                monto_cheque = self._to_float(chq_row[1] or 0)
+                medio_final = f"Cheque N° {nro_cheque}" if nro_cheque else f"Cheque {cheque_id}"
+
+            conn.execute(text("""
+                INSERT INTO egresos (
+                    id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
+                    proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
+                    empleado, descripcion, cantidad_litros, neto, iva,
+                    total, estado_pago, importe_pagado, fecha_pago, medio_pago,
+                    saldo, observaciones, created_at, updated_at
+                ) VALUES (
+                    :id, CAST(:fecha AS date), CAST(:fecha AS date), :cat, :subcat,
+                    :prov, :cuit, :tipo_comp, :nro_comp, :unidad,
+                    :emp, :desc, :litros, :neto, :iva,
+                    :total, :estado, :pagado, CAST(NULLIF(:fpago, '') AS date), :medio,
+                    :saldo, :obs, NOW(), NOW()
+                )
+            """), {
+                'id': new_id,
+                'fecha': fecha_val,
+                'cat': payload.get('categoria', 'Combustible'),
+                'subcat': payload.get('subcategoria', ''),
+                'prov': prov_val,
+                'cuit': payload.get('cuit', ''),
+                'tipo_comp': payload.get('tipo_comprobante', 'Factura / Comprobante'),
+                'nro_comp': payload.get('nro_comprobante', ''),
+                'unidad': payload.get('unidad', ''),
+                'emp': payload.get('empleado', payload.get('chofer', '')),
+                'desc': payload.get('detalle', payload.get('observaciones', 'Gasto operativo')),
+                'litros': litros_float_val,
+                'neto': total_val,
+                'iva': 0.0,
+                'total': total_val,
+                'estado': est_pago,
+                'pagado': imp_pagado,
+                'fpago': fecha_val if imp_pagado > 0 else '',
+                'medio': medio_final,
+                'saldo': saldo_rem,
+                'obs': payload.get('observaciones', '')
+            })
+
+            if cheque_id:
+                conn.execute(text("""
+                    UPDATE cheques SET
+                        endosado_tenedor = :prov,
+                        estado = 'Entregado Proveedor',
+                        destino_usado_en = :dest,
+                        fecha_uso = CAST(:fuso AS date),
+                        id_egreso = :eid,
+                        updated_at = NOW()
+                    WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))
+                """), {
+                    'prov': prov_val,
+                    'dest': f"Pago Egreso {new_id} - {prov_val}",
+                    'fuso': fecha_val,
+                    'eid': new_id,
+                    'cid': cheque_id
+                })
+
+            vuelto_cheque_id = None
+            vuelto_ingreso_id = None
+            saldo_favor_egr_id = None
+
+            if monto_cheque > total_val and prov_val:
+                diferencia = round(monto_cheque - total_val, 2)
+                opcion_sobrepago = str(payload.get('opcion_sobrepago') or payload.get('vuelto_opcion') or 'saldo_favor').lower()
+                vuelto_monto = self._to_float(payload.get('vuelto_monto') or diferencia)
+
+                if 'vuelto' in opcion_sobrepago and vuelto_monto > 0:
+                    vuelto_cuenta = payload.get('vuelto_cuenta') or 'Caja Chica Efectivo'
+                    vuelto_medio = str(payload.get('vuelto_medio') or 'efectivo').lower()
+
+                    if vuelto_medio == 'cheque':
+                        vuelto_cheque_id = self._db().next_id_in_tx(conn, 'cheques', 'CHQ', 'id_cheque')
+                        v_banco = payload.get('vuelto_chq_banco') or 'A completar'
+                        v_nro = payload.get('vuelto_chq_nro') or f"CHQ-{vuelto_monto:.0f}"
+                        v_emisor = payload.get('vuelto_chq_emisor') or prov_val
+                        v_venc = sanitize_date_str(payload.get('vuelto_chq_vencimiento') or fecha_val)
+
+                        conn.execute(text("""
+                            INSERT INTO cheques (
+                                id_cheque, fecha_ingreso, tipo, monto, cliente_emisor, cuit_emisor,
+                                banco, nro_cheque, fecha_cobro, endosado_tenedor, estado,
+                                id_ingreso_origen, observaciones, created_at, updated_at
+                            ) VALUES (
+                                :cid, CAST(:fecha AS date), 'Cheque Físico', :monto, :emisor, :cuit,
+                                :banco, :nro, CAST(:venc AS date), 'ECONCATIVO S.A.S.', 'Disponible',
+                                :orig, :obs, NOW(), NOW()
+                            )
+                        """), {
+                            'cid': vuelto_cheque_id,
+                            'fecha': fecha_val,
+                            'monto': vuelto_monto,
+                            'emisor': v_emisor,
+                            'cuit': payload.get('cuit', '') or None,
+                            'banco': v_banco,
+                            'nro': v_nro,
+                            'venc': v_venc,
+                            'orig': new_id,
+                            'obs': f"Vuelto de Cheque en Egreso {new_id} ({prov_val})"
+                        })
+                        medio_str = f"Cheque de Terceros N° {v_nro} ({v_banco})"
+                    else:
+                        medio_str = f"{vuelto_cuenta} (Vuelto)"
+
+                    vuelto_ingreso_id = f"ING-VUELTO-{new_id}"
+                    conn.execute(text("""
+                        INSERT INTO ingresos (
+                            id_ingreso, fecha_emision, tipo_comprobante, cliente, actividad,
+                            neto, iva_pct, iva, total, estado_cobro, importe_cobrado, fecha_cobro,
+                            medio_cobro, saldo, observaciones, created_at, updated_at
+                        ) VALUES (
+                            :id, CAST(:fecha AS date), 'Vuelto Proveedor', :prov, 'Vuelto por diferencia de pago con cheque',
+                            :neto, 0, 0, :total, 'COBRADO', :cobrado, CAST(:fcobro AS date),
+                            :medio, 0.0, :obs, NOW(), NOW()
+                        )
+                        ON CONFLICT (id_ingreso) DO NOTHING
                     """), {
-                        "fdeb": f_str,
-                        "obs_new": f"Debitado en banco ({f_str})",
-                        "cid": cid_clean
+                        'id': vuelto_ingreso_id,
+                        'fecha': fecha_val,
+                        'prov': prov_val,
+                        'neto': vuelto_monto,
+                        'total': vuelto_monto,
+                        'cobrado': vuelto_monto,
+                        'fcobro': fecha_val,
+                        'medio': medio_str,
+                        'obs': f"Vuelto por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})"
                     })
-                    if res.rowcount > 0:
-                        found = True
-            except Exception as e:
-                print(f"[DataManager] Error marking cheque propio as debitado in Supabase: {e}")
+                else:
+                    saldo_favor_egr_id = self._db().next_id_in_tx(conn, 'egresos', 'EGR', 'id_egreso')
+                    conn.execute(text("""
+                        INSERT INTO egresos (
+                            id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
+                            proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
+                            empleado, descripcion, cantidad_litros, neto, iva,
+                            total, estado_pago, importe_pagado, fecha_pago, medio_pago,
+                            saldo, observaciones, created_at, updated_at
+                        ) VALUES (
+                            :id, CAST(:fecha AS date), CAST(:fecha AS date), :cat, :subcat,
+                            :prov, :cuit, :tipo_comp, :nro_comp, '',
+                            '', :desc, NULL, :neto, 0.0,
+                            :total, 'Pagado', :pagado, CAST(:fecha AS date), :medio,
+                            0.0, :obs, NOW(), NOW()
+                        )
+                    """), {
+                        'id': saldo_favor_egr_id,
+                        'fecha': fecha_val,
+                        'cat': 'Entrega a Cuenta C/C',
+                        'subcat': 'Saldo a Favor C/C',
+                        'prov': prov_val,
+                        'cuit': payload.get('cuit', ''),
+                        'tipo_comp': 'Comprobante Interno',
+                        'nro_comp': f"CC-{new_id}",
+                        'desc': f"Saldo a favor C/C generado por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})",
+                        'neto': diferencia,
+                        'total': diferencia,
+                        'pagado': diferencia,
+                        'medio': f"Cheque N° {nro_cheque} (Diferencia sobrepago)",
+                        'obs': f"Diferencia de cheque ${monto_cheque:,.2f} vs ${total_val:,.2f} egreso."
+                    })
 
-        # 2. Excel Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'CHEQUES' in wb.sheetnames:
-                ws_c = wb['CHEQUES']
-                target_row = None
-                for r in range(5, ws_c.max_row + 1):
-                    if str(ws_c.cell(r, 1).value or '').strip().lower() == cid_clean.lower():
-                        target_row = r
-                        break
-                if target_row:
-                    found = True
-                    ws_c.cell(target_row, 11, 'Debitado / Cobrado por Banco')
-                    ws_c.cell(target_row, 13, f_str)
-                    curr_obs = str(ws_c.cell(target_row, 16).value or '')
-                    ws_c.cell(target_row, 16, f"{curr_obs} | [Debitado en banco el {f_str}]".strip(' |'))
-                    wb.save(self.excel_path)
-        except Exception as e:
-            print(f"[DataManager] Warning updating Excel on marcar_cheque_propio_debitado: {e}")
+            return {
+                "status": "success",
+                "id": new_id,
+                "vuelto_cheque_id": vuelto_cheque_id,
+                "vuelto_ingreso_id": vuelto_ingreso_id,
+                "saldo_favor_egreso_id": saldo_favor_egr_id
+            }
 
-        if not found:
-            return {"status": "error", "message": f"Cheque {cheque_id} no encontrado."}
-
-        self._invalidate_cache()
-        return {"status": "success", "id": cid_clean, "estado": "Debitado / Pagado"}
+        return self._run_tx('add_egreso', _tx)
 
     def get_configuracion(self):
-        """Returns key-value dictionary of configuration parameters from Supabase (with Excel fallback)."""
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.connect() as conn:
-                    res = conn.execute(text("SELECT clave, valor, categoria FROM configuracion WHERE activo = true ORDER BY CASE WHEN categoria = 'general' THEN 1 ELSE 0 END ASC"))
-                    cfg = {}
-                    for row in res.fetchall():
-                        if row[0]:
-                            cfg[str(row[0]).strip().lower()] = str(row[1] or '').strip()
-                    if cfg:
-                        return cfg
-            except Exception as e:
-                print(f"[get_configuracion Supabase Error] {e}")
-
-        wb = self.load_wb(data_only=True)
-        if 'CONFIGURACION' not in wb.sheetnames:
-            return {}
-        ws = wb['CONFIGURACION']
-        cfg = {}
-        for r in range(5, ws.max_row + 1):
-            param = str(ws.cell(r, 1).value or '').strip().lower()
-            val = str(ws.cell(r, 2).value or '').strip()
-            if param and param not in ['activo', 'inactivo']:
-                cfg[param] = val
-        return cfg
+        """Returns key-value dictionary of configuration parameters exclusively from Supabase."""
+        with self._read_conn() as conn:
+            res = conn.execute(
+                text("SELECT clave, valor, categoria FROM configuracion WHERE activo = true ORDER BY CASE WHEN categoria = 'general' THEN 1 ELSE 0 END ASC")
+            )
+            cfg = {}
+            for row in res.fetchall():
+                if row[0]:
+                    cfg[str(row[0]).strip().lower()] = str(row[1] or '').strip()
+            return cfg
 
     def save_configuracion(self, cfg_data):
-        """Saves configuration key-values to Supabase configuracion table and Excel mirror."""
-        # 1. Supabase Master Update
-        if self.supabase_service and self.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with self.supabase_service.engine.begin() as conn:
-                    for key, value in cfg_data.items():
-                        k_clean = str(key).strip().lower()
-                        val_str = str(value).strip()
-                        conn.execute(text("DELETE FROM configuracion WHERE LOWER(clave) = :k"), {'k': k_clean})
-                        conn.execute(text("""
-                            INSERT INTO configuracion (clave, valor, categoria, activo, created_at)
-                            VALUES (:k, :v, 'general', true, NOW())
-                        """), {'k': k_clean, 'v': val_str})
-            except Exception as e:
-                print(f"[save_configuracion Supabase Error] {e}")
-
-        # 2. Excel Safe Mirror
-        try:
-            wb = self.load_wb(data_only=False)
-            if 'CONFIGURACION' not in wb.sheetnames:
-                ws = wb.create_sheet('CONFIGURACION')
-                ws.cell(4, 1, 'Parámetro')
-                ws.cell(4, 2, 'Valor')
-            else:
-                ws = wb['CONFIGURACION']
-
-            row_map = {}
-            for r in range(5, ws.max_row + 1):
-                p = str(ws.cell(r, 1).value or '').strip().lower()
-                if p and p not in ['activo', 'inactivo']:
-                    row_map[p] = r
-
-            for key, value in cfg_data.items():
+        """Saves configuration key-values exclusively to Supabase configuracion table."""
+        def _tx(conn):
+            for key, value in (cfg_data or {}).items():
                 k_clean = str(key).strip().lower()
                 val_str = str(value).strip()
-                if k_clean in row_map:
-                    r_idx = row_map[k_clean]
-                    ws.cell(r_idx, 2, val_str)
-                else:
-                    next_r = max(5, ws.max_row + 1)
-                    ws.cell(next_r, 1, str(key).strip())
-                    ws.cell(next_r, 2, val_str)
-                    row_map[k_clean] = next_r
+                conn.execute(text("DELETE FROM configuracion WHERE LOWER(clave) = :k AND categoria = 'general'"), {'k': k_clean})
+                conn.execute(text("""
+                    INSERT INTO configuracion (clave, valor, categoria, activo, created_at)
+                    VALUES (:k, :v, 'general', true, NOW())
+                """), {'k': k_clean, 'v': val_str})
+            return {"status": "success", "message": "Configuración guardada exitosamente."}
 
-            wb.save(self.excel_path)
-            self._invalidate_cache()
-        except Exception as e:
-            print(f"[save_configuracion Excel Warning] {e}")
-
-        return {"status": "success", "message": "Configuración guardada exitosamente."}
+        return self._run_tx("save_configuracion", _tx)
 
 
 

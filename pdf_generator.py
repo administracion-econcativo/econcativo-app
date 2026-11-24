@@ -410,20 +410,32 @@ def generate_recibo_pdf(recibo_data):
         story.append(Paragraph("DETALLE DE LA OPERACIÓN Y SERVICIO REALIZADO", label_style))
         story.append(Spacer(1, 4))
 
+        fd_single = (recibo_data.get('facturas_detalle') or [{}])[0]
+        tot_fact_single = float(fd_single.get('total') or recibo_data.get('total') or 0)
+        imp_rec_single = float(fd_single.get('importe_cobrado') or recibo_data.get('importe_cobrado') or tot_fact_single)
+
         op_table_data = [
-            [Paragraph("<b>ID Operación</b>", label_style), Paragraph("<b>Chofer / Operador</b>", label_style), Paragraph("<b>Unidad / Maquinaria</b>", label_style), Paragraph("<b>Detalle / Actividad</b>", label_style)],
+            [
+                Paragraph("<b>ID Operación</b>", label_style),
+                Paragraph("<b>Chofer / Unidad</b>", label_style),
+                Paragraph("<b>Detalle / Actividad</b>", label_style),
+                Paragraph("<b>Total Factura ($)</b>", label_style),
+                Paragraph("<b>Monto Imputado ($)</b>", label_style),
+            ],
             [
                 Paragraph(str(recibo_data.get('ingreso_id', '-')), val_style),
-                Paragraph(str(recibo_data.get('chofer', '-')), val_style),
-                Paragraph(str(recibo_data.get('unidad', '-')), val_style),
-                Paragraph(str(recibo_data.get('actividad', '-')), val_style)
+                Paragraph(f"{recibo_data.get('chofer', '-')} / {recibo_data.get('unidad', '-')}", val_style),
+                Paragraph(str(recibo_data.get('actividad', '-')), val_style),
+                Paragraph(f"${tot_fact_single:,.2f}", val_style),
+                Paragraph(f"<b>${imp_rec_single:,.2f}</b>", val_style),
             ]
         ]
-        op_table = Table(op_table_data, colWidths=[100, 140, 120, 180])
+        op_table = Table(op_table_data, colWidths=[80, 120, 150, 95, 95])
         op_table.setStyle(TableStyle([
             ('BACKGROUND', (0,0), (-1,0), LIGHT_BG),
             ('PADDING', (0,0), (-1,-1), 6),
             ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#E2E8F0')),
+            ('ALIGN', (3,0), (-1,-1), 'RIGHT'),
             ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
         ]))
         story.append(op_table)
@@ -438,7 +450,8 @@ def generate_recibo_pdf(recibo_data):
 
     medios_dict = recibo_data.get('medios_pago_dict', {})
     if not medios_dict:
-        medios_rows.append([Paragraph(str(recibo_data.get('medio_cobro', 'Transferencia Bancaria')), val_style), Paragraph(f"${recibo_data.get('total', 0):,.2f}", val_style)])
+        fallback_val = recibo_data.get('importe_cobrado') or recibo_data.get('total', 0)
+        medios_rows.append([Paragraph(str(recibo_data.get('medio_cobro', 'Transferencia Bancaria')), val_style), Paragraph(f"${fallback_val:,.2f}", val_style)])
     else:
         for m_name, m_val in medios_dict.items():
             if m_val > 0:

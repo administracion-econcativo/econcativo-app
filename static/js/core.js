@@ -2,18 +2,240 @@
  * ECONCATIVO - Core State, Helpers & Global Utilities
  */
 
-// Interceptor global para redirección automática si la sesión expira (401)
+// Gestión global de estado de conexión con Supabase e Idempotencia en escrituras
+window._pendingIdempotencyKeys = window._pendingIdempotencyKeys || {};
+window._lastUnconfirmedOp = null;
+
+function _generateIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return 'op-' + window.crypto.randomUUID();
+    }
+    return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function showDbOutageBanner(message, options) {
+    const opts = options || {};
+    let banner = document.getElementById('db-outage-banner');
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'db-outage-banner';
+        banner.setAttribute('role', 'alert');
+        banner.style.cssText = [
+            'position:fixed', 'top:0', 'left:0', 'right:0', 'z-index:99999',
+            'padding:12px 20px', 'display:flex', 'align-items:center', 'justify-content:space-between',
+            'gap:12px', 'font-family:Inter,system-ui,sans-serif', 'font-size:14px',
+            'box-shadow:0 4px 14px rgba(0,0,0,0.25)'
+        ].join(';');
+        document.body.prepend(banner);
+    }
+    const isUnconfirmed = !!opts.unconfirmed;
+    banner.style.background = isUnconfirmed ? '#92400e' : '#991b1b';
+    banner.style.color = '#ffffff';
+
+    const title = isUnconfirmed
+        ? '⚠️ Guardado sin confirmar (corte de conexión)'
+        : '🚨 Sin conexión con la base de datos (Supabase)';
+    const safeMsg = String(message || 'No hay conexión con la base de datos. No se guardaron datos locales.');
+    const keyHtml = opts.idempotencyKey
+        ? `<button type="button" id="btn-verify-unconfirmed-op" style="background:#fff;color:#78350f;border:none;border-radius:6px;padding:6px 12px;font-weight:700;cursor:pointer;">Verificar estado</button>`
+        : '';
+
+    banner.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <strong>${title}:</strong>
+            <span>${safeMsg}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+            ${keyHtml}
+            <button type="button" id="btn-retry-db-status" style="background:rgba(255,255,255,0.18);color:#fff;border:1px solid rgba(255,255,255,0.4);border-radius:6px;padding:6px 12px;font-weight:600;cursor:pointer;">Reintentar conexión</button>
+        </div>
+    `;
+    banner.style.display = 'flex';
+
+    const btnVerify = document.getElementById('btn-verify-unconfirmed-op');
+    if (btnVerify && opts.idempotencyKey) {
+        btnVerify.onclick = async () => {
+            try {
+                const r = await fetch(`/api/operaciones/estado/${encodeURIComponent(opts.idempotencyKey)}`);
+                const d = await r.json();
+                if (r.ok && d.found) {
+                    hideDbOutageBanner();
+                    if (typeof showToast === 'function') {
+                        showToast('La operación SÍ se guardó en Supabase. No hace falta reintentar (se evitó duplicar).', 'success');
+                    }
+                    if (opts.fingerprint) delete window._pendingIdempotencyKeys[opts.fingerprint];
+                } else if (r.ok && !d.found) {
+                    hideDbOutageBanner();
+                    if (typeof showToast === 'function') {
+                        showToast('La operación NO se llegó a guardar en Supabase. Podés reintentar de forma segura.', 'info');
+                    }
+                }
+            } catch (e) {
+                if (typeof showToast === 'function') {
+                    showToast('Todavía no hay conexión con Supabase para verificar el estado.', 'error');
+                }
+            }
+        };
+    }
+
+    const btnRetry = document.getElementById('btn-retry-db-status');
+    if (btnRetry) {
+        btnRetry.onclick = async () => {
+            try {
+                const r = await fetch('/api/db/status');
+                if (r.ok) {
+                    hideDbOutageBanner();
+                    if (typeof showToast === 'function') showToast('Conexión con Supabase restablecida.', 'success');
+                }
+            } catch (e) {
+                // Banner stays visible
+            }
+        };
+    }
+}
+
+function hideDbOutageBanner() {
+    const banner = document.getElementById('db-outage-banner');
+    if (banner) banner.style.display = 'none';
+}
+
+window.showDbOutageBanner = showDbOutageBanner;
+window.hideDbOutageBanner = hideDbOutageBanner;
+
+async function downloadCurrentModuleExcel() {
+    const activeSection = document.querySelector('section.tab-content:not(.hidden)');
+    const rawId = activeSection ? activeSection.id.replace(/^tab-/, '') : 'dashboard';
+    let url = '/api/backup/download';
+
+    if (rawId && rawId !== 'dashboard') {
+        const params = new URLSearchParams();
+        if (rawId === 'cuentas_corrientes') {
+            const cliEl = document.getElementById('cc-cliente-select');
+            if (cliEl && cliEl.value) params.set('cliente', cliEl.value);
+            const desdeEl = document.getElementById('cc-fecha-desde');
+            const hastaEl = document.getElementById('cc-fecha-hasta');
+            if (desdeEl && desdeEl.value) params.set('desde', desdeEl.value);
+            if (hastaEl && hastaEl.value) params.set('hasta', hastaEl.value);
+        }
+        const qs = params.toString();
+        url = `/api/reportes/excel/${encodeURIComponent(rawId)}` + (qs ? `?${qs}` : '');
+    } else if (window.CURRENT_USER_ROLE !== 'Administrador') {
+        url = '/api/reportes/excel/ingresos';
+    }
+
+    try {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+            let msg = 'No se pudo generar el reporte Excel.';
+            try {
+                const err = await resp.json();
+                if (err && err.message) msg = err.message;
+            } catch (_) {}
+            if (typeof showToast === 'function') showToast(msg, 'error');
+            return;
+        }
+        const blob = await resp.blob();
+        const disp = resp.headers.get('Content-Disposition') || '';
+        const m = disp.match(/filename="?([^"]+)"?/i);
+        const filename = m ? m[1] : `ECONCATIVO_${rawId}.xlsx`;
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+        if (typeof showToast === 'function') showToast(`Reporte Excel descargado: ${filename}`, 'success');
+    } catch (e) {
+        if (typeof showToast === 'function') showToast('Error de conexión al descargar reporte Excel.', 'error');
+    }
+}
+window.downloadCurrentModuleExcel = downloadCurrentModuleExcel;
+
+// Interceptor global para redirección 401, aviso de corte de Supabase (503) e idempotencia en escrituras
 if (!window._fetchInterceptorInstalled) {
     window._fetchInterceptorInstalled = true;
     const originalFetch = window.fetch;
     window.fetch = async function(...args) {
+        const input = args[0];
+        const init = (args[1] && typeof args[1] === 'object') ? Object.assign({}, args[1]) : {};
+        const url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+        const method = String(init.method || 'GET').toUpperCase();
+        const isApiCall = url.includes('/api/');
+        const isMutatingApi = isApiCall && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !url.includes('/api/login');
+
+        let fingerprint = null;
+        let idemKey = null;
+
+        if (isMutatingApi) {
+            const headers = new Headers(init.headers || {});
+            if (!headers.has('X-Idempotency-Key')) {
+                const bodyKey = (typeof init.body === 'string') ? init.body : '';
+                fingerprint = `${method}:${url}:${bodyKey}`;
+                idemKey = window._pendingIdempotencyKeys[fingerprint];
+                if (!idemKey) {
+                    idemKey = _generateIdempotencyKey();
+                    window._pendingIdempotencyKeys[fingerprint] = idemKey;
+                }
+                headers.set('X-Idempotency-Key', idemKey);
+                init.headers = headers;
+                args[1] = init;
+            } else {
+                idemKey = headers.get('X-Idempotency-Key');
+            }
+        }
+
         try {
             const response = await originalFetch.apply(this, args);
             if (response.status === 401 && !window.location.pathname.startsWith('/login')) {
                 window.location.href = '/login?expired=1';
             }
+
+            if (isApiCall && response.status === 503) {
+                try {
+                    const cloned = response.clone();
+                    const errData = await cloned.json();
+                    const isUnconfirmed = errData.error_code === 'WRITE_UNCONFIRMED' || !!errData.unconfirmed;
+                    if (isUnconfirmed) {
+                        window._lastUnconfirmedOp = {
+                            idempotencyKey: errData.idempotency_key || idemKey,
+                            fingerprint: fingerprint,
+                            url: url
+                        };
+                    } else if (fingerprint && !isUnconfirmed) {
+                        // Falló antes de escribir: conservar key igual es seguro (o limpiar)
+                    }
+                    showDbOutageBanner(errData.message, {
+                        unconfirmed: isUnconfirmed,
+                        idempotencyKey: errData.idempotency_key || idemKey,
+                        fingerprint: fingerprint
+                    });
+                } catch (_) {
+                    showDbOutageBanner('Sin conexión con la base de datos (Supabase). No se guardaron datos locales.');
+                }
+            } else if (isApiCall && response.ok) {
+                if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
+                    delete window._pendingIdempotencyKeys[fingerprint];
+                }
+                hideDbOutageBanner();
+            } else if (isMutatingApi && response.status >= 400 && response.status < 500) {
+                // Validation error (400/403/404): clear pending key so edited retry gets a fresh key
+                if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
+                    delete window._pendingIdempotencyKeys[fingerprint];
+                }
+            }
+
             return response;
         } catch (err) {
+            if (isMutatingApi && idemKey) {
+                window._lastUnconfirmedOp = { idempotencyKey: idemKey, fingerprint: fingerprint, url: url };
+                showDbOutageBanner(
+                    'Se perdió la conexión durante el guardado. Verificá el estado antes de reintentar para evitar duplicados.',
+                    { unconfirmed: true, idempotencyKey: idemKey, fingerprint: fingerprint }
+                );
+            } else if (isApiCall) {
+                showDbOutageBanner('No se pudo conectar con el servidor o la base de datos. No se guardaron datos locales.');
+            }
             throw err;
         }
     };

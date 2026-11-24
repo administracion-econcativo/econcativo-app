@@ -8,6 +8,8 @@ from flask import Flask, render_template, jsonify, request, send_file, make_resp
 from data_manager import DataManager
 from email_manager import EmailManager
 from pdf_generator import generate_presupuesto_pdf, generate_resumen_cuenta_corriente_pdf
+from excel_exporter import build_full_backup_workbook, build_module_report_workbook
+from supabase_db import DatabaseUnavailableError, WriteUnconfirmedError
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
 app.secret_key = os.environ.get('SECRET_KEY', 'econcativo_secret_key_2026_auth')
@@ -21,13 +23,29 @@ except Exception:
     pass
 
 db = DataManager()
-db.init_default_users()
+try:
+    db.init_default_users()
+except DatabaseUnavailableError as _boot_err:
+    print(f"[App] Aviso al iniciar: base de datos Supabase no disponible ({_boot_err})")
 email_mgr = EmailManager(db)
 
 PUBLIC_PATHS = ['/login', '/api/login', '/favicon.ico', '/health', '/api/health', '/api/db/status']
 
 @app.before_request
-def check_authentication():    
+def check_authentication():
+    # Capturar clave de idempotencia (header o body) para escrituras seguras ante cortes de conexión
+    idem_key = request.headers.get('X-Idempotency-Key')
+    if not idem_key and request.is_json:
+        try:
+            body_tmp = request.get_json(silent=True) or {}
+            if isinstance(body_tmp, dict):
+                idem_key = body_tmp.get('idempotency_key')
+        except (DatabaseUnavailableError, WriteUnconfirmedError):
+            raise
+        except Exception:
+            idem_key = None
+    db.set_request_idempotency_key(idem_key)
+
     path = request.path
     if path in PUBLIC_PATHS or path.startswith('/static/'):
         return None
@@ -38,6 +56,32 @@ def check_authentication():
         return redirect(url_for('login_page', expired=1))
     
     session.modified = True
+
+@app.teardown_request
+def clear_request_idempotency(exception=None):
+    db.set_request_idempotency_key(None)
+
+@app.errorhandler(DatabaseUnavailableError)
+def handle_db_unavailable(err):
+    return jsonify({
+        "status": "error",
+        "error_code": "DB_UNAVAILABLE",
+        "db_unavailable": True,
+        "unconfirmed": False,
+        "message": str(err) or "Sin conexión con la base de datos (Supabase). No se guardaron datos locales; reintentá cuando vuelva la conexión."
+    }), 503
+
+@app.errorhandler(WriteUnconfirmedError)
+def handle_write_unconfirmed(err):
+    return jsonify({
+        "status": "error",
+        "error_code": "WRITE_UNCONFIRMED",
+        "db_unavailable": True,
+        "unconfirmed": True,
+        "operacion": getattr(err, 'operacion', None),
+        "idempotency_key": getattr(err, 'idempotency_key', None),
+        "message": str(err)
+    }), 503
 
 @app.after_request
 def add_no_cache_headers(response):
@@ -87,6 +131,8 @@ def api_pdf_manual_instructivo():
         if not os.path.exists(pdf_path):
             return jsonify({"status": "error", "message": "Manual instructivo no encontrado."}), 404
         return send_file(pdf_path, mimetype='application/pdf', as_attachment=False, download_name='Instructivo_Manual_ECONCATIVO.pdf')
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -109,9 +155,22 @@ def api_db_status():
     if hasattr(db, 'supabase_service') and db.supabase_service:
         is_sb = db.supabase_service.is_connected()
     return jsonify({
+        "status": "success" if is_sb else "error",
+        "engine": "Supabase PostgreSQL" if is_sb else "Sin conexión a Supabase",
+        "supabase_connected": is_sb,
+        "db_unavailable": not is_sb,
+        "message": "Conectado a Supabase PostgreSQL." if is_sb else "Sin conexión con la base de datos Supabase. Los datos no se guardan en Excel local."
+    }), (200 if is_sb else 503)
+
+@app.route('/api/operaciones/estado/<idem_key>', methods=['GET'])
+def api_operacion_estado(idem_key):
+    """Permite verificar si una escritura interrumpida llegó a confirmarse en Supabase."""
+    status_info = db._db().get_idempotency_status(idem_key)
+    return jsonify({
         "status": "success",
-        "engine": "Supabase PostgreSQL" if is_sb else "Excel Local (Fallback)",
-        "supabase_connected": is_sb
+        "idempotency_key": idem_key,
+        "found": bool(status_info),
+        "operation": status_info
     })
 
 
@@ -121,6 +180,8 @@ def api_dashboard():
         anio = request.args.get('anio', 'todos')
         data = db.get_dashboard_data(anio=anio)
         return jsonify({"status": "success", "data": data})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -129,6 +190,8 @@ def api_masters():
     try:
         masters = db.get_master_lists()
         return jsonify({"status": "success", "data": masters})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -139,6 +202,8 @@ def api_add_categoria():
         cat_name = data.get('categoria')
         res = db.add_categoria(cat_name)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -165,6 +230,8 @@ def api_get_sheet(sheet_name):
 
         headers, rows = db.get_sheet_data(s_upper)
         return jsonify({"status": "success", "headers": headers, "rows": rows})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -174,6 +241,8 @@ def api_get_presupuestos():
     try:
         headers, rows = db.get_presupuestos()
         return jsonify({"status": "success", "headers": headers, "rows": rows})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -211,6 +280,8 @@ def api_add_presupuesto():
 
         res = db.add_presupuesto(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -250,6 +321,8 @@ def api_update_presupuesto():
 
         res = db.update_presupuesto(p_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -262,6 +335,8 @@ def api_delete_presupuesto():
             return jsonify({"status": "error", "message": "ID de presupuesto requerido"}), 400
         res = db.delete_presupuesto(p_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -274,6 +349,8 @@ def api_aprobar_presupuesto():
             return jsonify({"status": "error", "message": "ID de presupuesto requerido"}), 400
         res = db.aprobar_presupuesto(p_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -286,6 +363,8 @@ def api_rechazar_presupuesto():
             return jsonify({"status": "error", "message": "ID de presupuesto requerido"}), 400
         res = db.rechazar_presupuesto(p_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -317,6 +396,8 @@ def api_pdf_presupuesto(p_id):
             import json
             try:
                 pdata['items'] = json.loads(items_str)
+            except (DatabaseUnavailableError, WriteUnconfirmedError):
+                raise
             except Exception:
                 pass
 
@@ -325,6 +406,8 @@ def api_pdf_presupuesto(p_id):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Presupuesto_{p_id}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -341,6 +424,8 @@ def api_pdf_recibo(target_id):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f"inline; filename=Recibo_{rdata.get('recibo_id', target_id)}.pdf"
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -351,6 +436,8 @@ def api_add_viaje():
         payload = request.json or {}
         res = db.add_viaje(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -363,6 +450,8 @@ def api_update_viaje():
             return jsonify({"status": "error", "message": "ID de viaje requerido"}), 400
         res = db.update_viaje(v_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -375,6 +464,8 @@ def api_finalizar_viaje():
             return jsonify({"status": "error", "message": "ID de viaje requerido"}), 400
         res = db.finalizar_viaje(v_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -402,6 +493,8 @@ def api_add_adelanto_viaje():
             cheque_vencimiento=cheque_vencimiento
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -416,6 +509,8 @@ def api_add_adicional_viaje():
         monto = payload.get('monto')
         res = db.add_adicional_viaje(v_id, concepto, monto)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -426,6 +521,8 @@ def api_viaje_summary(vid):
         if not summary:
             return jsonify({"status": "error", "message": f"Resumen no encontrado para viaje {vid}"}), 404
         return jsonify({"status": "success", "summary": summary})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -441,6 +538,8 @@ def api_viaje_resumen_pdf(vid):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Resumen_Facturacion_{vid}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -453,6 +552,8 @@ def api_delete_viaje():
             return jsonify({"status": "error", "message": "ID de viaje requerido"}), 400
         res = db.delete_viaje(v_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -490,6 +591,8 @@ def api_pdf_viaje(vid):
                                     if pit.get('ubicacion') and origen_val in ('', 'POR DEFINIR', '-'):
                                         origen_val = str(pit.get('ubicacion')).strip()
                                         destino_val = str(pit.get('ubicacion')).strip()
+                except (DatabaseUnavailableError, WriteUnconfirmedError):
+                    raise
                 except Exception:
                     pass
 
@@ -513,6 +616,8 @@ def api_pdf_viaje(vid):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Hoja_de_Ruta_{vid}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -525,6 +630,8 @@ def api_pasar_a_ingresos():
             return jsonify({"status": "error", "message": "ID de ingreso requerido"}), 400
         res = db.pasar_a_ingresos(i_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -535,6 +642,8 @@ def api_add_cliente():
         payload = request.json or {}
         res = db.add_cliente(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -545,6 +654,8 @@ def api_update_cliente():
         c_id = payload.get('id') or payload.get('id_cliente')
         res = db.update_cliente(c_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -555,6 +666,8 @@ def api_delete_cliente():
         c_id = payload.get('id') or payload.get('id_cliente')
         res = db.delete_cliente(c_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -568,6 +681,8 @@ def api_add_unidad():
         payload['patente'] = patente
         res = db.add_unidad(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -584,6 +699,8 @@ def api_update_unidad():
         payload['patente'] = patente
         res = db.update_unidad(u_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -596,6 +713,8 @@ def api_delete_unidad():
             return jsonify({"status": "error", "message": "ID de unidad requerido"}), 400
         res = db.delete_unidad(u_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -614,6 +733,8 @@ def api_add_empleado():
                 payload['comision_pct'] = 0.0
         res = db.add_empleado(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -635,6 +756,8 @@ def api_update_empleado():
                 payload['comision_pct'] = 0.0
         res = db.update_empleado(e_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -647,6 +770,8 @@ def api_delete_empleado():
             return jsonify({"status": "error", "message": "ID de empleado requerido"}), 400
         res = db.delete_empleado(e_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -660,6 +785,8 @@ def api_toggle_empleado_estado():
             return jsonify({"status": "error", "message": "ID de empleado requerido"}), 400
         res = db.update_empleado(e_id, {'estado': nuevo_estado})
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -675,6 +802,8 @@ def api_liquidaciones_empleados():
             quincena=quincena, mes=mes, anio=anio, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta
         )
         return jsonify({"status": "success", "data": liquidaciones})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -693,6 +822,8 @@ def api_get_novedades_personal():
             fecha_desde=fecha_desde, fecha_hasta=fecha_hasta
         )
         return jsonify({"status": "success", "data": novedades})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -702,6 +833,8 @@ def api_add_novedad_personal():
         payload = request.json or {}
         res = db.add_novedad_personal(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -712,6 +845,8 @@ def api_delete_novedad_personal():
         nov_id = payload.get('id') or payload.get('nov_id')
         res = db.delete_novedad_personal(nov_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -720,6 +855,8 @@ def api_get_cheques_disponibles():
     try:
         disponibles = db.get_available_cheques()
         return jsonify({"status": "success", "data": disponibles})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -750,6 +887,8 @@ def api_pdf_planilla_liquidaciones():
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Planilla_Liquidacion_Sueldos_{quincena}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -790,6 +929,8 @@ def api_pdf_liquidacion_individual(eid):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Recibo_Sueldo_{eid}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -799,6 +940,8 @@ def api_confirmar_liquidacion():
         payload = request.json or {}
         res = db.confirmar_liquidacion(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -813,6 +956,8 @@ def api_historial_liquidaciones():
             mes=mes, anio=anio, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta
         )
         return jsonify({"status": "success", "data": data})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -825,6 +970,8 @@ def api_delete_liquidacion():
             return jsonify({"status": "error", "message": "ID de liquidación requerido"}), 400
         res = db.delete_liquidacion_historica(lid)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -834,6 +981,8 @@ def api_get_ordenes_compra():
     try:
         rows = db.get_ordenes_compra()
         return jsonify({"status": "success", "data": rows})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -843,6 +992,8 @@ def api_add_orden_compra():
         payload = request.json or {}
         res = db.add_orden_compra(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -855,6 +1006,8 @@ def api_update_orden_compra():
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.update_orden_compra(oid, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -867,6 +1020,8 @@ def api_confirmar_pago_orden_compra():
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.confirmar_pago_orden_compra(oid, pdata=payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -879,6 +1034,8 @@ def api_delete_orden_compra():
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.delete_orden_compra(oid)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -903,6 +1060,8 @@ def api_proveedor_resumen_pdf():
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Resumen_Proveedor_{safe_name}_{period_str}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -925,6 +1084,8 @@ def api_get_proveedor_saldo(prov_nombre):
             "tot_pagado": summary.get('total_pagado', 0.0),
             "estado_label": summary.get('saldo_label', '')
         })
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -963,6 +1124,8 @@ def api_pdf_orden_compra(oid):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Orden_Compra_{oid}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -972,6 +1135,8 @@ def api_get_cheques():
     try:
         data = db.get_cheques()
         return jsonify({"status": "success", "data": data})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -984,6 +1149,8 @@ def api_update_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.update_cheque(cid, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -996,6 +1163,8 @@ def api_usar_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.usar_cheque(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1008,6 +1177,8 @@ def api_revertir_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.revertir_uso_cheque(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1020,6 +1191,8 @@ def api_regularizar_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.regularizar_cheque(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1032,6 +1205,8 @@ def api_representar_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.representar_cheque(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1044,6 +1219,8 @@ def api_incobrable_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.marcar_incobrable_cheque(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1056,6 +1233,8 @@ def api_delete_cheque():
             return jsonify({"status": "error", "message": "ID de cheque requerido"}), 400
         res = db.delete_cheque(cid)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1067,6 +1246,8 @@ def api_get_cuenta_corriente(cliente_nombre):
         f_hasta = request.args.get('fecha_hasta')
         res = db.get_cuenta_corriente_cliente(cliente_nombre, f_desde, f_hasta)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1075,6 +1256,8 @@ def api_unpaid_invoices_cuenta_corriente(cliente_nombre):
     try:
         invoices = db.get_unpaid_invoices_client(cliente_nombre)
         return jsonify({"status": "success", "data": invoices})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1084,6 +1267,8 @@ def api_add_pago_cuenta_corriente():
         payload = request.json or {}
         res = db.add_pago_cuenta_corriente(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1100,6 +1285,8 @@ def api_pdf_cuenta_corriente(cliente_nombre):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Resumen_Cuenta_Corriente_{safe_name}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1127,6 +1314,8 @@ def api_add_proveedor():
         if res.get('status') == 'error':
             return jsonify(res), 400
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1158,6 +1347,8 @@ def api_update_proveedor():
         if res.get('status') == 'error':
             return jsonify(res), 400
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1168,6 +1359,8 @@ def api_delete_proveedor():
         p_id = payload.get('id') or payload.get('id_proveedor')
         res = db.delete_proveedor(p_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1180,6 +1373,8 @@ def api_add_usuario():
         payload = request.json or {}
         res = db.add_usuario(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1193,6 +1388,8 @@ def api_change_password_usuario():
         pwd = payload.get('password') or payload.get('new_password')
         res = db.update_usuario_password(uid, pwd)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1206,6 +1403,8 @@ def api_toggle_estado_usuario():
         current_uid = session.get('user_id')
         res = db.toggle_usuario_estado(uid, current_uid)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1219,6 +1418,8 @@ def api_delete_usuario():
         current_uid = session.get('user_id')
         res = db.delete_usuario(uid, current_uid)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1235,6 +1436,8 @@ def api_update_ingreso_factura():
             return jsonify(res)
         res = db.update_ingreso_factura(i_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1247,6 +1450,8 @@ def api_registrar_cobro_ingreso():
             return jsonify({"status": "error", "message": "ID de ingreso requerido"}), 400
         res = db.registrar_cobro_ingreso(i_id, payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1260,89 +1465,8 @@ def api_delete_ingreso():
         delete_cascade = bool(payload.get('delete_viaje_cascade', False))
         res = db.delete_ingreso_factura(i_id, delete_viaje_cascade=delete_cascade)
         return jsonify(res)
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-@app.route('/api/ingresos/add', methods=['POST'])
-def api_add_ingreso():
-    try:
-        payload = request.json or {}
-        wb = db.load_wb(data_only=False)
-        ws = wb['INGRESOS']
-        next_row = ws.max_row + 1
-        new_id = f"ING-{next_row - 4:06d}"
-        
-        cliente = payload.get('cliente', '')
-        cuit = payload.get('cuit', '')
-        if not cuit:
-            try:
-                masters = db.get_master_lists()
-                cli_info = masters.get('clientes_dict', {}).get(cliente, {})
-                cuit = cli_info.get('cuit', '')
-            except Exception:
-                cuit = ''
-
-        tipo_comp = payload.get('tipo_comprobante', 'Factura A')
-        nro_fact = payload.get('nro_factura', '')
-        fecha = payload.get('fecha', datetime.now().strftime('%Y-%m-%d'))
-        concepto = payload.get('concepto', 'Servicio de Flete')
-        neto = float(payload.get('neto', 0))
-        raw_iva = payload.get('iva_pct')
-        iva_pct = float(raw_iva) if (raw_iva is not None and str(raw_iva).strip() != '') else 21.0
-        iva = neto * (iva_pct / 100.0)
-        total = float(payload.get('total', 0))
-        if total <= 0:
-            total = neto + iva
-
-        est_cobro = payload.get('estado_cobro', 'PENDIENTE')
-        imp_cobrado = 0.0
-        saldo_remanente = total
-        
-        # Auto-absorb Saldo a Favor if client has credit balance in C/C
-        try:
-            cc_info = db.get_cuenta_corriente_cliente(cliente)
-            saldo_cc = cc_info.get('saldo_final', 0.0)
-            if saldo_cc < 0 and total > 0:
-                saldo_favor = abs(saldo_cc)
-                imp_cobrado = min(total, saldo_favor)
-                saldo_remanente = max(0.0, total - imp_cobrado)
-                if imp_cobrado >= total:
-                    est_cobro = 'COBRADO'
-                else:
-                    est_cobro = 'COBRADO PARCIAL'
-        except Exception:
-            pass
-
-        row_dict = {
-            1: new_id,
-            2: fecha,
-            3: tipo_comp,
-            4: '0001',
-            5: nro_fact,
-            6: cliente,
-            7: cuit,
-            8: concepto,
-            9: payload.get('chofer', ''),
-            10: payload.get('unidad', ''),
-            11: 0,
-            12: 0,
-            13: neto,
-            14: iva_pct,
-            15: iva,
-            16: total,
-            17: est_cobro,
-            18: imp_cobrado,
-            19: fecha if imp_cobrado > 0 else '',
-            20: 'Saldo a Favor C/C' if imp_cobrado > 0 else '',
-            21: saldo_remanente,
-            22: 'CC-AUTO-ABSORB' if imp_cobrado > 0 else '',
-            28: payload.get('observaciones', '')
-        }
-        for col_idx, val in row_dict.items():
-            ws.cell(next_row, col_idx, val)
-
-        wb.save(db.excel_path)
-        return jsonify({"status": "success", "id": new_id, "estado": est_cobro, "cobrado": imp_cobrado})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1350,388 +1474,58 @@ def api_add_ingreso():
 def api_add_egreso():
     try:
         payload = request.json or {}
-        wb = db.load_wb(data_only=False)
-        ws = wb['EGRESOS']
-        
-        max_egr_num = 0
-        for r_idx in range(5, ws.max_row + 1):
-            ev = str(ws.cell(r_idx, 1).value or '').strip()
-            if ev.startswith('EGR-'):
-                try:
-                    num = int(ev.split('-')[-1])
-                    if num > max_egr_num:
-                        max_egr_num = num
-                except Exception:
-                    pass
-
-        # Check Supabase for max ID as well to guarantee consistency
-        if db.supabase_service and db.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                with db.supabase_service.engine.connect() as conn:
-                    max_id_rows = conn.execute(text("SELECT id_egreso FROM egresos WHERE id_egreso LIKE 'EGR-%'")).fetchall()
-                    for (eid_val,) in max_id_rows:
-                        try:
-                            num = int(str(eid_val).split('-')[-1])
-                            if num > max_egr_num:
-                                max_egr_num = num
-                        except Exception:
-                            pass
-            except Exception as e:
-                print(f"[api_add_egreso Supabase ID Error] {e}")
-
-        new_id = f"EGR-{max_egr_num + 1:06d}"
-        
-        next_row = ws.max_row + 1
-        fecha_val = payload.get('fecha', datetime.now().strftime('%Y-%m-%d'))
-        total_val = float(payload.get('total', 0))
-        if total_val <= 0:
-            return jsonify({"status": "error", "message": "El importe total del egreso debe ser mayor a 0."}), 400
-
-        litros_val = payload.get('cantidad_litros', '')
-        if litros_val not in (None, ''):
-            try:
-                litros_num = float(str(litros_val).replace(',', '.'))
-                if litros_num < 0:
-                    return jsonify({"status": "error", "message": "La cantidad de litros no puede ser un valor negativo."}), 400
-            except ValueError:
-                pass
-
-        est_pago = payload.get('estado_pago', 'Pagado')
-        prov_val = payload.get('proveedor', '')
-        cheque_id = str(payload.get('cheque_id') or '').strip()
-        cuenta_tes = payload.get('cuenta_tesoreria') or payload.get('medio_pago', 'Efectivo')
-
-        saldo_favor_aplicado = float(payload.get('saldo_favor_aplicado', 0))
-        monto_neto_desembolso = float(payload.get('monto_neto_desembolso', total_val)) if cuenta_tes != 'Saldo a Favor C/C' else 0.0
-
-        if saldo_favor_aplicado > 0:
-            imp_pagado = round(monto_neto_desembolso, 2)
-            if monto_neto_desembolso == 0:
-                cuenta_tes = 'Saldo a Favor C/C'
-            elif 'Saldo a Favor' not in cuenta_tes:
-                cuenta_tes = f"{cuenta_tes} (Neto: ${monto_neto_desembolso:,.2f} | Saldo Favor C/C: ${saldo_favor_aplicado:,.2f})"
-        else:
-            imp_pagado = total_val if est_pago.lower() == 'pagado' else 0.0
-
-        # Enforce cash / treasury funds availability validation
-        if imp_pagado > 0:
-            is_valid, disp_amt, acc_name, err_msg = db.validate_treasury_disponibilidad(cuenta_tes, imp_pagado)
-            if not is_valid:
-                return jsonify({"status": "error", "message": err_msg}), 400
-
-        saldo_rem = 0.0 if est_pago.lower() == 'pagado' else max(0.0, total_val - imp_pagado)
-
-        nro_cheque = ''
-        monto_cheque = 0.0
-        if cheque_id and 'CHEQUES' in wb.sheetnames:
-            ws_chq = wb['CHEQUES']
-            target_chq_row = None
-            for r in range(5, ws_chq.max_row + 1):
-                if str(ws_chq.cell(r, 1).value or '').strip() == str(cheque_id).strip():
-                    target_chq_row = r
-                    break
-            if target_chq_row:
-                nro_cheque = str(ws_chq.cell(target_chq_row, 8).value or '')
-                monto_cheque = db._to_float(ws_chq.cell(target_chq_row, 4).value)
-                ws_chq.cell(target_chq_row, 5, prov_val)
-                ws_chq.cell(target_chq_row, 10, prov_val)
-                ws_chq.cell(target_chq_row, 11, 'Entregado Proveedor')
-                ws_chq.cell(target_chq_row, 12, f"Pago Egreso {new_id} - {prov_val}")
-                ws_chq.cell(target_chq_row, 13, fecha_val)
-                ws_chq.cell(target_chq_row, 14, new_id)
-                cuenta_tes = f"Cheque N° {nro_cheque}" if nro_cheque else f"Cheque {cheque_id}"
-
-        row_dict = {
-            1: new_id,
-            2: fecha_val,
-            3: fecha_val,
-            4: payload.get('categoria', 'Combustible'),
-            5: payload.get('subcategoria', ''),
-            6: prov_val,
-            7: payload.get('cuit', ''),
-            8: payload.get('tipo_comprobante', 'Factura / Comprobante'),
-            9: payload.get('nro_comprobante', ''),
-            10: payload.get('unidad', ''),
-            11: payload.get('empleado', payload.get('chofer', '')),
-            12: payload.get('detalle', payload.get('observaciones', 'Gasto operativo')),
-            13: litros_val,
-            14: total_val,
-            15: 0.0,
-            16: total_val,
-            17: est_pago,
-            18: imp_pagado,
-            19: fecha_val if imp_pagado > 0 else '',
-            20: cuenta_tes,
-            21: cheque_id or 0,
-            24: payload.get('observaciones', '')
-        }
-
-        for col_idx, val in row_dict.items():
-            ws.cell(next_row, col_idx, val)
-
-        # Inserción directa y síncrona en Supabase PostgreSQL
-        if db.supabase_service and db.supabase_service.is_connected():
-            from sqlalchemy import text
-            try:
-                litros_float_val = None
-                if litros_val not in (None, ''):
-                    try:
-                        litros_float_val = float(str(litros_val).replace(',', '.'))
-                    except Exception:
-                        pass
-
-                with db.supabase_service.engine.begin() as conn:
-                    conn.execute(text("""
-                        INSERT INTO egresos (
-                            id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
-                            proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
-                            empleado, descripcion, cantidad_litros, neto, iva,
-                            total, estado_pago, importe_pagado, fecha_pago, medio_pago,
-                            saldo, observaciones, updated_at
-                        ) VALUES (
-                            :id, :fecha, :fecha, :cat, :subcat,
-                            :prov, :cuit, :tipo_comp, :nro_comp, :unidad,
-                            :emp, :desc, :litros, :neto, :iva,
-                            :total, :estado, :pagado, :fpago, :medio,
-                            :saldo, :obs, NOW()
-                        )
-                        ON CONFLICT (id_egreso) DO UPDATE SET
-                            fecha_comprobante = EXCLUDED.fecha_comprobante,
-                            fecha_vencimiento = EXCLUDED.fecha_vencimiento,
-                            categoria = EXCLUDED.categoria,
-                            subcategoria = EXCLUDED.subcategoria,
-                            proveedor = EXCLUDED.proveedor,
-                            cuit = EXCLUDED.cuit,
-                            tipo_comprobante = EXCLUDED.tipo_comprobante,
-                            nro_comprobante = EXCLUDED.nro_comprobante,
-                            unidad = EXCLUDED.unidad,
-                            empleado = EXCLUDED.empleado,
-                            descripcion = EXCLUDED.descripcion,
-                            cantidad_litros = EXCLUDED.cantidad_litros,
-                            neto = EXCLUDED.neto,
-                            iva = EXCLUDED.iva,
-                            total = EXCLUDED.total,
-                            estado_pago = EXCLUDED.estado_pago,
-                            importe_pagado = EXCLUDED.importe_pagado,
-                            fecha_pago = EXCLUDED.fecha_pago,
-                            medio_pago = EXCLUDED.medio_pago,
-                            saldo = EXCLUDED.saldo,
-                            observaciones = EXCLUDED.observaciones,
-                            updated_at = NOW();
-                    """), {
-                        'id': new_id,
-                        'fecha': fecha_val,
-                        'cat': payload.get('categoria', 'Combustible'),
-                        'subcat': payload.get('subcategoria', ''),
-                        'prov': prov_val,
-                        'cuit': payload.get('cuit', ''),
-                        'tipo_comp': payload.get('tipo_comprobante', 'Factura / Comprobante'),
-                        'nro_comp': payload.get('nro_comprobante', ''),
-                        'unidad': payload.get('unidad', ''),
-                        'emp': payload.get('empleado', payload.get('chofer', '')),
-                        'desc': payload.get('detalle', payload.get('observaciones', 'Gasto operativo')),
-                        'litros': litros_float_val,
-                        'neto': total_val,
-                        'iva': 0.0,
-                        'total': total_val,
-                        'estado': est_pago,
-                        'pagado': imp_pagado,
-                        'fpago': fecha_val if imp_pagado > 0 else None,
-                        'medio': cuenta_tes,
-                        'saldo': saldo_rem,
-                        'obs': payload.get('observaciones', '')
-                    })
-
-                    # Si se utilizó un cheque de cartera, sincronizar su estado entregado
-                    if cheque_id:
-                        conn.execute(text("""
-                            UPDATE cheques SET
-                                endosado_tenedor = :prov,
-                                estado = 'Entregado Proveedor',
-                                destino_usado_en = :dest,
-                                fecha_uso = :fuso,
-                                id_egreso = :eid,
-                                updated_at = NOW()
-                            WHERE id_cheque = :cid
-                        """), {
-                            'prov': prov_val,
-                            'dest': f"Pago Egreso {new_id} - {prov_val}",
-                            'fuso': fecha_val,
-                            'eid': new_id,
-                            'cid': str(cheque_id).strip()
-                        })
-            except Exception as e:
-                print(f"[api_add_egreso Supabase Direct Insert Error] {e}")
-
-        # Handle overpayment difference if cheque amount > egreso total
-        if monto_cheque > total_val and prov_val:
-            diferencia = round(monto_cheque - total_val, 2)
-            opcion_sobrepago = str(payload.get('opcion_sobrepago') or payload.get('vuelto_opcion') or 'saldo_favor').lower()
-            vuelto_monto = float(payload.get('vuelto_monto') or diferencia)
-
-            if ('vuelto' in opcion_sobrepago) and 'INGRESOS' in wb.sheetnames:
-                ws_ing = wb['INGRESOS']
-                next_ing_r = ws_ing.max_row + 1
-                vuelto_cuenta = payload.get('vuelto_cuenta') or 'Caja Chica Efectivo'
-                vuelto_medio = str(payload.get('vuelto_medio') or 'efectivo').lower()
-
-                if vuelto_medio == 'cheque' and 'CHEQUES' in wb.sheetnames:
-                    ws_chq = db._ensure_cheques_sheet(wb)
-                    cid_vuel = db._get_next_cheque_id(ws_chq)
-                    v_banco = payload.get('vuelto_chq_banco') or 'A completar'
-                    v_nro = payload.get('vuelto_chq_nro') or f"CHQ-{vuelto_monto:.0f}"
-                    v_emisor = payload.get('vuelto_chq_emisor') or prov_val
-                    v_venc = payload.get('vuelto_chq_vencimiento') or fecha_val
-
-                    row_chq = [
-                        cid_vuel,
-                        fecha_val,
-                        'Cheque Físico',
-                        vuelto_monto,
-                        v_emisor,
-                        payload.get('cuit', ''),
-                        v_banco,
-                        v_nro,
-                        v_venc,
-                        'ECONCATIVO S.A.S.',
-                        'Disponible',
-                        '', '', '', f"EGR-{new_id}",
-                        f"Vuelto de Cheque en Egreso {new_id} ({prov_val})"
-                    ]
-                    ws_chq.append(row_chq)
-                    medio_str = f"Cheque de Terceros N° {v_nro} ({v_banco})"
-                else:
-                    medio_str = f"{vuelto_cuenta} (Vuelto)"
-
-                ws_ing.cell(next_ing_r, 1, f"ING-VUELTO-{new_id}")
-                ws_ing.cell(next_ing_r, 2, fecha_val)
-                ws_ing.cell(next_ing_r, 3, 'Vuelto Proveedor')
-                ws_ing.cell(next_ing_r, 6, prov_val)
-                ws_ing.cell(next_ing_r, 8, 'Vuelto por diferencia de pago con cheque')
-                ws_ing.cell(next_ing_r, 16, vuelto_monto)
-                ws_ing.cell(next_ing_r, 17, 'COBRADO')
-                ws_ing.cell(next_ing_r, 18, vuelto_monto)
-                ws_ing.cell(next_ing_r, 19, fecha_val)
-                ws_ing.cell(next_ing_r, 20, medio_str)
-                ws_ing.cell(next_ing_r, 21, 0.0)
-                ws_ing.cell(next_ing_r, 28, f"Vuelto por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})")
-
-                if db.supabase_service and db.supabase_service.is_connected():
-                    from sqlalchemy import text
-                    try:
-                        with db.supabase_service.engine.begin() as conn:
-                            conn.execute(text("""
-                                INSERT INTO ingresos (
-                                    id_ingreso, fecha_emision, tipo_comprobante, cliente,
-                                    neto, total, estado_cobro, importe_cobrado, fecha_cobro, medio_cobro,
-                                    saldo, observaciones, updated_at
-                                ) VALUES (
-                                    :id, :fecha, 'Vuelto Proveedor', :prov,
-                                    :neto, :total, 'COBRADO', :cobrado, :fcobro, :medio,
-                                    0.0, :obs, NOW()
-                                )
-                                ON CONFLICT (id_ingreso) DO NOTHING;
-                            """), {
-                                'id': f"ING-VUELTO-{new_id}",
-                                'fecha': fecha_val,
-                                'prov': prov_val,
-                                'neto': vuelto_monto,
-                                'total': vuelto_monto,
-                                'cobrado': vuelto_monto,
-                                'fcobro': fecha_val,
-                                'medio': medio_str,
-                                'obs': f"Vuelto por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})"
-                            })
-                    except Exception as e:
-                        print(f"[api_add_egreso Vuelto Supabase Error] {e}")
-            else:
-                # Default: Dejar como Saldo a Favor C/C con el proveedor
-                cc_row = ws.max_row + 1
-                cc_id = f"EGR-{max_egr_num + 2:06d}"
-                cc_row_dict = {
-                    1: cc_id,
-                    2: fecha_val,
-                    3: fecha_val,
-                    4: 'Entrega a Cuenta C/C',
-                    5: 'Saldo a Favor C/C',
-                    6: prov_val,
-                    7: payload.get('cuit', ''),
-                    8: 'Comprobante Interno',
-                    9: f"CC-{new_id}",
-                    10: '',
-                    11: '',
-                    12: f"Saldo a favor C/C generado por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})",
-                    13: '',
-                    14: diferencia,
-                    15: 0.0,
-                    16: diferencia,
-                    17: 'Pagado',
-                    18: diferencia,
-                    19: fecha_val,
-                    20: f"Cheque N° {nro_cheque} (Diferencia sobrepago)",
-                    21: cheque_id or 0,
-                    24: f"Diferencia de cheque ${monto_cheque:,.2f} vs ${total_val:,.2f} egreso."
-                }
-                for c_idx, c_val in cc_row_dict.items():
-                    ws.cell(cc_row, c_idx, c_val)
-
-                if db.supabase_service and db.supabase_service.is_connected():
-                    from sqlalchemy import text
-                    try:
-                        with db.supabase_service.engine.begin() as conn:
-                            conn.execute(text("""
-                                INSERT INTO egresos (
-                                    id_egreso, fecha_comprobante, fecha_vencimiento, categoria, subcategoria,
-                                    proveedor, cuit, tipo_comprobante, nro_comprobante, unidad,
-                                    empleado, descripcion, cantidad_litros, neto, iva,
-                                    total, estado_pago, importe_pagado, fecha_pago, medio_pago,
-                                    saldo, observaciones, updated_at
-                                ) VALUES (
-                                    :id, :fecha, :fecha, :cat, :subcat,
-                                    :prov, :cuit, :tipo_comp, :nro_comp, '',
-                                    '', :desc, NULL, :neto, 0.0,
-                                    :total, 'Pagado', :pagado, :fecha, :medio,
-                                    0.0, :obs, NOW()
-                                )
-                                ON CONFLICT (id_egreso) DO NOTHING;
-                            """), {
-                                'id': cc_id,
-                                'fecha': fecha_val,
-                                'cat': 'Entrega a Cuenta C/C',
-                                'subcat': 'Saldo a Favor C/C',
-                                'prov': prov_val,
-                                'cuit': payload.get('cuit', ''),
-                                'tipo_comp': 'Comprobante Interno',
-                                'nro_comp': f"CC-{new_id}",
-                                'desc': f"Saldo a favor C/C generado por diferencia de cheque N° {nro_cheque} (${monto_cheque:,.2f}) en Egreso {new_id} (${total_val:,.2f})",
-                                'neto': diferencia,
-                                'total': diferencia,
-                                'pagado': diferencia,
-                                'medio': f"Cheque N° {nro_cheque} (Diferencia sobrepago)",
-                                'obs': f"Diferencia de cheque ${monto_cheque:,.2f} vs ${total_val:,.2f} egreso."
-                            })
-                    except Exception as e:
-                        print(f"[api_add_egreso CC Supabase Error] {e}")
-
-        wb.save(db.excel_path)
-        db._invalidate_cache()
-        return jsonify({"status": "success", "id": new_id})
+        res = db.add_egreso(payload)
+        http_code = res.pop('http_status', 200) if isinstance(res, dict) else 200
+        if res.get('status') == 'error' and http_code == 200:
+            http_code = 400
+        return jsonify(res), http_code
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route('/api/backup/download')
 def download_backup_excel():
+    """Exportación completa bajo demanda desde Supabase PostgreSQL (solo Administrador, sin secretos)."""
+    if session.get('user_role') != 'Administrador':
+        return jsonify({
+            "status": "error",
+            "message": "Acceso denegado. La exportación completa está restringida a usuarios con rol Administrador."
+        }), 403
     try:
-        master_file = os.path.join(app.root_path, 'operation_data.xlsx')
-        if not os.path.exists(master_file):
-            master_file = os.path.join(app.root_path, 'ECONCATIVO_BASE_SISTEMA.xlsx')
+        buf = build_full_backup_workbook(db)
         return send_file(
-            master_file,
+            buf,
             as_attachment=True,
-            download_name=f"ECONCATIVO_BASE_SISTEMA_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            download_name=f"ECONCATIVO_SUPABASE_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
             mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/reportes/excel/<modulo>', methods=['GET'])
+def api_export_module_excel(modulo):
+    """Exportación filtrada bajo demanda por módulo desde Supabase PostgreSQL (en memoria, sin secretos)."""
+    try:
+        filters = {k: v for k, v in request.args.items() if v is not None and str(v).strip() != ''}
+        buf, filename = build_module_report_workbook(
+            db,
+            modulo=modulo,
+            filters=filters,
+            user_role=session.get('user_role', 'Usuario')
+        )
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name=filename,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except ValueError as ve:
+        return jsonify({"status": "error", "message": str(ve)}), 400
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1741,6 +1535,8 @@ def api_tesoreria_summary():
     try:
         data = db.get_tesoreria_summary()
         return jsonify(data)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1750,6 +1546,8 @@ def api_tesoreria_saldos_iniciales():
         payload = request.json or {}
         res = db.update_saldos_iniciales_tesoreria(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1769,6 +1567,8 @@ def api_tesoreria_gastos_bancarios():
             observaciones=payload.get('observaciones')
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1795,6 +1595,8 @@ def api_tesoreria_transferencia():
             observaciones=payload.get('observaciones')
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1812,6 +1614,8 @@ def api_tesoreria_conciliar():
             fecha_cotejo=payload.get('fecha_cotejo')
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1855,6 +1659,8 @@ def api_tesoreria_account_add():
             observaciones=payload.get('observaciones', '')
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1867,6 +1673,8 @@ def api_tesoreria_account_delete():
             return jsonify({"status": "error", "message": "account_id es requerido."}), 400
         res = db.delete_tesoreria_account(account_id)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1880,6 +1688,8 @@ def api_emitir_cheque_propio():
             return jsonify({"status": "error", "message": "Banco emisor y monto son obligatorios."}), 400
         res = db.add_cheque_propio(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1892,6 +1702,8 @@ def api_marcar_cheque_debitado():
             return jsonify({"status": "error", "message": "cheque_id es requerido."}), 400
         res = db.marcar_cheque_propio_debitado(cheque_id, fecha_debito=payload.get('fecha_debito'))
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1920,6 +1732,8 @@ def api_config_smtp():
                     "brevo_api_key": cfg.get('brevo_api_key') or os.environ.get('BREVO_API_KEY', '')
                 }
             })
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -1976,6 +1790,8 @@ def api_send_factura_email():
                     except (ValueError, TypeError):
                         pass
                     email_mgr.build_factura_email_template(cliente_nombre, nro_factura, total_val, message_override=message)
+            except (DatabaseUnavailableError, WriteUnconfirmedError):
+                raise
             except Exception as bld_err:
                 print(f"[api_send_factura_email build template error] {bld_err}")
 
@@ -1988,6 +1804,8 @@ def api_send_factura_email():
             html_body=email_mgr.last_html_body
         )
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -2048,6 +1866,8 @@ def api_factura_email_preview(target_id):
             "subject": subject,
             "message": body_text
         })
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -2056,6 +1876,8 @@ def api_facturacion_clientes_pendientes():
     try:
         clientes = db.get_clientes_con_facturas_pendientes()
         return jsonify({"status": "success", "clientes": clientes})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -2067,6 +1889,8 @@ def api_facturacion_facturas_pendientes():
             return jsonify({"status": "error", "message": "Parámetro 'cliente' requerido."}), 400
         facturas = db.get_facturas_pendientes_cliente(cliente)
         return jsonify({"status": "success", "facturas": facturas})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -2076,6 +1900,8 @@ def api_facturacion_cobranza_multiple():
         payload = request.json or {}
         res = db.registrar_cobranza_multiple(payload)
         return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()

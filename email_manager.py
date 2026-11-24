@@ -92,10 +92,6 @@ class EmailManager:
                 rows = []
                 if hasattr(self.db, 'get_sheet_data'):
                     _, rows = self.db.get_sheet_data('TESORERIA')
-                elif hasattr(self.db, 'load_wb'):
-                    wb = self.db.load_wb(data_only=True)
-                    if 'TESORERIA' in wb.sheetnames:
-                        _, rows = self.db._read_sheet_rows(wb['TESORERIA'])
                 for r in rows:
                     nombre = str(self.db._get_row_prop(r, ['Nombre cuenta', 'Cuenta', 'Nombre']) or '').strip()
                     cbu_alias = str(self.db._get_row_prop(r, ['CBU / ALIAS', 'CBU/ALIAS', 'N° Cuenta / CBU / Alias', 'CBU', 'ALIAS']) or '').strip()

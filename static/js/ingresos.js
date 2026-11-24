@@ -114,12 +114,38 @@ function renderIngresosTable(rows) {
 
         const deleteBtn = `<button onclick="confirmarEliminarFactura('${iid}')" class="inline-flex items-center gap-1 bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold px-2 py-1.5 rounded-lg text-xs border border-rose-200 shadow-sm transition-all cursor-pointer ml-1" title="Eliminar factura y revertir movimientos"><i class="fa-solid fa-trash-can"></i></button>`;
 
+        // Extraer todos los IDs de recibo (REC-...) asociados a esta factura (incluye cobros parciales encadenados)
+        const recMatches = [...String(medioCobro || '').matchAll(/\[Recibo\s+(REC-[^\]]+)\]/gi)].map(m => m[1].trim());
+        const recIds = [];
+        recMatches.forEach(rid => { if (rid && !recIds.includes(rid)) recIds.push(rid); });
+        if (reciboId && String(reciboId).startsWith('REC-') && !recIds.includes(reciboId)) {
+            recIds.push(reciboId);
+        }
+
+        const buildPdfLinksHtml = () => {
+            if (recIds.length > 1) {
+                return recIds.map((rid, idx) => `
+                    <a href="/api/ingresos/${rid}/recibo_pdf" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-2.5 py-1.5 rounded-lg text-[11px] border border-red-200 shadow-sm transition-all mr-1" title="Descargar Recibo Oficial ${rid} (Pago #${idx + 1})">
+                        <i class="fa-solid fa-file-pdf"></i> ${rid}
+                    </a>
+                `).join('');
+            }
+            const targetPdfId = recIds.length === 1 ? recIds[0] : iid;
+            return `
+                <a href="/api/ingresos/${targetPdfId}/recibo_pdf" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-3 py-1.5 rounded-lg text-xs border border-red-200 shadow-sm transition-all" title="Ver / Descargar Recibo Oficial de Cobro (PDF)">
+                    <i class="fa-solid fa-file-pdf"></i> PDF Recibo 📄
+                </a>
+            `;
+        };
+
         if (isParcial) {
             rowBgClass = 'bg-sky-50/90 border-sky-200 font-semibold';
-            const recBadge = reciboId && reciboId.startsWith('REC-') ? ` <span class="bg-sky-700 text-white px-1.5 py-0.5 rounded text-[9px] font-black">${reciboId}</span>` : '';
+            const recBadge = recIds.length > 0 ? recIds.map(rid => ` <span class="bg-sky-700 text-white px-1.5 py-0.5 rounded text-[9px] font-black">${rid}</span>`).join('') : '';
             statusBadge = `<span class="bg-sky-100 text-sky-800 border border-sky-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-hourglass-half text-sky-600"></i> COBRADO PARCIAL (Saldo: ${formatARS(saldoRem)}) ${recBadge}</span>`;
+            const partialPdfBtns = recIds.length > 0 ? buildPdfLinksHtml() : '';
             actionBtn = `
-                <button onclick="marcarComoCobrado('${iid}')" class="inline-flex items-center gap-1 bg-sky-600 hover:bg-sky-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs shadow transition-all cursor-pointer" title="Ingresar cobro del saldo restante (${formatARS(saldoRem)})">
+                ${partialPdfBtns}
+                <button onclick="marcarComoCobrado('${iid}')" class="inline-flex items-center gap-1 bg-sky-600 hover:bg-sky-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs shadow transition-all cursor-pointer ml-1" title="Ingresar cobro del saldo restante (${formatARS(saldoRem)})">
                     <i class="fa-solid fa-hand-holding-dollar"></i> 💰 Cobrar Saldo
                 </button>
                 ${deleteBtn}
@@ -135,14 +161,10 @@ function renderIngresosTable(rows) {
             `;
         } else {
             rowBgClass = 'bg-emerald-50/60 border-emerald-200';
-            
-            const recBadge = reciboId && reciboId.startsWith('REC-') ? ` <span class="bg-emerald-700 text-white px-1.5 py-0.5 rounded text-[9px] font-black">${reciboId}</span>` : '';
+            const recBadge = recIds.length > 0 ? recIds.map(rid => ` <span class="bg-emerald-700 text-white px-1.5 py-0.5 rounded text-[9px] font-black">${rid}</span>`).join('') : '';
             statusBadge = `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-circle-check text-emerald-600"></i> COBRADO 🟢${recBadge}</span>`;
-            
             actionBtn = `
-                <a href="/api/ingresos/${iid}/recibo_pdf" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-3 py-1.5 rounded-lg text-xs border border-red-200 shadow-sm transition-all" title="Ver / Descargar Recibo Oficial de Cobro (PDF)">
-                    <i class="fa-solid fa-file-pdf"></i> PDF Recibo 📄
-                </a>
+                ${buildPdfLinksHtml()}
                 ${deleteBtn}
             `;
         }

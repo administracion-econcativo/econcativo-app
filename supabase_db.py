@@ -12,9 +12,47 @@ from datetime import datetime, date
 from decimal import Decimal
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError, InterfaceError, DisconnectionError, TimeoutError as SATimeoutError, DBAPIError
 from sqlalchemy.pool import QueuePool
 
 load_dotenv()
+
+
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when Supabase/PostgreSQL is not configured, unreachable, or fails before a write."""
+    def __init__(self, message="Sin conexión con la base de datos Supabase. La operación no se realizó y no se guardó en archivos locales."):
+        super().__init__(message)
+        self.error_code = "DB_UNAVAILABLE"
+
+
+class WriteUnconfirmedError(RuntimeError):
+    """Raised when connection drops mid-write/commit and the server cannot confirm whether it persisted."""
+    def __init__(self, message=None, operacion=None, idempotency_key=None):
+        default_msg = (
+            "Se perdió la conexión con la base de datos durante el guardado y no se pudo confirmar el resultado. "
+            "Verificá el estado de la operación antes de reintentar para evitar duplicados."
+        )
+        super().__init__(message or default_msg)
+        self.error_code = "WRITE_UNCONFIRMED"
+        self.operacion = operacion
+        self.idempotency_key = idempotency_key
+
+
+def is_connection_error(exc):
+    """Returns True if an exception indicates a lost/unavailable PostgreSQL connection."""
+    if isinstance(exc, (DatabaseUnavailableError, OperationalError, InterfaceError, DisconnectionError, SATimeoutError)):
+        return True
+    if isinstance(exc, DBAPIError) and getattr(exc, 'connection_invalidated', False):
+        return True
+    msg = str(exc).lower()
+    keywords = (
+        'connection refused', 'could not connect', 'server closed the connection',
+        'terminating connection', 'connection timed out', 'network is unreachable',
+        'ssl connection has been closed', 'connection already closed', 'cursor already closed',
+        'broken pipe', 'cannot connect', 'no connection to the server', 'admin shutdown',
+        'the database system is shutting down', 'connection reset'
+    )
+    return any(k in msg for k in keywords)
 
 # Column mapping: Database Table -> { DB Column: Excel/Frontend Header }
 TABLE_MAPPINGS = {
@@ -116,13 +154,14 @@ TABLE_MAPPINGS = {
         'table': 'proveedores',
         'pk': 'id_proveedor',
         'prefix': 'PROV',
-        'headers': ['ID proveedor', 'Razón social', 'Nombre comercial', 'CUIT', 'Rubro', 'Teléfono', 'Correo', 'Condición de pago', 'Saldo inicial', 'Fecha saldo inicial', 'Estado', 'Observaciones', 'CBU / ALIAS'],
+        'headers': ['ID proveedor', 'Razón social', 'Nombre comercial', 'CUIT', 'Rubro', 'Condición IVA', 'Teléfono', 'Correo', 'Condición de pago', 'Saldo inicial', 'Fecha saldo inicial', 'Estado', 'Observaciones', 'CBU / ALIAS'],
         'col_map': {
             'id_proveedor': 'ID proveedor',
             'razon_social': 'Razón social',
             'nombre_comercial': 'Nombre comercial',
             'cuit': 'CUIT',
             'rubro': 'Rubro',
+            'condicion_iva': 'Condición IVA',
             'telefono': 'Teléfono',
             'correo': 'Correo',
             'condicion_pago': 'Condición de pago',
@@ -434,6 +473,47 @@ TABLE_MAPPINGS = {
             'observaciones': 'Observaciones'
         }
     },
+    'movimientos_tesoreria': {
+        'table': 'tesoreria_movimientos',
+        'pk': 'id_movimiento',
+        'prefix': 'TRF',
+        'headers': ['ID movimiento', 'Fecha', 'Cuenta origen', 'Cuenta destino', 'Monto', 'Concepto', 'Observaciones'],
+        'col_map': {
+            'id_movimiento': 'ID movimiento',
+            'fecha': 'Fecha',
+            'cuenta_origen': 'Cuenta origen',
+            'cuenta_destino': 'Cuenta destino',
+            'monto': 'Monto',
+            'concepto': 'Concepto',
+            'observaciones': 'Observaciones'
+        }
+    },
+    'remuneraciones': {
+        'table': 'remuneraciones',
+        'pk': 'id_remuneracion',
+        'prefix': 'REM',
+        'headers': ['ID remuneración', 'ID ingreso', 'Fecha factura', 'Empleado', 'Actividad', 'Nº factura', 'Neto factura', 'ID acuerdo', 'Modalidad', 'Base cálculo', 'Tarifa', 'Importe remuneración', 'Frecuencia', 'Período sugerido', 'Estado', 'ID liquidación', 'Fecha pago', 'Observaciones'],
+        'col_map': {
+            'id_remuneracion': 'ID remuneración',
+            'id_ingreso': 'ID ingreso',
+            'fecha_factura': 'Fecha factura',
+            'empleado': 'Empleado',
+            'actividad': 'Actividad',
+            'nro_factura': 'Nº factura',
+            'neto_factura': 'Neto factura',
+            'id_acuerdo': 'ID acuerdo',
+            'modalidad': 'Modalidad',
+            'base_calculo': 'Base cálculo',
+            'tarifa': 'Tarifa',
+            'importe_remuneracion': 'Importe remuneración',
+            'frecuencia': 'Frecuencia',
+            'periodo_sugerido': 'Período sugerido',
+            'estado': 'Estado',
+            'id_liquidacion': 'ID liquidación',
+            'fecha_pago': 'Fecha pago',
+            'observaciones': 'Observaciones'
+        }
+    },
     'usuarios': {
         'table': 'usuarios',
         'pk': 'id_usuario',
@@ -483,6 +563,28 @@ class SupabaseService:
             print(f"[SUPABASE CONNECTION ERROR] {e}")
             return False
 
+    def require_engine(self):
+        if not self.engine:
+            raise DatabaseUnavailableError(
+                "DATABASE_URL no está configurada. La aplicación requiere conexión activa con Supabase/PostgreSQL."
+            )
+        return self.engine
+
+    def require_connected(self):
+        engine = self.require_engine()
+        try:
+            with engine.connect() as conn:
+                res = conn.execute(text("SELECT 1")).scalar()
+                if res != 1:
+                    raise DatabaseUnavailableError()
+        except DatabaseUnavailableError:
+            raise
+        except Exception as e:
+            raise DatabaseUnavailableError(
+                f"Sin conexión con Supabase/PostgreSQL: {e}"
+            ) from e
+        return engine
+
     def _format_val(self, val):
         if val is None:
             return ""
@@ -496,9 +598,9 @@ class SupabaseService:
         key = str(sheet_name).lower().strip()
         mapping = TABLE_MAPPINGS.get(key)
         if not mapping:
-            # Fallback for tables without explicit mapping
             return [], []
 
+        engine = self.require_engine()
         table = mapping['table']
         pk = mapping['pk']
         headers = mapping['headers']
@@ -507,46 +609,197 @@ class SupabaseService:
         query = text(f"SELECT * FROM {table} ORDER BY {pk} ASC")
         rows = []
 
-        with self.engine.connect() as conn:
-            result = conn.execute(query)
-            for row in result.mappings():
-                row_dict = {}
-                for k, v in row.items():
-                    row_dict[k] = self._format_val(v)
-                for col_name, header_name in col_map.items():
-                    val = row.get(col_name)
-                    if (val is None or val == '' or val == 0) and col_name == 'sueldo_fijo':
-                        val = row.get('sueldo_basico') or val
-                    if (val is None or val == '') and col_name == 'fecha_inicio':
-                        val = row.get('fecha_ingreso') or val
-                    row_dict[header_name] = self._format_val(val)
-                rows.append(row_dict)
+        try:
+            with engine.connect() as conn:
+                result = conn.execute(query)
+                for row in result.mappings():
+                    row_dict = {}
+                    for k, v in row.items():
+                        row_dict[k] = self._format_val(v)
+                    for col_name, header_name in col_map.items():
+                        val = row.get(col_name)
+                        if (val is None or val == '' or val == 0) and col_name == 'sueldo_fijo':
+                            val = row.get('sueldo_basico') or val
+                        if (val is None or val == '') and col_name == 'fecha_inicio':
+                            val = row.get('fecha_ingreso') or val
+                        row_dict[header_name] = self._format_val(val)
+                    rows.append(row_dict)
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Error de conexión al consultar {table}: {e}") from e
+            raise
 
         return headers, rows
 
-    def get_next_id(self, table_name, prefix, pk_col):
+    def next_id_in_tx(self, conn, table_name, prefix, pk_col):
+        """
+        Generates the next sequential ID (`PREFIX-000001`) safely inside an active
+        PostgreSQL transaction using a transaction-scoped advisory lock.
+        Ignores legacy 12-digit timestamp IDs (>= 100_000_000) so sequential IDs remain clean.
+        """
+        lock_key = f"econcativo_seq:{table_name}:{prefix}"
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lk))"), {"lk": lock_key})
         query = text(f"SELECT {pk_col} FROM {table_name} WHERE {pk_col} LIKE :prefix")
-        with self.engine.connect() as conn:
-            all_ids = [r[0] for r in conn.execute(query, {"prefix": f"{prefix}-%"}).fetchall() if r[0]]
-            max_num = 0
-            for item in all_ids:
-                val = str(item).strip()
-                if val.startswith(f"{prefix}-"):
-                    parts = val.split('-')
-                    last_part = parts[-1]
-                    if last_part.isdigit():
-                        try:
-                            num = int(last_part)
-                            if num > max_num:
-                                max_num = num
-                        except:
-                            pass
-            return f"{prefix}-{max_num + 1:06d}"
+        all_ids = [r[0] for r in conn.execute(query, {"prefix": f"{prefix}-%"}).fetchall() if r[0]]
+        max_num = 0
+        for item in all_ids:
+            val = str(item).strip()
+            if val.startswith(f"{prefix}-"):
+                last_part = val.split('-')[-1]
+                if last_part.isdigit() and len(last_part) < 12:
+                    try:
+                        num = int(last_part)
+                        if num < 100_000_000 and num > max_num:
+                            max_num = num
+                    except Exception:
+                        pass
+        return f"{prefix}-{max_num + 1:06d}"
+
+    def get_next_id(self, table_name, prefix, pk_col, conn=None):
+        if conn is not None:
+            return self.next_id_in_tx(conn, table_name, prefix, pk_col)
+        engine = self.require_engine()
+        try:
+            with engine.begin() as c:
+                return self.next_id_in_tx(c, table_name, prefix, pk_col)
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Sin conexión al generar ID para {table_name}: {e}") from e
+            raise
+
+    def check_idempotency_in_tx(self, conn, idempotency_key):
+        if not idempotency_key:
+            return None
+        key = str(idempotency_key).strip()[:120]
+        if not key:
+            return None
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lk))"), {"lk": f"idem:{key}"})
+        row = conn.execute(
+            text("SELECT status, entidad_id, response_json FROM operaciones_idempotencia WHERE idempotency_key = :k"),
+            {"k": key}
+        ).mappings().fetchone()
+        if not row:
+            return None
+        resp = row.get('response_json')
+        if isinstance(resp, str):
+            try:
+                resp = json.loads(resp)
+            except Exception:
+                resp = {"status": "success"}
+        if isinstance(resp, dict):
+            out = dict(resp)
+            out["idempotent_replay"] = True
+            return out
+        return {"status": "success", "id": row.get("entidad_id"), "idempotent_replay": True}
+
+    def record_idempotency_in_tx(self, conn, idempotency_key, operacion, entidad_id, response_dict):
+        if not idempotency_key:
+            return
+        key = str(idempotency_key).strip()[:120]
+        if not key:
+            return
+        payload_json = json.dumps(response_dict or {"status": "success"}, ensure_ascii=False, default=str)
+        conn.execute(text("""
+            INSERT INTO operaciones_idempotencia (idempotency_key, operacion, entidad_id, status, response_json, created_at)
+            VALUES (:k, :op, :eid, 'completed', CAST(:rj AS jsonb), NOW())
+            ON CONFLICT (idempotency_key) DO NOTHING
+        """), {
+            "k": key,
+            "op": str(operacion or 'operacion')[:100],
+            "eid": str(entidad_id or '')[:100] or None,
+            "rj": payload_json
+        })
+
+    def get_idempotency_status(self, idempotency_key):
+        key = str(idempotency_key or '').strip()[:120]
+        if not key:
+            return {"found": False, "status": "not_found"}
+        engine = self.require_engine()
+        try:
+            with engine.connect() as conn:
+                row = conn.execute(
+                    text("SELECT operacion, entidad_id, status, response_json, created_at FROM operaciones_idempotencia WHERE idempotency_key = :k"),
+                    {"k": key}
+                ).mappings().fetchone()
+                if not row:
+                    return {"found": False, "status": "not_found"}
+                resp = row.get('response_json')
+                if isinstance(resp, str):
+                    try:
+                        resp = json.loads(resp)
+                    except Exception:
+                        resp = None
+                return {
+                    "found": True,
+                    "status": row.get('status') or 'completed',
+                    "operacion": row.get('operacion'),
+                    "entidad_id": row.get('entidad_id'),
+                    "response": resp,
+                    "created_at": self._format_val(row.get('created_at'))
+                }
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Sin conexión al verificar estado de operación: {e}") from e
+            raise
+
+    def run_write_tx(self, fn, operacion="operacion", idempotency_key=None):
+        """
+        Executes `fn(conn)` inside a PostgreSQL transaction with optional idempotency.
+        - Pre-write connection failures raise DatabaseUnavailableError (confirmed NOT written).
+        - Connection drops during execution/commit raise WriteUnconfirmedError so the
+          caller/UI warns the user and checks `get_idempotency_status` before retrying.
+        """
+        engine = self.require_engine()
+        try:
+            conn = engine.connect()
+        except Exception as e:
+            raise DatabaseUnavailableError(f"Sin conexión con Supabase/PostgreSQL: {e}") from e
+
+        started_write = False
+        try:
+            trans = conn.begin()
+            try:
+                if idempotency_key:
+                    existing = self.check_idempotency_in_tx(conn, idempotency_key)
+                    if existing is not None:
+                        trans.commit()
+                        return existing
+
+                started_write = True
+                result = fn(conn)
+
+                if idempotency_key and isinstance(result, dict) and result.get("status") == "success":
+                    ent_id = result.get("id") or result.get("recibo_id") or result.get("id_viaje") or result.get("id_egreso") or result.get("id_cheque") or ""
+                    self.record_idempotency_in_tx(conn, idempotency_key, operacion, ent_id, result)
+
+                trans.commit()
+                return result
+            except Exception as exc:
+                try:
+                    trans.rollback()
+                except Exception:
+                    pass
+                if is_connection_error(exc):
+                    if started_write:
+                        raise WriteUnconfirmedError(operacion=operacion, idempotency_key=idempotency_key) from exc
+                    raise DatabaseUnavailableError(f"Sin conexión con Supabase/PostgreSQL: {exc}") from exc
+                raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def execute_query(self, sql_str, params=None):
-        with self.engine.connect() as conn:
-            result = conn.execute(text(sql_str), params or {})
-            if result.returns_rows:
-                return [dict(r) for r in result.mappings()]
-            conn.commit()
-            return []
+        engine = self.require_engine()
+        try:
+            with engine.connect() as conn:
+                result = conn.execute(text(sql_str), params or {})
+                if result.returns_rows:
+                    return [dict(r) for r in result.mappings()]
+                conn.commit()
+                return []
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Sin conexión con Supabase/PostgreSQL: {e}") from e
+            raise

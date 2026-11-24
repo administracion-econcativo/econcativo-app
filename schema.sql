@@ -2,9 +2,6 @@
 -- ESQUEMA DE BASE DE DATOS ECONCATIVO PARA SUPABASE (POSTGRESQL)
 -- =============================================================================
 
--- Habilitar extensión UUID por si es requerida
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
-
 -- 1. TABLA: USUARIOS
 CREATE TABLE IF NOT EXISTS usuarios (
     id_usuario VARCHAR(50) PRIMARY KEY,
@@ -50,7 +47,7 @@ CREATE TABLE IF NOT EXISTS unidades (
     id_unidad VARCHAR(50) PRIMARY KEY,
     tipo VARCHAR(100),
     descripcion VARCHAR(255),
-    dominio_patente VARCHAR(50) NOT NULL,
+    dominio_patente VARCHAR(50),
     marca VARCHAR(100),
     modelo VARCHAR(100),
     anio INT,
@@ -80,12 +77,27 @@ CREATE TABLE IF NOT EXISTS empleados (
     vinculo_parentesco VARCHAR(100),
     domicilio_contacto TEXT,
     localidad_contacto VARCHAR(100),
+    telefono_contacto VARCHAR(100),
     fecha_ingreso DATE,
+    fecha_inicio DATE,
     puesto VARCHAR(100),
+    jornada VARCHAR(100),
     modalidad_contratacion VARCHAR(100),
+    modalidad_trabajo VARCHAR(100),
+    remuneracion VARCHAR(255),
+    modalidad_pago VARCHAR(100),
+    seguro_art VARCHAR(255),
+    tipo_licencia VARCHAR(255),
+    licencia_vence VARCHAR(255),
+    talle_remera VARCHAR(50),
+    talle_campera VARCHAR(50),
+    talle_pantalon VARCHAR(50),
+    calzado VARCHAR(50),
     sueldo_basico NUMERIC(24, 2) DEFAULT 0,
+    sueldo_fijo NUMERIC(24, 2) DEFAULT 0,
     comision_pct NUMERIC(24, 2) DEFAULT 0,
     banco VARCHAR(100),
+    titular_cuenta VARCHAR(255),
     cbu VARCHAR(100),
     alias_cbu VARCHAR(100),
     estado VARCHAR(50) DEFAULT 'Activo',
@@ -101,6 +113,7 @@ CREATE TABLE IF NOT EXISTS proveedores (
     nombre_comercial VARCHAR(255),
     cuit VARCHAR(50),
     rubro VARCHAR(100),
+    condicion_iva VARCHAR(100),
     telefono VARCHAR(100),
     correo VARCHAR(255),
     condicion_pago VARCHAR(100),
@@ -137,6 +150,7 @@ CREATE TABLE IF NOT EXISTS presupuestos (
     estado VARCHAR(50) DEFAULT 'Pendiente',
     id_viaje_asociado VARCHAR(50),
     observaciones TEXT,
+    items_json TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -158,10 +172,12 @@ CREATE TABLE IF NOT EXISTS viajes (
     km_inicial NUMERIC(24, 2),
     km_final NUMERIC(24, 2),
     km_recorridos NUMERIC(24, 2),
+    km_hs_texto VARCHAR(100),
     toneladas NUMERIC(24, 2),
     combustible_litros NUMERIC(24, 2),
     gastos_viaje NUMERIC(24, 2) DEFAULT 0,
     adelanto NUMERIC(24, 2) DEFAULT 0,
+    adicionales_json JSONB DEFAULT '[]'::jsonb,
     valor_servicio NUMERIC(24, 2) DEFAULT 0,
     estado_facturacion VARCHAR(50) DEFAULT 'No facturado',
     id_ingreso_factura VARCHAR(50),
@@ -400,6 +416,16 @@ CREATE TABLE IF NOT EXISTS tesoreria_movimientos (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 21. TABLA: OPERACIONES_IDEMPOTENCIA (Protección contra duplicados en reintentos tras pérdida de conexión)
+CREATE TABLE IF NOT EXISTS operaciones_idempotencia (
+    idempotency_key VARCHAR(120) PRIMARY KEY,
+    operacion VARCHAR(100) NOT NULL,
+    entidad_id VARCHAR(100),
+    status VARCHAR(30) DEFAULT 'completed',
+    response_json JSONB,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- =============================================================================
 -- ÍNDICES PARA ALTO RENDIMIENTO
 -- =============================================================================
@@ -415,3 +441,4 @@ CREATE INDEX IF NOT EXISTS idx_cheques_estado ON cheques(estado);
 CREATE INDEX IF NOT EXISTS idx_cheques_fecha_cobro ON cheques(fecha_cobro);
 CREATE INDEX IF NOT EXISTS idx_cc_cliente ON cuentas_corrientes(cliente);
 CREATE INDEX IF NOT EXISTS idx_ordenes_proveedor ON ordenes_compra(proveedor);
+CREATE INDEX IF NOT EXISTS idx_idempotencia_created ON operaciones_idempotencia(created_at);
