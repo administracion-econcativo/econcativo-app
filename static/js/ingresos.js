@@ -418,20 +418,36 @@ function calcCobroTotal() {
     const sumEl = document.getElementById('ic-sum-calc');
     if (sumEl) sumEl.innerText = formatARS(totalSum);
 
+    const elDest = document.getElementById('ic-cuenta-destino');
+    const cuentaDestVal = (elDest?.value || '').trim();
+    const cuentaDestTipo = elDest?.selectedOptions?.[0]?.dataset?.tipo || '';
+    const invalidTransferAccount = transf > 0.001 && (!cuentaDestVal || (cuentaDestTipo && !['Banco', 'Billetera'].includes(cuentaDestTipo)));
+    if (elDest && !invalidTransferAccount) {
+        elDest.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
+    }
+
     const targetAmt = parseFloat(sfInput?.dataset?.targetAmt || 0);
     const feedbackEl = document.getElementById('ic-feedback-calc');
     if (feedbackEl && targetAmt > 0) {
         const diff = Math.round((totalSum - targetAmt) * 100) / 100;
+        let baseHtml = '';
         if (diff > 0.01) {
-            feedbackEl.className = "text-[11px] text-rose-700 font-bold mt-1 flex items-center gap-1";
-            feedbackEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation text-rose-600"></i> Atención: La suma ingresada (${formatARS(totalSum)}) supera el saldo a cobrar (${formatARS(targetAmt)}) por ${formatARS(diff)}.`;
+            feedbackEl.className = "text-[11px] text-rose-700 font-bold mt-1 flex flex-col gap-0.5";
+            baseHtml = `<span class="flex items-center gap-1"><i class="fa-solid fa-triangle-exclamation text-rose-600"></i> Atención: La suma ingresada (${formatARS(totalSum)}) supera el saldo a cobrar (${formatARS(targetAmt)}) por ${formatARS(diff)}.</span>`;
         } else if (diff < -0.01) {
-            feedbackEl.className = "text-[11px] text-amber-800 font-semibold mt-1 flex items-center gap-1";
-            feedbackEl.innerHTML = `<i class="fa-solid fa-circle-info text-amber-600"></i> Cobro parcial: Quedará un saldo pendiente de ${formatARS(Math.abs(diff))}.`;
+            feedbackEl.className = "text-[11px] text-amber-800 font-semibold mt-1 flex flex-col gap-0.5";
+            baseHtml = `<span class="flex items-center gap-1"><i class="fa-solid fa-circle-info text-amber-600"></i> Cobro parcial: Quedará un saldo pendiente de ${formatARS(Math.abs(diff))}.</span>`;
         } else {
-            feedbackEl.className = "text-[11px] text-emerald-800 font-semibold mt-1 flex items-center gap-1";
-            feedbackEl.innerHTML = `<i class="fa-solid fa-circle-check text-emerald-600"></i> Monto exacto a cobrar (${formatARS(totalSum)}).`;
+            feedbackEl.className = "text-[11px] text-emerald-800 font-semibold mt-1 flex flex-col gap-0.5";
+            baseHtml = `<span class="flex items-center gap-1"><i class="fa-solid fa-circle-check text-emerald-600"></i> Monto exacto a cobrar (${formatARS(totalSum)}).</span>`;
         }
+        if (invalidTransferAccount) {
+            const warnTxt = !cuentaDestVal
+                ? 'Seleccioná una cuenta de Tesorería válida para la transferencia.'
+                : 'La cuenta elegida no es válida para transferencias (elegí un banco o billetera habilitada).';
+            baseHtml += `<span class="flex items-center gap-1 text-amber-800 font-bold"><i class="fa-solid fa-triangle-exclamation text-amber-600"></i> ${warnTxt}</span>`;
+        }
+        feedbackEl.innerHTML = baseHtml;
     } else if (feedbackEl) {
         feedbackEl.innerHTML = '';
     }
@@ -730,6 +746,16 @@ async function marcarComoCobrado(iid) {
     if (chqContainer) chqContainer.innerHTML = '';
     renumerarFilasCheques();
 
+    // Refresh accounts and ALWAYS reset transfer/destination account to placeholder (never reuse previous selection)
+    if (typeof populateTreasurySelectsFromMaster === 'function' && typeof masterLists !== 'undefined' && masterLists?.cuentas_tesoreria?.length) {
+        populateTreasurySelectsFromMaster(masterLists.cuentas_tesoreria);
+    }
+    const elDest = document.getElementById('ic-cuenta-destino');
+    if (elDest) {
+        elDest.value = '';
+        elDest.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
+    }
+
     // Auto fill cash/transfer with remaining balance to collect
     document.getElementById('ic-monto-transferencia').value = saldoACobrar > 0 ? saldoACobrar : '';
     document.getElementById('ic-monto-efectivo').value = '';
@@ -866,6 +892,31 @@ async function submitCobro(e) {
         return;
     }
 
+    const elDest = document.getElementById('ic-cuenta-destino');
+    const cuentaDest = (elDest?.value || '').trim();
+    const cuentaDestTipo = elDest?.selectedOptions?.[0]?.dataset?.tipo || '';
+    if (transf > 0.001) {
+        if (!cuentaDest) {
+            if (elDest) {
+                elDest.classList.add('border-rose-500', 'ring-2', 'ring-rose-500');
+                elDest.focus();
+            }
+            showToast("Debés seleccionar una cuenta de Tesorería válida para la transferencia.", "error");
+            return;
+        }
+        if (cuentaDestTipo && !['Banco', 'Billetera'].includes(cuentaDestTipo)) {
+            if (elDest) {
+                elDest.classList.add('border-rose-500', 'ring-2', 'ring-rose-500');
+                elDest.focus();
+            }
+            showToast("La cuenta seleccionada no es válida para transferencias. Elegí una cuenta bancaria o billetera habilitada.", "error");
+            return;
+        }
+    }
+    if (elDest) {
+        elDest.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
+    }
+
     const payload = {
         id: i_id,
         cliente: document.getElementById('ic-cliente-hidden')?.value?.trim() || '',
@@ -879,7 +930,7 @@ async function submitCobro(e) {
         monto_retenciones: retenciones,
         monto_saldo_favor: sfVal,
         cheques: chequesList,
-        cuenta_destino: document.getElementById('ic-cuenta-destino')?.value || '',
+        cuenta_destino: cuentaDest,
         observaciones: document.getElementById('ic-observaciones').value
     };
 

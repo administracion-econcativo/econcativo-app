@@ -134,8 +134,8 @@ function populateTreasurySelectsFromMaster(accounts) {
         if (curr && Array.from(trfDest.options).some(o => o.value === curr)) trfDest.value = curr;
     }
 
-    // Form accounts
-    ['o-cuenta-tesoreria', 'pago-cuenta-origen', 'pago-vuelto-cuenta', 'ic-cuenta-destino', 'cm-cuenta-destino', 'pago-cc-cuenta-tesoreria', 'va-cuenta-tesoreria', 'nov-cuenta-id', 'e-vuelto-cuenta', 'fd-cuenta-cobro'].forEach(sId => {
+    // Form accounts (generic liquid accounts without explicit transfer placeholder)
+    ['o-cuenta-tesoreria', 'pago-cuenta-origen', 'pago-vuelto-cuenta', 'cm-cuenta-destino', 'pago-cc-cuenta-tesoreria', 'va-cuenta-tesoreria', 'nov-cuenta-id', 'e-vuelto-cuenta', 'fd-cuenta-cobro'].forEach(sId => {
         const el = document.getElementById(sId);
         if (el) {
             const curr = el.value;
@@ -145,19 +145,38 @@ function populateTreasurySelectsFromMaster(accounts) {
     });
 
     // Dedicated account selects by type
-    const pureBankAccs = accounts.filter(a => a.tipo === 'Banco');
+    const transferEligibleAccs = accounts.filter(a => a.tipo === 'Banco' || a.tipo === 'Billetera');
     const pureCashAccs = accounts.filter(a => a.tipo === 'Efectivo');
     const pureWalletAccs = accounts.filter(a => a.tipo === 'Billetera');
 
-    const pureBankOpts = (pureBankAccs.length ? pureBankAccs : liquidAccs).map(a => `<option value="${a.nombre}">${a.nombre} (${a.tipo})</option>`).join('');
+    const placeholderOpt = '<option value="">Seleccioná una cuenta</option>';
+    const transferOptsWithPlaceholder = placeholderOpt + transferEligibleAccs.map(a => `<option value="${a.nombre}" data-tipo="${a.tipo}">${a.nombre} (${a.tipo})</option>`).join('');
+    const liquidOptsWithPlaceholder = placeholderOpt + liquidAccs.map(a => `<option value="${a.nombre}" data-tipo="${a.tipo}">${a.nombre} (${a.tipo})</option>`).join('');
     const pureCashOpts = (pureCashAccs.length ? pureCashAccs : liquidAccs).map(a => `<option value="${a.nombre}">${a.nombre} (${a.tipo})</option>`).join('');
     const pureWalletOpts = (pureWalletAccs.length ? pureWalletAccs : liquidAccs).map(a => `<option value="${a.nombre}">${a.nombre} (${a.tipo})</option>`).join('');
 
+    // Ingresos -> Cobrar Saldo: siempre empieza en "Seleccioná una cuenta" (incluso con 1 sola cuenta)
+    const elIcDest = document.getElementById('ic-cuenta-destino');
+    if (elIcDest) {
+        const curr = elIcDest.value;
+        elIcDest.innerHTML = liquidOptsWithPlaceholder;
+        if (curr && Array.from(elIcDest.options).some(o => o.value === curr)) {
+            elIcDest.value = curr;
+        } else {
+            elIcDest.value = '';
+        }
+    }
+
+    // Facturación -> Cobranza Múltiple (Transferencia): solo Banco/Billetera, siempre empieza en "Seleccioná una cuenta"
     const elBanco = document.getElementById('cm-cuenta-banco');
     if (elBanco) {
         const curr = elBanco.value;
-        elBanco.innerHTML = pureBankOpts;
-        if (curr && Array.from(elBanco.options).some(o => o.value === curr)) elBanco.value = curr;
+        elBanco.innerHTML = transferOptsWithPlaceholder;
+        if (curr && Array.from(elBanco.options).some(o => o.value === curr)) {
+            elBanco.value = curr;
+        } else {
+            elBanco.value = '';
+        }
     }
 
     const elEfectivo = document.getElementById('cm-cuenta-efectivo');

@@ -695,9 +695,14 @@ async function openCobranzaMultipleModal() {
         sfInput.dataset.maxSaldo = '0';
     }
 
-    // Ensure accounts are populated
-    if (typeof populateTreasuryAccountSelects === 'function') {
-        populateTreasuryAccountSelects();
+    // Ensure accounts are populated and NEVER reuse previous transfer account selection
+    if (typeof populateTreasurySelectsFromMaster === 'function' && typeof masterLists !== 'undefined' && masterLists?.cuentas_tesoreria?.length) {
+        populateTreasurySelectsFromMaster(masterLists.cuentas_tesoreria);
+    }
+    const elBanco = document.getElementById('cm-cuenta-banco');
+    if (elBanco) {
+        elBanco.value = '';
+        elBanco.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
     }
 
     calcCobranzaMultipleTotales();
@@ -1054,6 +1059,14 @@ function calcCobranzaMultipleTotales() {
     if (sumImputar) sumImputar.innerText = fStr(totalImputar);
     if (sumMedios) sumMedios.innerText = fStr(totalMedios);
 
+    const elBanco = document.getElementById('cm-cuenta-banco');
+    const cuentaBancoVal = (elBanco?.value || '').trim();
+    const cuentaBancoTipo = elBanco?.selectedOptions?.[0]?.dataset?.tipo || '';
+    const missingTransferAccount = transf > 0.001 && (!cuentaBancoVal || (cuentaBancoTipo && !['Banco', 'Billetera'].includes(cuentaBancoTipo)));
+    if (elBanco && !missingTransferAccount) {
+        elBanco.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
+    }
+
     if (totalImputar <= 0) {
         if (lblDiff) lblDiff.innerText = 'Diferencia / Excedente:';
         if (sumDiff) {
@@ -1072,8 +1085,13 @@ function calcCobranzaMultipleTotales() {
             sumDiff.className = 'text-sm font-bold text-emerald-600';
         }
         if (statusBadge) {
-            statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300';
-            statusBadge.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Medios de pago conciliados exactamente ($0,00 de diferencia)';
+            if (missingTransferAccount) {
+                statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300';
+                statusBadge.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-amber-600 mr-1"></i> Elegí una cuenta de Tesorería válida para la transferencia bancaria antes de guardar.';
+            } else {
+                statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800 border border-emerald-300';
+                statusBadge.innerHTML = '<i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Medios de pago conciliados exactamente ($0,00 de diferencia)';
+            }
         }
         if (submitBtn) submitBtn.disabled = false;
     } else if (diff > 0.05) {
@@ -1084,8 +1102,13 @@ function calcCobranzaMultipleTotales() {
             sumDiff.className = 'text-sm font-black text-emerald-600';
         }
         if (statusBadge) {
-            statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-900 border border-emerald-400';
-            statusBadge.innerHTML = `<i class="fa-solid fa-circle-plus text-emerald-600 mr-1"></i> El pago cubre el 100% de las facturas seleccionadas y acredita <b>+${fStr(diff)}</b> como Saldo a Favor en la Cuenta Corriente del cliente.`;
+            if (missingTransferAccount) {
+                statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300';
+                statusBadge.innerHTML = '<i class="fa-solid fa-triangle-exclamation text-amber-600 mr-1"></i> Elegí una cuenta de Tesorería válida para la transferencia bancaria antes de guardar.';
+            } else {
+                statusBadge.className = 'inline-block px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-900 border border-emerald-400';
+                statusBadge.innerHTML = `<i class="fa-solid fa-circle-plus text-emerald-600 mr-1"></i> El pago cubre el 100% de las facturas seleccionadas y acredita <b>+${fStr(diff)}</b> como Saldo a Favor en la Cuenta Corriente del cliente.`;
+            }
         }
         if (submitBtn) submitBtn.disabled = false;
     } else {
@@ -1146,15 +1169,41 @@ async function submitCobranzaMultiple() {
         }
     });
 
+    const montoTransf = parseFloat(document.getElementById('cm-monto-transferencia')?.value || 0);
+    const elBanco = document.getElementById('cm-cuenta-banco');
+    const cuentaBanco = (elBanco?.value || '').trim();
+    const cuentaBancoTipo = elBanco?.selectedOptions?.[0]?.dataset?.tipo || '';
+    if (montoTransf > 0.001) {
+        if (!cuentaBanco) {
+            if (elBanco) {
+                elBanco.classList.add('border-rose-500', 'ring-2', 'ring-rose-500');
+                elBanco.focus();
+            }
+            showToast("Debés seleccionar una cuenta de Tesorería válida para la transferencia.", "error");
+            return;
+        }
+        if (cuentaBancoTipo && !['Banco', 'Billetera'].includes(cuentaBancoTipo)) {
+            if (elBanco) {
+                elBanco.classList.add('border-rose-500', 'ring-2', 'ring-rose-500');
+                elBanco.focus();
+            }
+            showToast("La cuenta seleccionada no es válida para transferencias. Elegí una cuenta bancaria o billetera habilitada.", "error");
+            return;
+        }
+    }
+    if (elBanco) {
+        elBanco.classList.remove('border-rose-500', 'ring-2', 'ring-rose-500');
+    }
+
     const payload = {
         cliente: cliente,
         cuit: document.getElementById('cm-disp-cuit')?.innerText?.trim() || '',
         fecha_cobro: document.getElementById('cm-fecha-cobro')?.value || new Date().toISOString().split('T')[0],
-        cuenta_destino: document.getElementById('cm-cuenta-banco')?.value || document.getElementById('cm-cuenta-destino')?.value || '',
-        cuenta_banco: document.getElementById('cm-cuenta-banco')?.value || '',
+        cuenta_destino: cuentaBanco,
+        cuenta_banco: cuentaBanco,
         cuenta_efectivo: document.getElementById('cm-cuenta-efectivo')?.value || '',
         cuenta_tarjeta: document.getElementById('cm-cuenta-tarjeta')?.value || '',
-        monto_transferencia: parseFloat(document.getElementById('cm-monto-transferencia')?.value || 0),
+        monto_transferencia: montoTransf,
         monto_efectivo: parseFloat(document.getElementById('cm-monto-efectivo')?.value || 0),
         monto_ret_ganancias: parseFloat(document.getElementById('cm-monto-ret-ganancias')?.value || 0),
         monto_ret_iva: parseFloat(document.getElementById('cm-monto-ret-iva')?.value || 0),

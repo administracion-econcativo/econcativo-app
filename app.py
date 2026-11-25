@@ -1449,7 +1449,8 @@ def api_registrar_cobro_ingreso():
         if not i_id:
             return jsonify({"status": "error", "message": "ID de ingreso requerido"}), 400
         res = db.registrar_cobro_ingreso(i_id, payload)
-        return jsonify(res)
+        status_code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), status_code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1899,7 +1900,8 @@ def api_facturacion_cobranza_multiple():
     try:
         payload = request.json or {}
         res = db.registrar_cobranza_multiple(payload)
-        return jsonify(res)
+        status_code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), status_code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:

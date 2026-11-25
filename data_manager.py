@@ -1697,12 +1697,104 @@ class DataManager:
 
         return entries, ambiguous_recibos
 
+    def _extract_transfer_tramos(self, cdata, fallback_account_keys=('cuenta_banco', 'cuenta_destino')):
+        """Extracts one or more transfer segments (`transferencias` list or single `monto_transferencia`)."""
+        tramos = []
+        raw_list = cdata.get('transferencias')
+        if isinstance(raw_list, list) and len(raw_list) > 0:
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                m = self._to_float(item.get('monto'))
+                if m > 0.001:
+                    cta = ''
+                    for k in ('cuenta', 'cuenta_banco', 'cuenta_destino', 'cuenta_tesoreria'):
+                        v = str(item.get(k) or '').strip()
+                        if v:
+                            cta = v
+                            break
+                    tramos.append({'monto': m, 'cuenta': cta})
+            return tramos
+
+        m_transf = self._to_float(cdata.get('monto_transferencia'))
+        if m_transf > 0.001:
+            cta = ''
+            for k in fallback_account_keys:
+                v = str(cdata.get(k) or '').strip()
+                if v:
+                    cta = v
+                    break
+            tramos.append({'monto': m_transf, 'cuenta': cta})
+        return tramos
+
+    def _validate_transfer_tramos_in_tx(self, conn, tramos):
+        """
+        Validates that every transfer segment with amount > $0 explicitly specifies a valid
+        Tesorería account for bank/electronic transfers (tipo Banco or Billetera).
+        Returns (is_valid: bool, validated_tramos: list, error_msg: str | None).
+        """
+        active_tramos = [t for t in (tramos or []) if float(t.get('monto') or 0.0) > 0.001]
+        if not active_tramos:
+            return True, [], None
+
+        rows = conn.execute(
+            text("SELECT id_cuenta, nombre_cuenta, tipo FROM tesoreria_cuentas ORDER BY nombre_cuenta")
+        ).fetchall()
+
+        accounts_by_key = {}
+        for r in rows:
+            cid = str(r[0] or '').strip()
+            nom = str(r[1] or '').strip()
+            tipo = str(r[2] or '').strip()
+            if not nom:
+                continue
+            acc_info = {'id_cuenta': cid, 'nombre_cuenta': nom, 'tipo': tipo}
+            accounts_by_key[nom.lower()] = acc_info
+            if cid:
+                accounts_by_key[cid.lower()] = acc_info
+
+        valid_transfer_types = {'banco', 'billetera'}
+        validated = []
+        multi = len(active_tramos) > 1
+
+        for idx, tramo in enumerate(active_tramos, start=1):
+            monto = float(tramo.get('monto') or 0.0)
+            raw_cta = str(tramo.get('cuenta') or '').strip()
+            cta_l = raw_cta.lower()
+            prefix = f"en el tramo de transferencia #{idx}" if multi else "para la transferencia"
+
+            if not raw_cta or cta_l in ('seleccioná una cuenta', 'selecciona una cuenta', '-- seleccionar --', 'seleccionar cuenta'):
+                return False, [], f"Debés seleccionar una cuenta de Tesorería válida {prefix}."
+
+            acc_match = accounts_by_key.get(cta_l)
+            if not acc_match:
+                return False, [], f"La cuenta de Tesorería '{raw_cta}' indicada {prefix} no existe o no está habilitada."
+
+            tipo_l = acc_match['tipo'].lower()
+            if tipo_l not in valid_transfer_types:
+                return False, [], (
+                    f"La cuenta '{acc_match['nombre_cuenta']}' ({acc_match['tipo']}) no es válida para transferencias. "
+                    f"Elegí una cuenta bancaria o billetera habilitada {prefix}."
+                )
+
+            validated.append({
+                'monto': monto,
+                'cuenta': acc_match['nombre_cuenta'],
+                'id_cuenta': acc_match['id_cuenta'],
+                'tipo': acc_match['tipo'],
+            })
+
+        return True, validated, None
+
     def registrar_cobro_ingreso(self, i_id, cdata):
         """Registers payment for an invoice in INGRESOS atomically in Supabase."""
         i_id_clean = str(i_id or '').strip()
         fecha_cobro = sanitize_date_str(cdata.get('fecha_cobro'))
 
-        m_transf = self._to_float(cdata.get('monto_transferencia'))
+        transfer_tramos = self._extract_transfer_tramos(
+            cdata, fallback_account_keys=('cuenta_banco', 'cuenta_destino', 'cuenta_tesoreria')
+        )
+        m_transf = sum(t['monto'] for t in transfer_tramos)
         m_echeq = self._to_float(cdata.get('monto_echeq'))
         m_cheque = self._to_float(cdata.get('monto_cheque'))
         m_efectivo = self._to_float(cdata.get('monto_efectivo'))
@@ -1749,24 +1841,10 @@ class DataManager:
         total_dinero_nuevo = m_transf + m_efectivo + m_tarjeta + total_cheques + m_retenciones
         total_cobrado_ingresado = total_dinero_nuevo + m_saldo_favor
 
-        medios_list = []
-        if m_saldo_favor > 0: medios_list.append(f"Saldo a Favor C/C: ${m_saldo_favor:,.2f}")
-        if m_transf > 0: medios_list.append(f"Transferencia: ${m_transf:,.2f}")
-        if m_efectivo > 0: medios_list.append(f"Efectivo: ${m_efectivo:,.2f}")
-        if m_tarjeta > 0: medios_list.append(f"Tarjeta: ${m_tarjeta:,.2f}")
-        if m_ret_ganancias > 0: medios_list.append(f"Retención Ganancias: ${m_ret_ganancias:,.2f}")
-        if m_ret_iva > 0: medios_list.append(f"Retención IVA: ${m_ret_iva:,.2f}")
-        for ch in processed_cheques_input:
-            detalles = []
-            if ch['nro']: detalles.append(f"N° {ch['nro']}")
-            if ch['banco'] and ch['banco'] != 'A completar': detalles.append(ch['banco'])
-            det_str = f" ({', '.join(detalles)})" if detalles else ""
-            medios_list.append(f"{ch['tipo']}{det_str}: ${ch['monto']:,.2f}")
-
-        medio_str = " | ".join(medios_list) if medios_list else cdata.get('medio_cobro', 'Transferencia')
-        cuenta_dest = cdata.get('cuenta_destino') or cdata.get('cuenta_tesoreria') or ''
-        if cuenta_dest and (m_transf > 0 or total_cheques > 0 or m_efectivo > 0 or m_tarjeta > 0):
-            medio_str = f"{medio_str} - {cuenta_dest}" if cuenta_dest.lower() not in medio_str.lower() else medio_str
+        cuenta_dest = str(cdata.get('cuenta_destino') or cdata.get('cuenta_tesoreria') or '').strip()
+        cuenta_efectivo = str(cdata.get('cuenta_efectivo') or '').strip()
+        cuenta_tarjeta = str(cdata.get('cuenta_tarjeta') or '').strip()
+        legacy_medio_cobro = str(cdata.get('medio_cobro') or '').strip()
 
         def _tx(conn):
             s_row = conn.execute(
@@ -1776,9 +1854,65 @@ class DataManager:
             if not s_row:
                 return {"status": "error", "message": f"Factura / Ingreso {i_id_clean} no encontrado."}
 
+            total_factura = float(s_row.get('total') or 0.0)
+            tramos_to_validate = list(transfer_tramos)
+            if not tramos_to_validate and total_cobrado_ingresado <= 0:
+                legacy_amt = self._to_float(cdata.get('importe_cobrado'), total_factura)
+                if legacy_amt > 0.001 and (not legacy_medio_cobro or 'transfer' in legacy_medio_cobro.lower()):
+                    tramos_to_validate = [{'monto': legacy_amt, 'cuenta': cuenta_dest}]
+
+            ok_trf, validated_tramos, trf_err = self._validate_transfer_tramos_in_tx(conn, tramos_to_validate)
+            if not ok_trf:
+                return {"status": "error", "message": trf_err}
+
+            # Resolve optional cash/card account safely without leaking bank account onto Efectivo
+            cta_ef_final = cuenta_efectivo
+            cta_tarj_final = cuenta_tarjeta
+            if cuenta_dest and not validated_tramos:
+                if m_efectivo > 0 and not cta_ef_final:
+                    cta_ef_final = cuenta_dest
+                if m_tarjeta > 0 and not cta_tarj_final:
+                    cta_tarj_final = cuenta_dest
+            elif cuenta_dest and validated_tramos and m_tarjeta > 0 and not cta_tarj_final:
+                cta_tarj_final = cuenta_dest
+
+            medios_list = []
+            if m_saldo_favor > 0:
+                medios_list.append(f"Saldo a Favor C/C: ${m_saldo_favor:,.2f}")
+            for tr in validated_tramos:
+                if total_cobrado_ingresado > 0:
+                    medios_list.append(f"Transferencia: ${tr['monto']:,.2f} - {tr['cuenta']}")
+            if m_efectivo > 0:
+                ef_suffix = f" - {cta_ef_final}" if cta_ef_final else ""
+                medios_list.append(f"Efectivo: ${m_efectivo:,.2f}{ef_suffix}")
+            if m_tarjeta > 0:
+                tarj_suffix = f" - {cta_tarj_final}" if cta_tarj_final else ""
+                medios_list.append(f"Tarjeta: ${m_tarjeta:,.2f}{tarj_suffix}")
+            if m_ret_ganancias > 0:
+                medios_list.append(f"Retención Ganancias: ${m_ret_ganancias:,.2f}")
+            if m_ret_iva > 0:
+                medios_list.append(f"Retención IVA: ${m_ret_iva:,.2f}")
+            for ch in processed_cheques_input:
+                detalles = []
+                if ch['nro']: detalles.append(f"N° {ch['nro']}")
+                if ch['banco'] and ch['banco'] != 'A completar': detalles.append(ch['banco'])
+                det_str = f" ({', '.join(detalles)})" if detalles else ""
+                medios_list.append(f"{ch['tipo']}{det_str}: ${ch['monto']:,.2f}")
+
+            if medios_list:
+                medio_str = " | ".join(medios_list)
+            else:
+                base_medio = legacy_medio_cobro or 'Transferencia'
+                if validated_tramos:
+                    tr_cta = validated_tramos[0]['cuenta']
+                    medio_str = f"{base_medio} - {tr_cta}" if tr_cta.lower() not in base_medio.lower() else base_medio
+                elif cuenta_dest and 'cheque' not in base_medio.lower():
+                    medio_str = f"{base_medio} - {cuenta_dest}" if cuenta_dest.lower() not in base_medio.lower() else base_medio
+                else:
+                    medio_str = base_medio
+
             cliente_actual = str(s_row.get('cliente') or '').strip()
             cuit_actual = str(s_row.get('cuit_cuil') or '').strip()
-            total_factura = float(s_row.get('total') or 0.0)
             prev_cobrado = float(s_row.get('importe_cobrado') or 0.0)
             prev_estado = str(s_row.get('estado_cobro') or '').strip()
             prev_medio = str(s_row.get('medio_cobro') or '').strip()
@@ -2002,7 +2136,10 @@ class DataManager:
             return {"status": "error", "message": "Debe seleccionar al menos una factura para cancelar."}
 
         fecha_cobro = cdata.get('fecha_cobro') or datetime.now().strftime('%Y-%m-%d')
-        m_transf = self._to_float(cdata.get('monto_transferencia'))
+        transfer_tramos = self._extract_transfer_tramos(
+            cdata, fallback_account_keys=('cuenta_banco', 'cuenta_destino')
+        )
+        m_transf = sum(t['monto'] for t in transfer_tramos)
         m_efectivo = self._to_float(cdata.get('monto_efectivo'))
         m_tarjeta = self._to_float(cdata.get('monto_tarjeta'))
         m_ret_ganancias = self._to_float(cdata.get('monto_ret_ganancias'))
@@ -2053,39 +2190,8 @@ class DataManager:
 
         excedente_saldo_favor = max(0.0, round(total_medios_pagados - total_imputado_facturas, 2))
 
-        # Build readable combined payment string
-        medios_list = []
-        cuenta_banco = str(cdata.get('cuenta_banco') or cdata.get('cuenta_destino') or '').strip()
         cuenta_efectivo = str(cdata.get('cuenta_efectivo') or '').strip()
         cuenta_tarjeta = str(cdata.get('cuenta_tarjeta') or '').strip()
-
-        if m_transf > 0:
-            cta_banco_txt = f" - {cuenta_banco}" if cuenta_banco else ""
-            medios_list.append(f"Transferencia: ${m_transf:,.2f}{cta_banco_txt}")
-        if m_efectivo > 0:
-            cta_ef_txt = f" - {cuenta_efectivo}" if cuenta_efectivo else ""
-            medios_list.append(f"Efectivo: ${m_efectivo:,.2f}{cta_ef_txt}")
-        if m_tarjeta > 0:
-            cta_tarj_txt = f" - {cuenta_tarjeta}" if cuenta_tarjeta else ""
-            medios_list.append(f"Tarjeta / Billetera: ${m_tarjeta:,.2f}{cta_tarj_txt}")
-        if m_ret_ganancias > 0:
-            medios_list.append(f"Retención Ganancias: ${m_ret_ganancias:,.2f}")
-        if m_ret_iva > 0:
-            medios_list.append(f"Retención IVA: ${m_ret_iva:,.2f}")
-        if m_ret_iibb > 0:
-            medios_list.append(f"Retención IIBB: ${m_ret_iibb:,.2f}")
-        if m_saldo_favor > 0:
-            medios_list.append(f"Saldo a Favor C/C: ${m_saldo_favor:,.2f}")
-        for ch in processed_cheques:
-            detalles = []
-            if ch['nro']: detalles.append(f"N° {ch['nro']}")
-            if ch['banco']: detalles.append(ch['banco'])
-            det_str = f" ({', '.join(detalles)})" if detalles else ""
-            medios_list.append(f"{ch['tipo']}{det_str}: ${ch['monto']:,.2f}")
-        if excedente_saldo_favor > 0.05:
-            medios_list.append(f"Excedente acreditado en C/C: ${excedente_saldo_favor:,.2f}")
-
-        desglose_medios_str = " | ".join(medios_list)
 
         def _next_seq_from_values(vals, prefix):
             max_num = 0
@@ -2104,7 +2210,38 @@ class DataManager:
         fecha_cobro_clean = sanitize_date_str(fecha_cobro)
 
         def _tx(conn):
-            recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
+            ok_trf, validated_tramos, trf_err = self._validate_transfer_tramos_in_tx(conn, transfer_tramos)
+            if not ok_trf:
+                return {"status": "error", "message": trf_err}
+
+            # Build readable combined payment string using canonical validated transfer accounts
+            medios_list = []
+            for tr in validated_tramos:
+                medios_list.append(f"Transferencia: ${tr['monto']:,.2f} - {tr['cuenta']}")
+            if m_efectivo > 0:
+                cta_ef_txt = f" - {cuenta_efectivo}" if cuenta_efectivo else ""
+                medios_list.append(f"Efectivo: ${m_efectivo:,.2f}{cta_ef_txt}")
+            if m_tarjeta > 0:
+                cta_tarj_txt = f" - {cuenta_tarjeta}" if cuenta_tarjeta else ""
+                medios_list.append(f"Tarjeta / Billetera: ${m_tarjeta:,.2f}{cta_tarj_txt}")
+            if m_ret_ganancias > 0:
+                medios_list.append(f"Retención Ganancias: ${m_ret_ganancias:,.2f}")
+            if m_ret_iva > 0:
+                medios_list.append(f"Retención IVA: ${m_ret_iva:,.2f}")
+            if m_ret_iibb > 0:
+                medios_list.append(f"Retención IIBB: ${m_ret_iibb:,.2f}")
+            if m_saldo_favor > 0:
+                medios_list.append(f"Saldo a Favor C/C: ${m_saldo_favor:,.2f}")
+            for ch in processed_cheques:
+                detalles = []
+                if ch['nro']: detalles.append(f"N° {ch['nro']}")
+                if ch['banco']: detalles.append(ch['banco'])
+                det_str = f" ({', '.join(detalles)})" if detalles else ""
+                medios_list.append(f"{ch['tipo']}{det_str}: ${ch['monto']:,.2f}")
+            if excedente_saldo_favor > 0.05:
+                medios_list.append(f"Excedente acreditado en C/C: ${excedente_saldo_favor:,.2f}")
+
+            desglose_medios_str = " | ".join(medios_list)
 
             target_rows = {}
             for imp in imputaciones_validas:
@@ -2116,6 +2253,8 @@ class DataManager:
                 if not row_curr:
                     return {"status": "error", "message": f"Factura {iid} no encontrada en ingresos."}
                 target_rows[iid] = row_curr
+
+            recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
 
             created_chq_ids = []
             first_iid = imputaciones_validas[0]['id_ingreso']

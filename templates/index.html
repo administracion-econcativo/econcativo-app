@@ -2890,10 +2890,11 @@
                 </div>
                 
                 <div class="col-span-2 bg-emerald-50/80 p-3 rounded-xl border border-emerald-200">
-                    <label class="font-bold text-emerald-950 block mb-1"><i class="fa-solid fa-building-columns text-emerald-600 mr-1"></i>Cuenta de Tesorería Receptora de Fondos *</label>
-                    <select id="ic-cuenta-destino" required class="w-full p-2.5 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-950 text-xs outline-none focus:ring-2 focus:ring-emerald-600">
-                        <!-- Populated dynamically -->
+                    <label class="font-bold text-emerald-950 block mb-1"><i class="fa-solid fa-building-columns text-emerald-600 mr-1"></i>Cuenta de Tesorería Receptora de Fondos</label>
+                    <select id="ic-cuenta-destino" onchange="calcCobroTotal()" class="w-full p-2.5 bg-white border border-emerald-300 rounded-lg font-bold text-emerald-950 text-xs outline-none focus:ring-2 focus:ring-emerald-600">
+                        <option value="">Seleccioná una cuenta</option>
                     </select>
+                    <p id="ic-cuenta-destino-hint" class="text-[10px] text-emerald-800 mt-1">Obligatoria para transferencias (elegí un banco o billetera habilitada). No requerida si cobrás solo con cheque.</p>
                 </div>
 
                 <div class="col-span-2 bg-emerald-100/70 p-3 rounded-xl border border-emerald-300 space-y-1">
@@ -3054,9 +3055,9 @@
                                     <input type="number" step="0.01" id="cm-monto-transferencia" oninput="calcCobranzaMultipleTotales()" placeholder="0.00" class="w-full p-2 bg-white border border-blue-200 rounded-lg font-bold text-blue-950 text-xs outline-none focus:ring-2 focus:ring-blue-500">
                                 </div>
                                 <div>
-                                    <span class="text-[10px] font-semibold text-slate-600 block">Banco Destino:</span>
-                                    <select id="cm-cuenta-banco" class="w-full p-1.5 bg-white border border-blue-200 rounded-lg font-semibold text-slate-800 text-xs outline-none focus:ring-2 focus:ring-blue-500">
-                                        <!-- Opciones de Bancos cargadas dinámicamente -->
+                                    <span class="text-[10px] font-semibold text-slate-600 block">Cuenta Destino (Banco / Billetera):</span>
+                                    <select id="cm-cuenta-banco" onchange="calcCobranzaMultipleTotales()" class="w-full p-1.5 bg-white border border-blue-200 rounded-lg font-semibold text-slate-800 text-xs outline-none focus:ring-2 focus:ring-blue-500">
+                                        <option value="">Seleccioná una cuenta</option>
                                     </select>
                                 </div>
                             </div>
