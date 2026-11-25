@@ -1625,17 +1625,35 @@ class DataManager:
                     linked_chq_sum += self._to_float(self._get_row_prop(chqr, ['Monto', 'monto']))
 
             expected_total = round(total_group_monto + excedente_cc, 2)
+
+            # Detectar contradicción entre cuentas de destino (bancos/cajas/billeteras) en desgloses no-cheque.
+            # Coincidir con expected_total no demuestra a qué cuenta ingresó el dinero cuando hay cuentas distintas.
+            def _dest_account_sig(cand_str):
+                segs_c = self._parse_medio_segments(cand_str, fallback_total=0.0)
+                accs = []
+                for s in segs_c:
+                    if s['is_excedente'] or s['is_saldo_favor'] or s['is_retencion'] or s['is_cheque']:
+                        continue
+                    lbl_n = re.sub(r'\s+', ' ', str(s.get('label') or '').strip().lower())
+                    acc_n = re.sub(r'\s+', ' ', str(s.get('account') or '').strip().lower())
+                    accs.append((lbl_n, acc_n))
+                return tuple(sorted(set(accs)))
+
+            distinct_account_sigs = set(_dest_account_sig(c) for c in non_empty_bases)
+            has_conflicting_accounts = len(distinct_account_sigs) > 1
+
             verified_candidates = []
-            for cand in non_empty_bases:
-                segs = self._parse_medio_segments(cand, fallback_total=0.0)
-                if not segs or not all(s['has_explicit_amount'] for s in segs):
-                    continue
-                cand_total = round(sum(s['amount'] for s in segs if not s['is_excedente']), 2)
-                cand_chq = round(sum(s['amount'] for s in segs if s['is_cheque']), 2)
-                total_ok = abs(cand_total - expected_total) <= 0.15
-                chq_ok = (not has_linked_chq) or (abs(cand_chq - linked_chq_sum) <= 0.15)
-                if total_ok and chq_ok:
-                    verified_candidates.append(cand)
+            if not has_conflicting_accounts:
+                for cand in non_empty_bases:
+                    segs = self._parse_medio_segments(cand, fallback_total=0.0)
+                    if not segs or not all(s['has_explicit_amount'] for s in segs):
+                        continue
+                    cand_total = round(sum(s['amount'] for s in segs if not s['is_excedente']), 2)
+                    cand_chq = round(sum(s['amount'] for s in segs if s['is_cheque']), 2)
+                    total_ok = abs(cand_total - expected_total) <= 0.15
+                    chq_ok = (not has_linked_chq) or (abs(cand_chq - linked_chq_sum) <= 0.15)
+                    if total_ok and chq_ok:
+                        verified_candidates.append(cand)
 
             if len(verified_candidates) == 1:
                 chosen = verified_candidates[0]
@@ -1667,6 +1685,7 @@ class DataManager:
                 info = {
                     'recibo_id': rec_id,
                     'tipo': 'desglose_contradictorio',
+                    'motivo': 'cuentas_destino_contradictorias' if has_conflicting_accounts else 'sin_fuente_verificable',
                     'ingresos': group_iids,
                     'medios_distintos': non_empty_bases,
                     'resolucion': 'ambiguo_sin_resolucion_automatica',
@@ -1674,7 +1693,7 @@ class DataManager:
                 }
                 ambiguous_recibos.append(info)
                 print(f"[Cobranza Ambigua] {rec_id} tiene desgloses contradictorios sin resolución verificable ({group_iids}): {non_empty_bases}")
-                # Do NOT silently pick the first row; omit from automatic attribution until manually resolved.
+                # Do NOT silently pick any row; omit from automatic attribution until manually resolved.
 
         return entries, ambiguous_recibos
 

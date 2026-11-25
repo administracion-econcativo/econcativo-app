@@ -53,12 +53,64 @@ async function loadTesoreriaData() {
         if (totBillEl) totBillEl.innerText = formatARS(totals.total_billeteras || 0);
         if (totCheqEl) totCheqEl.innerText = formatARS(totals.total_cheques || 0);
 
+        renderTesoreriaAmbiguousAlert(json.ambiguous_recibos || []);
         renderSaldosInicialesModal();
         updateTesoreriaSelectDropdowns();
         renderTesoreriaTable(currentTesoreriaAccounts);
     } catch (err) {
         console.error("Error al obtener resumen de Tesorería:", err);
     }
+}
+
+function renderTesoreriaAmbiguousAlert(ambiguousRecibos) {
+    const box = document.getElementById('tesoreria-ambiguous-alert');
+    if (!box) return;
+
+    const unresolved = (ambiguousRecibos || []).filter(
+        r => r && r.resolucion === 'ambiguo_sin_resolucion_automatica'
+    );
+
+    if (unresolved.length === 0) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+        return;
+    }
+
+    const esc = (v) => String(v || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const itemsHtml = unresolved.map(r => {
+        const recId = esc(r.recibo_id || 'Sin ID');
+        const facturas = Array.isArray(r.ingresos) && r.ingresos.length > 0
+            ? ` (Facturas: ${esc(r.ingresos.join(', '))})`
+            : '';
+        return `<li class="text-xs leading-relaxed">
+            <strong>Recibo ${recId}</strong>${facturas}: los desgloses indican cuentas de destino contradictorias. La transferencia quedó <strong>sin asignar a ninguna cuenta</strong> hasta que se revise manualmente.
+        </li>`;
+    }).join('');
+
+    box.innerHTML = `
+        <div class="flex items-start gap-3">
+            <div class="bg-amber-100 text-amber-700 p-2 rounded-xl shrink-0 mt-0.5">
+                <i class="fa-solid fa-triangle-exclamation text-base"></i>
+            </div>
+            <div class="space-y-1.5">
+                <h4 class="text-sm font-bold text-amber-950">
+                    Recibos pendientes de revisión en Tesorería (${unresolved.length})
+                </h4>
+                <p class="text-xs text-amber-900">
+                    Se detectaron recibos con cuentas de destino contradictorias que afectan los saldos. No se acreditaron en ninguna cuenta hasta su verificación manual:
+                </p>
+                <ul class="list-disc pl-5 space-y-1 text-amber-950">
+                    ${itemsHtml}
+                </ul>
+            </div>
+        </div>
+    `;
+    box.classList.remove('hidden');
 }
 
 function renderSaldosInicialesModal() {
