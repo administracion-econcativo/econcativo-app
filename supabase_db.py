@@ -769,7 +769,19 @@ class SupabaseService:
                 result = fn(conn)
 
                 if idempotency_key and isinstance(result, dict) and result.get("status") == "success":
-                    ent_id = result.get("id") or result.get("recibo_id") or result.get("id_viaje") or result.get("id_egreso") or result.get("id_cheque") or ""
+                    ent_id = (
+                        result.get("id")
+                        or result.get("ingreso_id")
+                        or result.get("recibo_id")
+                        or result.get("viaje_id")
+                        or result.get("id_viaje")
+                        or result.get("id_egreso")
+                        or result.get("id_cheque")
+                        or result.get("cheque_id")
+                        or result.get("account_id")
+                        or result.get("id_movimiento")
+                        or ""
+                    )
                     self.record_idempotency_in_tx(conn, idempotency_key, operacion, ent_id, result)
 
                 trans.commit()

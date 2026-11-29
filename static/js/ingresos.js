@@ -823,6 +823,7 @@ async function marcarComoCobrado(iid) {
 
 async function submitIngreso(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const i_id = document.getElementById('i-id-edit').value;
     const clienteVal = (document.getElementById('i-cliente')?.value || '').trim();
     if (!clienteVal || clienteVal.toLowerCase().includes('seleccionar')) {
@@ -846,14 +847,18 @@ async function submitIngreso(e) {
 
     if (i_id) payload.id = i_id;
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     try {
         const res = await fetch('/api/ingresos/factura/update', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-ingreso');
             await loadFacturacionData();
             if (typeof loadIngresosData === 'function') await loadIngresosData();
@@ -863,10 +868,14 @@ async function submitIngreso(e) {
                 : `Factura guardada con éxito (${json.id || 'ARCA'}).`;
             showToast(msgToast);
         } else {
-            showToast("Error: " + json.message, "error");
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            showToast("Error: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error al guardar la factura.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 
@@ -980,21 +989,19 @@ async function submitCobro(e) {
         observaciones: document.getElementById('ic-observaciones').value
     };
 
-    const btnSubmit = document.querySelector('#form-cobro button[type="submit"]');
-    if (btnSubmit) {
-        btnSubmit.disabled = true;
-        btnSubmit.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i> Guardando...';
-    }
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
     showLoading("Registrando Cobro", "Guardando medios de pago y actualizando comprobante...");
 
     try {
         const res = await fetch('/api/ingresos/cobro/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-cobro');
             await loadFacturacionData();
             await loadIngresosData();
@@ -1003,16 +1010,15 @@ async function submitCobro(e) {
             if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
             showToast(`¡Cobro registrado definitivamente (${json.recibo_id || i_id})! Se habilitó la descarga del PDF Recibo.`);
         } else {
-            showToast("Error: " + json.message, "error");
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            showToast("Error: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error al registrar el cobro.", "error");
     } finally {
         hideLoading();
-        if (btnSubmit) {
-            btnSubmit.disabled = false;
-            btnSubmit.innerHTML = '<i class="fa-solid fa-check mr-1"></i> Confirmar e Registrar en Ingresos';
-        }
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 

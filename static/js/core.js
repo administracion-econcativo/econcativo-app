@@ -2,15 +2,256 @@
  * ECONCATIVO - Core State, Helpers & Global Utilities
  */
 
-// Gestión global de estado de conexión con Supabase e Idempotencia en escrituras
+// Gestión global de estado de conexión con Supabase, bloqueo de doble envío e Idempotencia en escrituras
 window._pendingIdempotencyKeys = window._pendingIdempotencyKeys || {};
+window._guardsByKey = window._guardsByKey || {};
+window._inFlightActions = window._inFlightActions || new Set();
+window._actionIdemKeys = window._actionIdemKeys || {};
 window._lastUnconfirmedOp = null;
+window._lastSubmittedForm = null;
 
 function _generateIdempotencyKey() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') {
         return 'op-' + window.crypto.randomUUID();
     }
     return 'op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+
+function _resolveFormElement(formOrEvent) {
+    if (!formOrEvent) return null;
+    if (typeof formOrEvent === 'string') return document.getElementById(formOrEvent);
+    if (formOrEvent.tagName === 'FORM') return formOrEvent;
+    if (formOrEvent.target) {
+        if (formOrEvent.target.tagName === 'FORM') return formOrEvent.target;
+        if (typeof formOrEvent.target.closest === 'function') return formOrEvent.target.closest('form');
+    }
+    return null;
+}
+
+function resetFormOperationState(formEl) {
+    if (!formEl) return;
+    delete formEl.dataset.opIdemKey;
+    delete formEl.dataset.opUnconfirmed;
+    delete formEl.dataset.submitting;
+    const submitBtns = formEl.querySelectorAll('button[type="submit"], input[type="submit"]');
+    submitBtns.forEach(btn => {
+        if (btn.dataset.origHtml !== undefined) {
+            btn.innerHTML = btn.dataset.origHtml;
+            delete btn.dataset.origHtml;
+        }
+        if (btn.dataset.origDisabled !== undefined) {
+            btn.disabled = (btn.dataset.origDisabled === 'true');
+            delete btn.dataset.origDisabled;
+        } else {
+            btn.disabled = false;
+        }
+        btn.removeAttribute('aria-busy');
+        btn.classList.remove('opacity-60', 'cursor-not-allowed');
+    });
+}
+window.resetFormOperationState = resetFormOperationState;
+
+function isFormSubmitting(formOrEvent) {
+    const formEl = _resolveFormElement(formOrEvent);
+    return !!(formEl && formEl.dataset.submitting === 'true');
+}
+window.isFormSubmitting = isFormSubmitting;
+
+function beginFormSubmitGuard(formOrEvent, opts) {
+    const options = opts || {};
+    const formEl = _resolveFormElement(formOrEvent);
+    if (!formEl) return null;
+    if (formEl.dataset.submitting === 'true') return null;
+
+    formEl.dataset.submitting = 'true';
+    const submitBtn = options.button || formEl.querySelector('button[type="submit"], input[type="submit"]');
+    const label = options.label || 'Guardando…';
+
+    if (submitBtn) {
+        if (submitBtn.dataset.origHtml === undefined) {
+            submitBtn.dataset.origHtml = submitBtn.innerHTML;
+        }
+        if (submitBtn.dataset.origDisabled === undefined) {
+            submitBtn.dataset.origDisabled = String(!!submitBtn.disabled);
+        }
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.classList.add('opacity-60', 'cursor-not-allowed');
+        if (submitBtn.tagName === 'BUTTON') {
+            submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> ${label}`;
+        }
+    }
+
+    // Quitar el foco de cualquier control dentro del formulario para impedir un 2° envío con Enter/Espacio
+    try {
+        if (document.activeElement && formEl.contains(document.activeElement) && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+        }
+    } catch (_) {}
+
+    let idemKey = formEl.dataset.opIdemKey;
+    const isUnconfirmed = formEl.dataset.opUnconfirmed === 'true';
+    if (!idemKey) {
+        idemKey = _generateIdempotencyKey();
+        formEl.dataset.opIdemKey = idemKey;
+    }
+
+    const guard = {
+        type: 'form',
+        formEl: formEl,
+        submitBtn: submitBtn,
+        idempotencyKey: idemKey,
+        isUnconfirmed: isUnconfirmed,
+        outcome: null,
+        ended: false,
+        headers(extra) {
+            return Object.assign({ 'X-Idempotency-Key': idemKey }, extra || {});
+        }
+    };
+    window._guardsByKey[idemKey] = guard;
+    return guard;
+}
+window.beginFormSubmitGuard = beginFormSubmitGuard;
+
+function markGuardOutcome(guard, outcome) {
+    if (!guard) return;
+    guard.outcome = outcome;
+}
+window.markGuardOutcome = markGuardOutcome;
+
+function endFormSubmitGuard(guard, explicitOutcome) {
+    if (!guard || guard.ended) return;
+    guard.ended = true;
+    const outcome = explicitOutcome || guard.outcome || 'rejected';
+    const formEl = guard.formEl;
+    const btn = guard.submitBtn;
+
+    if (guard.idempotencyKey && window._guardsByKey[guard.idempotencyKey] === guard) {
+        delete window._guardsByKey[guard.idempotencyKey];
+    }
+
+    if (formEl) {
+        delete formEl.dataset.submitting;
+        if (outcome === 'unconfirmed') {
+            // Mantener la misma clave de idempotencia para recuperar o reintentar sin duplicar
+            formEl.dataset.opIdemKey = guard.idempotencyKey;
+            formEl.dataset.opUnconfirmed = 'true';
+        } else {
+            // Éxito o rechazo definitivo (validación 4xx / error de negocio): próxima operación genera clave nueva
+            delete formEl.dataset.opIdemKey;
+            delete formEl.dataset.opUnconfirmed;
+        }
+    }
+
+    if (btn) {
+        if (btn.dataset.origHtml !== undefined) {
+            btn.innerHTML = btn.dataset.origHtml;
+            delete btn.dataset.origHtml;
+        }
+        if (btn.dataset.origDisabled !== undefined) {
+            btn.disabled = (btn.dataset.origDisabled === 'true');
+            delete btn.dataset.origDisabled;
+        } else {
+            btn.disabled = false;
+        }
+        btn.removeAttribute('aria-busy');
+        btn.classList.remove('opacity-60', 'cursor-not-allowed');
+    }
+}
+window.endFormSubmitGuard = endFormSubmitGuard;
+
+async function runGuardedAction(actionId, btnEl, asyncFn, opts) {
+    const keyName = String(actionId || 'action');
+    if (window._inFlightActions.has(keyName)) return null;
+    window._inFlightActions.add(keyName);
+
+    const options = opts || {};
+    const label = options.label || 'Guardando…';
+    let origHtml = null;
+    let origDisabled = false;
+
+    if (btnEl) {
+        origHtml = btnEl.innerHTML;
+        origDisabled = !!btnEl.disabled;
+        btnEl.disabled = true;
+        btnEl.setAttribute('aria-busy', 'true');
+        btnEl.classList.add('opacity-60', 'cursor-not-allowed');
+        if (btnEl.tagName === 'BUTTON') {
+            btnEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> ${label}`;
+        }
+        try { btnEl.blur(); } catch (_) {}
+    }
+
+    const prevState = window._actionIdemKeys[keyName];
+    const idemKey = (prevState && prevState.unconfirmed && prevState.key) ? prevState.key : _generateIdempotencyKey();
+    const isUnconfirmed = !!(prevState && prevState.unconfirmed);
+    window._actionIdemKeys[keyName] = { key: idemKey, unconfirmed: isUnconfirmed };
+
+    const guard = {
+        type: 'action',
+        actionId: keyName,
+        submitBtn: btnEl,
+        idempotencyKey: idemKey,
+        isUnconfirmed: isUnconfirmed,
+        outcome: null,
+        headers(extra) {
+            return Object.assign({ 'X-Idempotency-Key': idemKey }, extra || {});
+        }
+    };
+    window._guardsByKey[idemKey] = guard;
+
+    try {
+        return await asyncFn(guard);
+    } finally {
+        if (window._guardsByKey[idemKey] === guard) {
+            delete window._guardsByKey[idemKey];
+        }
+        const outcome = guard.outcome || 'rejected';
+        if (outcome === 'unconfirmed') {
+            window._actionIdemKeys[keyName] = { key: idemKey, unconfirmed: true };
+        } else {
+            delete window._actionIdemKeys[keyName];
+        }
+        if (btnEl) {
+            if (origHtml !== null) btnEl.innerHTML = origHtml;
+            btnEl.disabled = origDisabled;
+            btnEl.removeAttribute('aria-busy');
+            btnEl.classList.remove('opacity-60', 'cursor-not-allowed');
+        }
+        window._inFlightActions.delete(keyName);
+    }
+}
+window.runGuardedAction = runGuardedAction;
+
+// Bloqueo global en fase de captura para impedir doble envío por doble clic o Enter mientras una operación está en curso
+if (!window._globalSubmitGuardInstalled) {
+    window._globalSubmitGuardInstalled = true;
+    document.addEventListener('submit', function(e) {
+        const form = e.target;
+        if (!form || form.tagName !== 'FORM') return;
+        if (form.dataset.submitting === 'true') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return false;
+        }
+        const onsub = String(form.getAttribute('onsubmit') || '');
+        if (form.id !== 'form-prompt-dialog' && !onsub.includes('downloadResumenProveedorPDF')) {
+            window._lastSubmittedForm = { form: form, ts: Date.now() };
+        }
+    }, true);
+
+    document.addEventListener('keydown', function(e) {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const form = target.closest('form');
+        if (!form || form.dataset.submitting !== 'true') return;
+        if (e.key === 'Enter' || target.type === 'submit' || target.tagName === 'BUTTON') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return false;
+        }
+    }, true);
 }
 
 function showDbOutageBanner(message, options) {
@@ -60,10 +301,18 @@ function showDbOutageBanner(message, options) {
                 const d = await r.json();
                 if (r.ok && d.found) {
                     hideDbOutageBanner();
-                    if (typeof showToast === 'function') {
-                        showToast('La operación SÍ se guardó en Supabase. No hace falta reintentar (se evitó duplicar).', 'success');
+                    if (opts.formEl) {
+                        delete opts.formEl.dataset.opIdemKey;
+                        delete opts.formEl.dataset.opUnconfirmed;
+                    }
+                    if (opts.actionId && window._actionIdemKeys) {
+                        delete window._actionIdemKeys[opts.actionId];
                     }
                     if (opts.fingerprint) delete window._pendingIdempotencyKeys[opts.fingerprint];
+                    if (typeof showToast === 'function') {
+                        const entId = d.operation && d.operation.entidad_id ? ` (${d.operation.entidad_id})` : '';
+                        showToast(`La operación SÍ se guardó en Supabase${entId}. No hace falta reintentar (se evitó duplicar).`, 'success');
+                    }
                 } else if (r.ok && !d.found) {
                     hideDbOutageBanner();
                     if (typeof showToast === 'function') {
@@ -152,7 +401,21 @@ async function downloadCurrentModuleExcel() {
 }
 window.downloadCurrentModuleExcel = downloadCurrentModuleExcel;
 
-// Interceptor global para redirección 401, aviso de corte de Supabase (503) e idempotencia en escrituras
+function _serializeBodyFingerprint(body) {
+    if (typeof body === 'string') return body;
+    if (body instanceof FormData) {
+        const parts = [];
+        try {
+            for (const [k, v] of body.entries()) {
+                parts.push(`${k}=${(v instanceof File) ? `${v.name}:${v.size}` : String(v)}`);
+            }
+        } catch (_) {}
+        return parts.join('&');
+    }
+    return '';
+}
+
+// Interceptor global para redirección 401, aviso de corte de Supabase (503), bloqueo automático de formularios e idempotencia en escrituras
 if (!window._fetchInterceptorInstalled) {
     window._fetchInterceptorInstalled = true;
     const originalFetch = window.fetch;
@@ -166,22 +429,75 @@ if (!window._fetchInterceptorInstalled) {
 
         let fingerprint = null;
         let idemKey = null;
+        let activeGuard = null;
+        let autoCreatedGuard = null;
 
         if (isMutatingApi) {
             const headers = new Headers(init.headers || {});
-            if (!headers.has('X-Idempotency-Key')) {
-                const bodyKey = (typeof init.body === 'string') ? init.body : '';
-                fingerprint = `${method}:${url}:${bodyKey}`;
-                idemKey = window._pendingIdempotencyKeys[fingerprint];
-                if (!idemKey) {
-                    idemKey = _generateIdempotencyKey();
-                    window._pendingIdempotencyKeys[fingerprint] = idemKey;
-                }
-                headers.set('X-Idempotency-Key', idemKey);
-                init.headers = headers;
-                args[1] = init;
-            } else {
+            if (headers.has('X-Idempotency-Key')) {
                 idemKey = headers.get('X-Idempotency-Key');
+                activeGuard = window._guardsByKey[idemKey] || null;
+            } else {
+                // Si la escritura proviene de un <form> recién enviado sin guard explícito, bloquearlo automáticamente
+                const recent = window._lastSubmittedForm;
+                if (recent && recent.form && (Date.now() - recent.ts) < 500 && recent.form.dataset.submitting !== 'true') {
+                    autoCreatedGuard = beginFormSubmitGuard(recent.form);
+                    if (autoCreatedGuard) {
+                        activeGuard = autoCreatedGuard;
+                        idemKey = autoCreatedGuard.idempotencyKey;
+                        headers.set('X-Idempotency-Key', idemKey);
+                        init.headers = headers;
+                        args[1] = init;
+                    }
+                }
+                if (!idemKey) {
+                    const bodyKey = _serializeBodyFingerprint(init.body);
+                    fingerprint = `${method}:${url}:${bodyKey}`;
+                    idemKey = window._pendingIdempotencyKeys[fingerprint];
+                    if (!idemKey) {
+                        idemKey = _generateIdempotencyKey();
+                        window._pendingIdempotencyKeys[fingerprint] = idemKey;
+                    }
+                    headers.set('X-Idempotency-Key', idemKey);
+                    init.headers = headers;
+                    args[1] = init;
+                }
+            }
+
+            // Si estamos reintentando una operación previa cuyo resultado quedó sin confirmar por corte de conexión,
+            // consultar primero /api/operaciones/estado/<key> para recuperar el resultado original sin duplicar.
+            const isRetryUnconfirmed = (activeGuard && activeGuard.isUnconfirmed)
+                || (window._lastUnconfirmedOp && window._lastUnconfirmedOp.idempotencyKey === idemKey);
+            if (isRetryUnconfirmed && idemKey) {
+                try {
+                    const stResp = await originalFetch(`/api/operaciones/estado/${encodeURIComponent(idemKey)}`, {
+                        method: 'GET',
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    if (stResp.ok) {
+                        const stData = await stResp.json();
+                        if (stData && stData.found) {
+                            const recovered = (stData.response && typeof stData.response === 'object')
+                                ? Object.assign({}, stData.response, { idempotent_replay: true, recovered_from_status: true })
+                                : { status: 'success', id: stData.operation ? stData.operation.entidad_id : null, idempotent_replay: true, recovered_from_status: true };
+                            if (activeGuard) markGuardOutcome(activeGuard, 'success');
+                            if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
+                                delete window._pendingIdempotencyKeys[fingerprint];
+                            }
+                            if (window._lastUnconfirmedOp && window._lastUnconfirmedOp.idempotencyKey === idemKey) {
+                                window._lastUnconfirmedOp = null;
+                            }
+                            hideDbOutageBanner();
+                            if (autoCreatedGuard) endFormSubmitGuard(autoCreatedGuard, 'success');
+                            return new Response(JSON.stringify(recovered), {
+                                status: 200,
+                                headers: { 'Content-Type': 'application/json' }
+                            });
+                        }
+                    }
+                } catch (_) {
+                    // Si la consulta de estado falla por red, continuamos al POST (o fallará igual manteniendo la clave)
+                }
             }
         }
 
@@ -191,52 +507,113 @@ if (!window._fetchInterceptorInstalled) {
                 window.location.href = '/login?expired=1';
             }
 
-            if (isApiCall && response.status === 503) {
+            if (isApiCall && (response.status === 502 || response.status === 503 || response.status === 504)) {
+                let errMsg = 'Sin conexión con la base de datos (Supabase). No se guardaron datos locales.';
+                let isUnconfirmed = isMutatingApi && (response.status === 502 || response.status === 504);
+                let finalKey = idemKey;
                 try {
                     const cloned = response.clone();
                     const errData = await cloned.json();
-                    const isUnconfirmed = errData.error_code === 'WRITE_UNCONFIRMED' || !!errData.unconfirmed;
-                    if (isUnconfirmed) {
+                    if (errData && errData.message) errMsg = errData.message;
+                    if (errData && (errData.error_code === 'WRITE_UNCONFIRMED' || errData.unconfirmed)) {
+                        isUnconfirmed = true;
+                    }
+                    if (errData && errData.idempotency_key) finalKey = errData.idempotency_key;
+                } catch (_) {}
+
+                if (isMutatingApi) {
+                    if (activeGuard) markGuardOutcome(activeGuard, isUnconfirmed ? 'unconfirmed' : 'rejected');
+                    if (isUnconfirmed && finalKey) {
                         window._lastUnconfirmedOp = {
-                            idempotencyKey: errData.idempotency_key || idemKey,
+                            idempotencyKey: finalKey,
                             fingerprint: fingerprint,
                             url: url
                         };
-                    } else if (fingerprint && !isUnconfirmed) {
-                        // Falló antes de escribir: conservar key igual es seguro (o limpiar)
                     }
-                    showDbOutageBanner(errData.message, {
-                        unconfirmed: isUnconfirmed,
-                        idempotencyKey: errData.idempotency_key || idemKey,
-                        fingerprint: fingerprint
-                    });
-                } catch (_) {
-                    showDbOutageBanner('Sin conexión con la base de datos (Supabase). No se guardaron datos locales.');
+                }
+                showDbOutageBanner(errMsg, {
+                    unconfirmed: isUnconfirmed,
+                    idempotencyKey: finalKey,
+                    fingerprint: fingerprint,
+                    formEl: activeGuard ? activeGuard.formEl : null,
+                    actionId: activeGuard ? activeGuard.actionId : null
+                });
+            } else if (isMutatingApi && response.ok) {
+                let isAppError = false;
+                try {
+                    const cloned = response.clone();
+                    const bodyJson = await cloned.json();
+                    if (bodyJson && bodyJson.status === 'error') {
+                        isAppError = true;
+                    }
+                } catch (_) {}
+
+                if (isAppError) {
+                    if (activeGuard) markGuardOutcome(activeGuard, 'rejected');
+                } else {
+                    if (activeGuard) markGuardOutcome(activeGuard, 'success');
+                    if (window._lastUnconfirmedOp && window._lastUnconfirmedOp.idempotencyKey === idemKey) {
+                        window._lastUnconfirmedOp = null;
+                    }
+                    hideDbOutageBanner();
+                }
+                if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
+                    delete window._pendingIdempotencyKeys[fingerprint];
                 }
             } else if (isApiCall && response.ok) {
+                hideDbOutageBanner();
+            } else if (isMutatingApi && response.status >= 400 && response.status < 500) {
+                // Rechazo definitivo (4xx validación/negocio): limpiar clave para permitir reenvío corregido
+                if (activeGuard) markGuardOutcome(activeGuard, 'rejected');
                 if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
                     delete window._pendingIdempotencyKeys[fingerprint];
                 }
-                hideDbOutageBanner();
-            } else if (isMutatingApi && response.status >= 400 && response.status < 500) {
-                // Validation error (400/403/404): clear pending key so edited retry gets a fresh key
-                if (fingerprint && window._pendingIdempotencyKeys[fingerprint]) {
-                    delete window._pendingIdempotencyKeys[fingerprint];
+            } else if (isMutatingApi && response.status >= 500) {
+                if (activeGuard) markGuardOutcome(activeGuard, 'unconfirmed');
+                if (idemKey) {
+                    window._lastUnconfirmedOp = { idempotencyKey: idemKey, fingerprint: fingerprint, url: url };
+                    showDbOutageBanner(
+                        'El servidor devolvió un error sin confirmar el guardado. Verificá el estado antes de reintentar.',
+                        {
+                            unconfirmed: true,
+                            idempotencyKey: idemKey,
+                            fingerprint: fingerprint,
+                            formEl: activeGuard ? activeGuard.formEl : null,
+                            actionId: activeGuard ? activeGuard.actionId : null
+                        }
+                    );
                 }
             }
 
             return response;
         } catch (err) {
             if (isMutatingApi && idemKey) {
+                if (activeGuard) markGuardOutcome(activeGuard, 'unconfirmed');
                 window._lastUnconfirmedOp = { idempotencyKey: idemKey, fingerprint: fingerprint, url: url };
                 showDbOutageBanner(
                     'Se perdió la conexión durante el guardado. Verificá el estado antes de reintentar para evitar duplicados.',
-                    { unconfirmed: true, idempotencyKey: idemKey, fingerprint: fingerprint }
+                    {
+                        unconfirmed: true,
+                        idempotencyKey: idemKey,
+                        fingerprint: fingerprint,
+                        formEl: activeGuard ? activeGuard.formEl : null,
+                        actionId: activeGuard ? activeGuard.actionId : null
+                    }
                 );
             } else if (isApiCall) {
                 showDbOutageBanner('No se pudo conectar con el servidor o la base de datos. No se guardaron datos locales.');
             }
             throw err;
+        } finally {
+            if (autoCreatedGuard) {
+                // Esperar un microtick para que el handler termine de cerrar el modal antes de re-habilitar si tuvo éxito
+                const outcome = autoCreatedGuard.outcome || 'rejected';
+                if (outcome === 'success') {
+                    setTimeout(() => endFormSubmitGuard(autoCreatedGuard, 'success'), 350);
+                } else {
+                    endFormSubmitGuard(autoCreatedGuard, outcome);
+                }
+            }
         }
     };
 }
@@ -604,6 +981,12 @@ function openModal(modalId) {
     }
 
     el.classList.remove('hidden');
+
+    // Al abrir un modal nuevo, limpiar cualquier clave de idempotencia o bloqueo residual de una operación anterior
+    el.querySelectorAll('form').forEach(f => resetFormOperationState(f));
+    if (modalId === 'modal-cobranza-multiple' && window._actionIdemKeys) {
+        delete window._actionIdemKeys['cobranza-multiple'];
+    }
 
     if (modalId === 'modal-egreso') {
         if (typeof loadCustomEgresoCategorias === 'function') loadCustomEgresoCategorias();

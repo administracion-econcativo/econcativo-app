@@ -527,24 +527,29 @@ async function finalizarViaje(vid) {
     );
     if (!confirmed) return;
 
-    try {
-        const res = await fetch('/api/viajes/finalizar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: vid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadViajesData();
-            await loadFacturacionData();
-            await loadDashboardData();
-            showToast(`¡Operación ${vid} Finalizada! Se transfirió a la pestaña 'Facturación' (${json.ingreso_id}).`);
-        } else {
-            showToast("Error: " + (json.message || 'Error desconocido'), "error");
+    return await runGuardedAction(`finalizar-viaje-${vid}`, null, async (guard) => {
+        try {
+            const res = await fetch('/api/viajes/finalizar', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: vid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadViajesData();
+                await loadFacturacionData();
+                await loadDashboardData();
+                showToast(`¡Operación ${vid} Finalizada! Se transfirió a la pestaña 'Facturación' (${json.ingreso_id}).`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al finalizar la operación.", "error");
         }
-    } catch (err) {
-        showToast("Error al finalizar la operación.", "error");
-    }
+    });
 }
 
 function marcarViajeFinalizado(vid) {

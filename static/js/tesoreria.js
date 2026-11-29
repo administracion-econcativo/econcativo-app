@@ -433,6 +433,7 @@ async function submitGastosBancarios(e) {
 
 async function submitTransferenciaTesoreria(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const orig = document.getElementById('trf-origen').value;
     const dest = document.getElementById('trf-destino').value;
     if (orig === dest) {
@@ -449,18 +450,23 @@ async function submitTransferenciaTesoreria(e) {
         observaciones: document.getElementById('trf-observaciones').value
     };
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     try {
         const res = await fetch('/api/tesoreria/transferencia', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-transferencia-tesoreria');
             await loadTesoreriaData();
             showToast(`Transferencia de $${payload.monto} entre ${orig} y ${dest} registrada.`);
         } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             const alertEl = document.getElementById('alert-trf-fondos');
             if (alertEl) {
                 alertEl.classList.remove('hidden');
@@ -480,8 +486,11 @@ async function submitTransferenciaTesoreria(e) {
             showToast("Error: " + (json.message || ''), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         console.error("Error al registrar transferencia:", err);
         showToast("Error de conexión al guardar transferencia.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 

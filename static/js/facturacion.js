@@ -531,6 +531,7 @@ function toggleFacturaDirectaCobroSection() {
 
 async function submitNuevaFacturaDirecta(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
 
     const cliente = (document.getElementById('fd-cliente')?.value || '').trim();
     const tipo = (document.getElementById('fd-tipo')?.value || 'Factura A').trim();
@@ -610,15 +611,19 @@ async function submitNuevaFacturaDirecta(e) {
         impacta_tesoreria: impactaTesoreria
     };
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     showLoading("Guardando Factura", "Registrando comprobante y sincronizando datos...");
     try {
         const res = await fetch('/api/ingresos/factura/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-factura-directa');
             if (typeof loadFacturacionData === 'function') await loadFacturacionData();
             if (typeof loadIngresosData === 'function') await loadIngresosData();
@@ -626,12 +631,15 @@ async function submitNuevaFacturaDirecta(e) {
             if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
             showToast(json.message || `Factura ${nro} registrada exitosamente.`);
         } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             showToast("Error al guardar factura: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error de conexión al guardar la factura.", "error");
     } finally {
         hideLoading();
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 
@@ -1216,72 +1224,68 @@ async function submitCobranzaMultiple() {
     };
 
     const submitBtn = document.getElementById('cm-btn-submit');
-    if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i> Procesando...';
-    }
+    return await runGuardedAction('cobranza-multiple', submitBtn, async (guard) => {
+        if (typeof showLoading === 'function') {
+            showLoading("Registrando Cobranza Múltiple", "Imputando pagos en facturas y generando recibo oficial...");
+        }
 
-    if (typeof showLoading === 'function') {
-        showLoading("Registrando Cobranza Múltiple", "Imputando pagos en facturas y generando recibo oficial...");
-    }
+        try {
+            const res = await fetch('/api/facturacion/cobranza_multiple', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(payload)
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                closeModal('modal-cobranza-multiple');
 
-    try {
-        const res = await fetch('/api/facturacion/cobranza_multiple', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            closeModal('modal-cobranza-multiple');
+                // Refresh relevant grids
+                if (typeof loadFacturacionData === 'function') await loadFacturacionData();
+                if (typeof loadIngresosData === 'function') await loadIngresosData();
+                if (typeof loadChequesData === 'function') await loadChequesData();
+                if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
+                if (typeof loadDashboardData === 'function') await loadDashboardData();
 
-            // Refresh relevant grids
-            if (typeof loadFacturacionData === 'function') await loadFacturacionData();
-            if (typeof loadIngresosData === 'function') await loadIngresosData();
-            if (typeof loadChequesData === 'function') await loadChequesData();
-            if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
-            if (typeof loadDashboardData === 'function') await loadDashboardData();
+                const recId = json.recibo_id || 'REC-XXXX';
+                const totCobradoStr = typeof formatARS === 'function' ? formatARS(json.total_cobrado) : '$' + json.total_cobrado;
 
-            const recId = json.recibo_id || 'REC-XXXX';
-            const totCobradoStr = typeof formatARS === 'function' ? formatARS(json.total_cobrado) : '$' + json.total_cobrado;
+                // Prompt user with success notification & PDF download
+                let successMsg = `Se cancelaron exitosamente <b>${json.facturas_count} factura(s)</b> de <b>${json.cliente}</b> por un total de <b>${totCobradoStr}</b>.<br/><br/>Recibo Oficial: <strong class="text-emerald-700">${recId}</strong>`;
+                if (json.excedente_saldo_favor && json.excedente_saldo_favor > 0.05) {
+                    const excStr = typeof formatARS === 'function' ? formatARS(json.excedente_saldo_favor) : '$' + json.excedente_saldo_favor.toFixed(2);
+                    successMsg += `<br/><br/><div class="p-2.5 bg-emerald-50 rounded-xl border border-emerald-300 text-emerald-950 font-bold text-xs"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Se acreditó un Saldo a Favor de <b>${excStr}</b> en la Cuenta Corriente del cliente.</div>`;
+                }
 
-            // Prompt user with success notification & PDF download
-            let successMsg = `Se cancelaron exitosamente <b>${json.facturas_count} factura(s)</b> de <b>${json.cliente}</b> por un total de <b>${totCobradoStr}</b>.<br/><br/>Recibo Oficial: <strong class="text-emerald-700">${recId}</strong>`;
-            if (json.excedente_saldo_favor && json.excedente_saldo_favor > 0.05) {
-                const excStr = typeof formatARS === 'function' ? formatARS(json.excedente_saldo_favor) : '$' + json.excedente_saldo_favor.toFixed(2);
-                successMsg += `<br/><br/><div class="p-2.5 bg-emerald-50 rounded-xl border border-emerald-300 text-emerald-950 font-bold text-xs"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i> Se acreditó un Saldo a Favor de <b>${excStr}</b> en la Cuenta Corriente del cliente.</div>`;
-            }
-
-            if (window.Swal) {
-                Swal.fire({
-                    title: '¡Cobranza Múltiple Registrada!',
-                    html: successMsg,
-                    icon: 'success',
-                    showCancelButton: true,
-                    confirmButtonColor: '#002B5C',
-                    cancelButtonColor: '#64748B',
-                    confirmButtonText: '<i class="fa-solid fa-file-pdf mr-1 text-rose-400"></i> Descargar Recibo PDF',
-                    cancelButtonText: 'Cerrar'
-                }).then((result) => {
-                    if (result.isConfirmed) {
-                        window.open(`/api/ingresos/${recId}/recibo_pdf`, '_blank');
-                    }
-                });
+                if (window.Swal) {
+                    Swal.fire({
+                        title: '¡Cobranza Múltiple Registrada!',
+                        html: successMsg,
+                        icon: 'success',
+                        showCancelButton: true,
+                        confirmButtonColor: '#002B5C',
+                        cancelButtonColor: '#64748B',
+                        confirmButtonText: '<i class="fa-solid fa-file-pdf mr-1 text-rose-400"></i> Descargar Recibo PDF',
+                        cancelButtonText: 'Cerrar'
+                    }).then((result) => {
+                        if (result.isConfirmed) {
+                            window.open(`/api/ingresos/${recId}/recibo_pdf`, '_blank');
+                        }
+                    });
+                } else {
+                    showToast(`¡Cobranza registrada exitosamente (${recId})!`);
+                    window.open(`/api/ingresos/${recId}/recibo_pdf`, '_blank');
+                }
             } else {
-                showToast(`¡Cobranza registrada exitosamente (${recId})!`);
-                window.open(`/api/ingresos/${recId}/recibo_pdf`, '_blank');
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al procesar cobranza múltiple: " + (json.message || 'Error desconocido'), "error");
             }
-        } else {
-            showToast("Error al procesar cobranza múltiple: " + (json.message || 'Error desconocido'), "error");
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            console.error(err);
+            showToast("Error de conexión al procesar la cobranza múltiple.", "error");
+        } finally {
+            if (typeof hideLoading === 'function') hideLoading();
         }
-    } catch (err) {
-        console.error(err);
-        showToast("Error de conexión al procesar la cobranza múltiple.", "error");
-    } finally {
-        if (typeof hideLoading === 'function') hideLoading();
-        if (submitBtn) {
-            submitBtn.disabled = false;
-            submitBtn.innerHTML = '<i class="fa-solid fa-check text-amber"></i> Registrar Cobranza Múltiple';
-        }
-    }
+    }, { label: 'Guardando…' });
 }

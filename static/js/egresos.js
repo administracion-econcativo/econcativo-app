@@ -781,6 +781,7 @@ function openNuevoEgresoModal() {
 
 async function submitEgreso(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const cuentaTesoreria = document.getElementById('e-cuenta-tesoreria')?.value || '';
     const chequeId = document.getElementById('e-cheque-id')?.value || '';
 
@@ -837,21 +838,18 @@ async function submitEgreso(e) {
     };
 
     const btnSubmit = document.getElementById('btn-submit-egreso');
-    const origBtnContent = btnSubmit ? btnSubmit.innerHTML : '<i class="fa-solid fa-floppy-disk"></i> Guardar Egreso';
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { button: btnSubmit, label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
 
     try {
-        if (btnSubmit) {
-            btnSubmit.disabled = true;
-            btnSubmit.innerHTML = `<i class="fa-solid fa-spinner animate-spin mr-1"></i> Guardando...`;
-        }
-
         const res = await fetch('/api/egresos/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-egreso');
             cachedTreasuryAccounts = [];
 
@@ -891,15 +889,14 @@ async function submitEgreso(e) {
                     </div>
                 `;
             }
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             showToast("Error: " + (json.message || ''), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error al guardar egreso.", "error");
     } finally {
-        if (btnSubmit) {
-            btnSubmit.disabled = false;
-            btnSubmit.innerHTML = origBtnContent;
-        }
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 

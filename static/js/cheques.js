@@ -973,24 +973,29 @@ async function marcarChequePropioDebitado(cid) {
     );
     if (!confirmed) return;
 
-    try {
-        const res = await fetch('/api/cheques/marcar_debitado', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cheque_id: cid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            await loadTesoreriaData();
-            await loadDashboardData();
-            showToast(`Cheque ${cid} marcado como debitado. Se actualizó el saldo en Tesorería.`);
-        } else {
-            showToast("Error al marcar como debitado: " + (json.message || 'Error desconocido'), "error");
+    return await runGuardedAction(`debitar-cheque-${cid}`, null, async (guard) => {
+        try {
+            const res = await fetch('/api/cheques/marcar_debitado', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ cheque_id: cid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                await loadTesoreriaData();
+                await loadDashboardData();
+                showToast(`Cheque ${cid} marcado como debitado. Se actualizó el saldo en Tesorería.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al marcar como debitado: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            console.error("Error al debitar cheque propio:", err);
+            showToast("Error de conexión al procesar el débito.", "error");
         }
-    } catch (err) {
-        console.error("Error al debitar cheque propio:", err);
-        showToast("Error de conexión al procesar el débito.", "error");
-    }
+    });
 }
 

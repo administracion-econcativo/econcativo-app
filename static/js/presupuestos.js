@@ -233,22 +233,27 @@ function resetPresupuestosFilters() {
 }
 
 async function rechazarPresupuesto(pid) {
-    try {
-        const res = await fetch('/api/presupuestos/rechazar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: pid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadPresupuestosData();
-            showToast(`Presupuesto ${pid} marcado como RECHAZADO.`);
-        } else {
-            showToast("Error: " + json.message, "error");
+    return await runGuardedAction(`rechazar-presupuesto-${pid}`, null, async (guard) => {
+        try {
+            const res = await fetch('/api/presupuestos/rechazar', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: pid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadPresupuestosData();
+                showToast(`Presupuesto ${pid} marcado como RECHAZADO.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al rechazar presupuesto.", "error");
         }
-    } catch (err) {
-        showToast("Error al rechazar presupuesto.", "error");
-    }
+    });
 }
 
 function openNuevoPresupuestoModal() {
@@ -323,35 +328,28 @@ function editPresupuesto(pid) {
 }
 
 async function aprobarPresupuesto(pid, btnElement) {
-    if (btnElement) {
-        btnElement.disabled = true;
-        btnElement.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Aprobando...`;
-    }
-    try {
-        const res = await fetch('/api/presupuestos/aprobar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: pid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadPresupuestosData();
-            await loadViajesData();
-            showToast(`¡Presupuesto ${pid} Aprobado! Se generó la Operación ${json.viaje_id}.`);
-        } else {
-            showToast("Error: " + json.message, "error");
-            if (btnElement) {
-                btnElement.disabled = false;
-                btnElement.innerHTML = `<i class="fa-solid fa-check"></i> Aprobar`;
+    return await runGuardedAction(`aprobar-presupuesto-${pid}`, btnElement, async (guard) => {
+        try {
+            const res = await fetch('/api/presupuestos/aprobar', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: pid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadPresupuestosData();
+                await loadViajesData();
+                showToast(`¡Presupuesto ${pid} Aprobado! Se generó la Operación ${json.viaje_id}.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
             }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al aprobar presupuesto.", "error");
         }
-    } catch (err) {
-        showToast("Error al aprobar presupuesto.", "error");
-        if (btnElement) {
-            btnElement.disabled = false;
-            btnElement.innerHTML = `<i class="fa-solid fa-check"></i> Aprobar`;
-        }
-    }
+    }, { label: 'Guardando…' });
 }
 
 async function deletePresupuesto(pid) {

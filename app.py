@@ -1,10 +1,11 @@
 import os
 import re
+import threading
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 load_dotenv()
 
-from flask import Flask, render_template, jsonify, request, send_file, make_response, redirect, url_for, session
+from flask import Flask, render_template, jsonify, request, send_file, make_response, redirect, url_for, session, g
 from data_manager import DataManager
 from email_manager import EmailManager
 from pdf_generator import generate_presupuesto_pdf, generate_resumen_cuenta_corriente_pdf
@@ -31,9 +32,43 @@ email_mgr = EmailManager(db)
 
 PUBLIC_PATHS = ['/login', '/api/login', '/favicon.ico', '/health', '/api/health', '/api/db/status']
 
+# Reference-counted per-key in-process locks to serialize simultaneous requests with the same X-Idempotency-Key
+# (complementing PostgreSQL pg_advisory_xact_lock across workers and protecting pre-TX validations)
+_IDEM_LOCKS_GUARD = threading.Lock()
+_IDEM_LOCKS = {}
+
+def _acquire_idem_lock(key):
+    if not key:
+        return None
+    with _IDEM_LOCKS_GUARD:
+        entry = _IDEM_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _IDEM_LOCKS[key] = entry
+        entry[1] += 1
+        lock_obj = entry[0]
+    lock_obj.acquire()
+    return key
+
+def _release_idem_lock(key):
+    if not key:
+        return
+    with _IDEM_LOCKS_GUARD:
+        entry = _IDEM_LOCKS.get(key)
+        if not entry:
+            return
+        lock_obj = entry[0]
+        try:
+            lock_obj.release()
+        except RuntimeError:
+            pass
+        entry[1] -= 1
+        if entry[1] <= 0:
+            _IDEM_LOCKS.pop(key, None)
+
 @app.before_request
 def check_authentication():
-    # Capturar clave de idempotencia (header o body) para escrituras seguras ante cortes de conexión
+    # Capturar clave de idempotencia (header o body) para escrituras seguras ante cortes de conexión y reenvíos
     idem_key = request.headers.get('X-Idempotency-Key')
     if not idem_key and request.is_json:
         try:
@@ -44,6 +79,7 @@ def check_authentication():
             raise
         except Exception:
             idem_key = None
+    idem_key = str(idem_key).strip()[:120] if idem_key else None
     db.set_request_idempotency_key(idem_key)
 
     path = request.path
@@ -57,8 +93,29 @@ def check_authentication():
     
     session.modified = True
 
+    # Serializar solicitudes simultáneas con la misma X-Idempotency-Key y devolver replay si ya se confirmó
+    if idem_key and request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and path.startswith('/api/'):
+        g._held_idem_lock_key = _acquire_idem_lock(idem_key)
+        existing_op = db._db().get_idempotency_status(idem_key)
+        if existing_op and existing_op.get('found') and existing_op.get('status') == 'completed':
+            resp_data = existing_op.get('response')
+            if isinstance(resp_data, dict):
+                replay = dict(resp_data)
+                replay['idempotent_replay'] = True
+            else:
+                replay = {
+                    "status": "success",
+                    "id": existing_op.get('entidad_id'),
+                    "idempotent_replay": True
+                }
+            return jsonify(replay), 200
+
 @app.teardown_request
 def clear_request_idempotency(exception=None):
+    held_key = getattr(g, '_held_idem_lock_key', None)
+    if held_key:
+        g._held_idem_lock_key = None
+        _release_idem_lock(held_key)
     db.set_request_idempotency_key(None)
 
 @app.errorhandler(DatabaseUnavailableError)
@@ -166,11 +223,13 @@ def api_db_status():
 def api_operacion_estado(idem_key):
     """Permite verificar si una escritura interrumpida llegó a confirmarse en Supabase."""
     status_info = db._db().get_idempotency_status(idem_key)
+    is_found = bool(status_info and status_info.get("found"))
     return jsonify({
         "status": "success",
         "idempotency_key": idem_key,
-        "found": bool(status_info),
-        "operation": status_info
+        "found": is_found,
+        "operation": status_info if is_found else None,
+        "response": status_info.get("response") if is_found else None
     })
 
 
