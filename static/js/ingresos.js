@@ -63,10 +63,40 @@ async function loadIngresosData() {
     }
 }
 
+function getEffectiveCobradoForPeriod(r, fDesde = '', fHasta = '') {
+    const det = r && Array.isArray(r['Cobros efectivos detalle']) ? r['Cobros efectivos detalle'] : null;
+    if (det !== null && (fDesde || fHasta)) {
+        let sumEv = 0;
+        det.forEach(ev => {
+            const evDate = str(ev && ev.fecha).split('T')[0].split(' ')[0];
+            const evAmt = Number(ev && ev.monto);
+            if (isNaN(evAmt) || evAmt <= 0) return;
+            if (evDate) {
+                if (fDesde && evDate < fDesde) return;
+                if (fHasta && evDate > fHasta) return;
+                sumEv += evAmt;
+            }
+        });
+        return sumEv;
+    }
+    const hasEff = r && Object.prototype.hasOwnProperty.call(r, 'Cobrado efectivo')
+        && r['Cobrado efectivo'] !== undefined
+        && r['Cobrado efectivo'] !== null
+        && r['Cobrado efectivo'] !== '';
+    if (hasEff) {
+        const effNum = Number(r['Cobrado efectivo']);
+        if (!isNaN(effNum)) return effNum;
+    }
+    const total = parseFloat(getRowProp(r, ['Total']) || 0);
+    return parseFloat(getRowProp(r, ['Importe cobrado']) || total);
+}
+
 function renderIngresosTable(rows) {
     const tbody = document.getElementById('tbody-ingresos');
     const counter = document.getElementById('counter-ingresos');
     const sumTotalEl = document.getElementById('ingresos-sum-total');
+    const fDesde = document.getElementById('filter-i-desde')?.value || '';
+    const fHasta = document.getElementById('filter-i-hasta')?.value || '';
 
     if (counter) counter.innerText = `${rows.length} registros`;
 
@@ -74,20 +104,7 @@ function renderIngresosTable(rows) {
     rows.forEach(r => {
         const st = str(getRowProp(r, ['Estado cobro'])).trim().toUpperCase();
         if (st === 'COBRADO' || st.includes('PARCIAL')) {
-            const hasEff = r && Object.prototype.hasOwnProperty.call(r, 'Cobrado efectivo')
-                && r['Cobrado efectivo'] !== undefined
-                && r['Cobrado efectivo'] !== null
-                && r['Cobrado efectivo'] !== '';
-            if (hasEff) {
-                const effNum = Number(r['Cobrado efectivo']);
-                if (!isNaN(effNum)) {
-                    totalIngresado += effNum;
-                    return;
-                }
-            }
-            const total = parseFloat(getRowProp(r, ['Total']) || 0);
-            const cobradoAmt = parseFloat(getRowProp(r, ['Importe cobrado']) || total);
-            totalIngresado += cobradoAmt;
+            totalIngresado += getEffectiveCobradoForPeriod(r, fDesde, fHasta);
         }
     });
     totalIngresado = Math.round(totalIngresado * 100) / 100;
@@ -281,13 +298,25 @@ function applyIngresosFilter() {
         }
 
         if (fDesde || fHasta) {
-            const rawDate = getRowProp(r, ['Fecha cobro', 'Fecha emisión', 'Fecha']) || '';
-            const dateStr = str(rawDate).split('T')[0].split(' ')[0];
-            if (dateStr) {
-                if (fDesde && dateStr < fDesde) return false;
-                if (fHasta && dateStr > fHasta) return false;
+            const det = r && Array.isArray(r['Cobros efectivos detalle']) ? r['Cobros efectivos detalle'] : null;
+            if (det && det.length > 0) {
+                const anyEventInPeriod = det.some(ev => {
+                    const evDate = str(ev && ev.fecha).split('T')[0].split(' ')[0];
+                    if (!evDate) return false;
+                    if (fDesde && evDate < fDesde) return false;
+                    if (fHasta && evDate > fHasta) return false;
+                    return true;
+                });
+                if (!anyEventInPeriod) return false;
             } else {
-                return false;
+                const rawDate = getRowProp(r, ['Fecha cobro', 'Fecha emisión', 'Fecha']) || '';
+                const dateStr = str(rawDate).split('T')[0].split(' ')[0];
+                if (dateStr) {
+                    if (fDesde && dateStr < fDesde) return false;
+                    if (fHasta && dateStr > fHasta) return false;
+                } else {
+                    return false;
+                }
             }
         }
 

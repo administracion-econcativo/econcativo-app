@@ -1654,15 +1654,43 @@ class DataManager:
         entrega_cc_ids = self._get_entrega_cc_ids(rows_list)
         viaje_adelantos_map = self._get_viaje_adelantos_map(rows_list)
         ingreso_to_viaje = self._build_ingreso_to_viaje_map(viajes_rows)
-        parse_identity = lambda s: s
+
+        def _parse_iso_date(val):
+            if not val or val == '-':
+                return ''
+            if isinstance(val, datetime):
+                return val.strftime('%Y-%m-%d')
+            s = str(val).strip().split('T')[0].split(' ')[0]
+            try:
+                if '-' in s:
+                    p = s.split('-')
+                    if len(p) == 3:
+                        if len(p[0]) == 4:
+                            return f"{int(p[0]):04d}-{int(p[1]):02d}-{int(p[2]):02d}"
+                        if len(p[2]) == 4:
+                            return f"{int(p[2]):04d}-{int(p[1]):02d}-{int(p[0]):02d}"
+                elif '/' in s:
+                    p = s.split('/')
+                    if len(p) == 3:
+                        if len(p[0]) == 4:
+                            return f"{int(p[0]):04d}-{int(p[1]):02d}-{int(p[2]):02d}"
+                        if len(p[2]) == 4:
+                            return f"{int(p[2]):04d}-{int(p[1]):02d}-{int(p[0]):02d}"
+            except Exception:
+                pass
+            return ''
 
         total_efectivo = 0.0
         for r in rows_list:
             events = self._extract_effective_cobro_events(
-                r, entrega_cc_ids, viaje_adelantos_map, ingreso_to_viaje, parse_identity
+                r, entrega_cc_ids, viaje_adelantos_map, ingreso_to_viaje, _parse_iso_date
             )
             eff = round(sum(amt for _, amt in events), 2)
             r['Cobrado efectivo'] = eff
+            r['Cobros efectivos detalle'] = [
+                {'fecha': str(ev_dt or ''), 'monto': round(float(amt), 2)}
+                for ev_dt, amt in events
+            ]
             st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').strip().upper()
             if st == 'COBRADO' or 'PARCIAL' in st:
                 total_efectivo += eff
