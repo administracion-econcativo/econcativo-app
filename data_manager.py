@@ -1000,7 +1000,12 @@ class DataManager:
         raw_iva_pct = idata.get('iva_pct')
         has_explicit_iva_pct = raw_iva_pct is not None and str(raw_iva_pct).strip() != ''
         pct_val = float(raw_iva_pct) if has_explicit_iva_pct else 21.0
-        if has_explicit_iva_pct and pct_val == 0.0:
+        explicit_zero_iva = (
+            bool(idata.get('sin_iva_explicito'))
+            if 'sin_iva_explicito' in idata
+            else (has_explicit_iva_pct and pct_val == 0.0)
+        )
+        if explicit_zero_iva and pct_val == 0.0:
             iva_amt = 0.0
             total_val = round(neto_val, 2)
         elif idata.get('total') and float(idata['total']) > 0:
@@ -1149,9 +1154,7 @@ class DataManager:
             est_cobro = 'Pendiente de Cobro'
 
         neto_val = float(idata['neto']) if idata.get('neto') else None
-        raw_iva_pct = idata.get('iva_pct')
-        has_explicit_iva_pct = raw_iva_pct is not None and str(raw_iva_pct).strip() != ''
-        pct_val = (float(raw_iva_pct) if has_explicit_iva_pct else 21.0) if neto_val is not None else None
+        pct_val = float(idata.get('iva_pct', 21)) if idata.get('neto') else None
         iva_amt = (neto_val * (pct_val / 100.0)) if neto_val is not None else None
         total_val = (neto_val + iva_amt) if neto_val is not None else None
 

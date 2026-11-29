@@ -549,7 +549,7 @@ async function submitNuevaFacturaDirecta(e) {
     const total_input = parseFloat(document.getElementById('fd-total')?.value) || 0.0;
     const rawIvaPct = document.getElementById('fd-iva-pct')?.value;
     const iva_pct = parseFloat(rawIvaPct) || 0.0;
-    const isExplicitZeroIva = rawIvaPct !== undefined && rawIvaPct !== null && String(rawIvaPct).trim() !== '' && parseFloat(rawIvaPct) === 0;
+    const isExplicitZeroIva = rawIvaPct !== undefined && rawIvaPct !== null && String(rawIvaPct).trim() !== '' && Number(rawIvaPct) === 0;
     const total_payload = isExplicitZeroIva
         ? Math.round(neto * 100) / 100
         : (total_input > 0 ? total_input : undefined);
@@ -608,6 +608,7 @@ async function submitNuevaFacturaDirecta(e) {
         neto: neto,
         total: total_payload,
         iva_pct: iva_pct,
+        sin_iva_explicito: isExplicitZeroIva,
         observaciones: obs,
         crear_viaje: crearViaje,
         chofer: chofer,
