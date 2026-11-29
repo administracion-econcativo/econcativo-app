@@ -1461,20 +1461,200 @@ class DataManager:
 
         return 0.0, set()
 
-    def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None, all_ingresos_rows=None):
+    def _get_viaje_adelantos_map(self, rows):
+        """
+        Maps verifiable operation IDs (VIA-... / SRV-...) to the total collected amount
+        already recorded on 'Adelanto / Seña' rows in `ingresos`.
+        Uses strictly explicit VIA-/SRV- references in observaciones (never client/date/amount matching).
+        """
+        adelantos_by_viaje = {}
+        for r in (rows or []):
+            tipo_c = str(self._get_row_prop(r, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+            if tipo_c == 'Entrega CC' or not self._is_adelanto_entry(r):
+                continue
+            obs = str(self._get_row_prop(r, ['Observaciones', 'observaciones']) or '').strip()
+            m_via = re.search(r'\b((?:VIA|SRV)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b', obs, re.IGNORECASE)
+            if not m_via:
+                continue
+            via_id = m_via.group(1).strip().upper()
+            m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'importe_cobrado']))
+            st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
+            if m_cob <= 0 and 'COBRADO' in st:
+                m_cob = self._to_float(self._get_row_prop(r, ['Total', 'total', 'Importe total']))
+            if m_cob > 0:
+                adelantos_by_viaje[via_id] = round(adelantos_by_viaje.get(via_id, 0.0) + m_cob, 2)
+        return adelantos_by_viaje
+
+    def _build_ingreso_to_viaje_map(self, viajes_rows):
+        """Maps verifiable invoice IDs (`id_ingreso_factura`) to their parent Viaje ID (`id_viaje`)."""
+        ing_to_via = {}
+        for v in (viajes_rows or []):
+            vid = str(self._get_row_prop(v, ['ID viaje', 'id_viaje', 'ID']) or '').strip().upper()
+            iid = str(self._get_row_prop(v, ['ID ingreso/factura', 'id_ingreso_factura']) or '').strip().upper()
+            if vid and iid and iid.startswith('ING-'):
+                ing_to_via[iid] = vid
+        return ing_to_via
+
+    def _extract_viaje_id_from_ingreso(self, row, ingreso_to_viaje=None):
+        """
+        Returns the verifiable VIA-... / SRV-... operation ID linked to a non-adelanto invoice row
+        via explicit 'Operación origen: <ID>' in observaciones or via `viajes.id_ingreso_factura`.
+        """
+        obs_str = str(self._get_row_prop(row, ['Observaciones', 'observaciones']) or '').strip()
+        m_orig = re.search(r'Operaci[óo]n\s+origen:\s*((?:VIA|SRV)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)', obs_str, re.IGNORECASE)
+        if m_orig:
+            return m_orig.group(1).strip().upper()
+        if ingreso_to_viaje:
+            iid = str(self._get_row_prop(row, ['ID ingreso', 'id_ingreso', 'ID']) or '').strip().upper()
+            if iid and iid in ingreso_to_viaje:
+                return ingreso_to_viaje[iid]
+        return ''
+
+    def _extract_tagged_cobro_events(self, row, parse_dt=None):
+        """
+        Extracts verifiable per-receipt cobro tags `[Cobro REC-...: Imputado $X | Fecha: YYYY-MM-DD]`
+        and `[Cobranza Múltiple REC-...: Imputado $X | Fecha: YYYY-MM-DD]` from observaciones.
+        """
+        obs_str = str(self._get_row_prop(row, ['Observaciones', 'observaciones']) or '').strip()
+        events = []
+        if not obs_str:
+            return events
+        for m_ev in re.finditer(
+            r'\[(?:Cobranza\s+M[uú]ltiple|Cobro)\s+(REC-[^:\]]+):\s*Imputado\s*\$?\s*([\d\.,]+)(?:\s*\|\s*Fecha:\s*(\d{4}-\d{2}-\d{2}))?[^\]]*\]',
+            obs_str,
+            re.IGNORECASE
+        ):
+            ev_amt = self._to_float(m_ev.group(2))
+            ev_dt = parse_dt(m_ev.group(3)) if (parse_dt and m_ev.group(3)) else (m_ev.group(3) or None)
+            if ev_amt > 0:
+                events.append((ev_dt, round(ev_amt, 2)))
+        return events
+
+    def _extract_viaje_adelanto_overlap(self, row, viaje_adelantos_map, ingreso_to_viaje=None, cc_imp=0.0, tag_events=None):
+        """
+        Computes the verifiable portion of `Importe cobrado` on an invoice row that represents
+        prior Viaje señas/adelantos already counted on 'Adelanto / Seña' rows in `viaje_adelantos_map`.
+        Preserves Cobranza Múltiple rows (where `importe_cobrado` did not include the seña) and
+        supports both modern tagged rows and legacy untagged rows without guessing by client/date/amount.
+        """
+        if not viaje_adelantos_map:
+            return 0.0
+        tipo_c = str(self._get_row_prop(row, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+        if tipo_c == 'Entrega CC' or self._is_adelanto_entry(row):
+            return 0.0
+
+        m_cob = self._to_float(self._get_row_prop(row, ['Importe cobrado', 'importe_cobrado']))
+        st = str(self._get_row_prop(row, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
+        if m_cob <= 0 and 'COBRADO' in st:
+            m_cob = self._to_float(self._get_row_prop(row, ['Total', 'total', 'Importe total']))
+        non_cc_cob = max(0.0, round(m_cob - float(cc_imp or 0.0), 2))
+        if non_cc_cob <= 0:
+            return 0.0
+
+        via_id = self._extract_viaje_id_from_ingreso(row, ingreso_to_viaje=ingreso_to_viaje)
+        if not via_id or via_id not in viaje_adelantos_map:
+            return 0.0
+        viaje_adv_total = float(viaje_adelantos_map[via_id] or 0.0)
+        if viaje_adv_total <= 0:
+            return 0.0
+
+        ev_list = tag_events if tag_events is not None else self._extract_tagged_cobro_events(row)
+        if ev_list:
+            tag_sum = round(sum(amt for _, amt in ev_list), 2)
+            excess_above_direct = max(0.0, round(non_cc_cob - tag_sum, 2))
+            return round(min(viaje_adv_total, excess_above_direct), 2)
+
+        # Legacy rows without [Cobro ...] / [Cobranza Múltiple ...] tags:
+        medio_str = str(self._get_row_prop(row, ['Medio de cobro', 'Medio cobro', 'medio_cobro']) or '').strip()
+        non_cc_parts = [
+            p for p in self._split_chained_medio_parts(medio_str)
+            if not re.match(r'^\[Pago CC\s+CC-[^\]]+\]', p, re.IGNORECASE)
+        ]
+        explicit_sum = 0.0
+        all_explicit = bool(non_cc_parts)
+        for p in non_cc_parts:
+            segs = self._parse_medio_segments(p, fallback_total=0.0)
+            if not segs:
+                all_explicit = False
+                continue
+            for seg in segs:
+                if seg['is_excedente']:
+                    continue
+                if seg['has_explicit_amount'] and seg['amount'] > 0:
+                    explicit_sum += seg['amount']
+                else:
+                    all_explicit = False
+        if all_explicit and explicit_sum > 0:
+            excess_above_medio = max(0.0, round(non_cc_cob - explicit_sum, 2))
+            return round(min(viaje_adv_total, excess_above_medio), 2)
+
+        return round(min(viaje_adv_total, non_cc_cob), 2)
+
+    def _extract_effective_cobro_events(self, row, entrega_cc_ids, viaje_adelantos_map, ingreso_to_viaje, parse_dt):
+        """
+        Returns a list of `(dt_event, amount)` tuples representing real, non-duplicated
+        cash inflows from `row`, dated by actual collection date (`Fecha cobro` / per-receipt tag).
+        """
+        m_cob = self._to_float(self._get_row_prop(row, ['Importe cobrado', 'importe_cobrado']))
+        if m_cob <= 0:
+            return []
+
+        dt_cobro_fallback = parse_dt(
+            self._get_row_prop(row, ['Fecha cobro', 'Fecha cobro / depósito', 'fecha_cobro', 'Fecha emisión', 'Fecha emisió­n', 'fecha_emision', 'Fecha'])
+        )
+        tipo_c = str(self._get_row_prop(row, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+        if tipo_c == 'Entrega CC' or self._is_adelanto_entry(row):
+            return [(dt_cobro_fallback, round(m_cob, 2))]
+
+        cc_imp, _ = self._extract_cc_imputado_from_row(row, entrega_cc_ids)
+        tag_events = self._extract_tagged_cobro_events(row, parse_dt=parse_dt)
+        viaje_overlap = self._extract_viaje_adelanto_overlap(
+            row, viaje_adelantos_map, ingreso_to_viaje=ingreso_to_viaje, cc_imp=cc_imp, tag_events=tag_events
+        )
+        effective_total = max(0.0, round(m_cob - cc_imp - viaje_overlap, 2))
+        if effective_total <= 0.005:
+            return []
+
+        if tag_events:
+            tag_sum = round(sum(amt for _, amt in tag_events), 2)
+            if abs(tag_sum - effective_total) <= 0.02:
+                return [(ev_dt or dt_cobro_fallback, amt) for ev_dt, amt in tag_events]
+            if tag_sum < effective_total:
+                out = [(ev_dt or dt_cobro_fallback, amt) for ev_dt, amt in tag_events]
+                rem = round(effective_total - tag_sum, 2)
+                if rem > 0.005:
+                    out.append((dt_cobro_fallback, rem))
+                return out
+            # Cap proportionally/sequentially if tagged sum slightly exceeds effective_total
+            out = []
+            remaining = effective_total
+            for ev_dt, amt in tag_events:
+                if remaining <= 0.005:
+                    break
+                take = round(min(remaining, amt), 2)
+                out.append((ev_dt or dt_cobro_fallback, take))
+                remaining = round(remaining - take, 2)
+            return out
+
+        return [(dt_cobro_fallback, effective_total)]
+
+    def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None, all_ingresos_rows=None, viajes_rows=None):
         """
         Groups ingresos rows sharing a Cobranza Múltiple reference (REC-...) so the shared
         payment breakdown is counted once per receipt while preserving individual cobros,
         independent payments on the same date/amount with different REC- IDs, and chained
         partial payments (each tagged part grouped under its own REC-... ID).
         Also deduplicates verifiable CC-... imputations whose cash inflow is already
-        represented by an 'Entrega CC' row in ingresos.
+        represented by an 'Entrega CC' row in ingresos, and verifiable Viaje seña overlaps.
         """
         entries = []
         ambiguous_recibos = []
         rec_order = []
         rec_buckets = {}
-        entrega_cc_ids = self._get_entrega_cc_ids(all_ingresos_rows if all_ingresos_rows is not None else rows)
+        ref_rows = all_ingresos_rows if all_ingresos_rows is not None else rows
+        entrega_cc_ids = self._get_entrega_cc_ids(ref_rows)
+        viaje_adelantos_map = self._get_viaje_adelantos_map(ref_rows)
+        ingreso_to_viaje = self._build_ingreso_to_viaje_map(viajes_rows)
 
         def _row_monto(r):
             m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'importe_cobrado']))
@@ -1518,6 +1698,11 @@ class DataManager:
 
             acuerdo_ref = str(self._get_row_prop(r, ['ID acuerdo', 'id_acuerdo']) or '').strip().upper()
             cc_imputed_amt, matched_cc_ids = self._extract_cc_imputado_from_row(r, entrega_cc_ids)
+            viaje_overlap_amt = self._extract_viaje_adelanto_overlap(
+                r, viaje_adelantos_map, ingreso_to_viaje=ingreso_to_viaje, cc_imp=cc_imputed_amt
+            )
+            if viaje_overlap_amt > 0:
+                monto_r = max(0.0, round(monto_r - viaje_overlap_amt, 2))
 
             chained_parts = self._split_chained_medio_parts(medio_str)
             tagged_parts = []
@@ -2066,9 +2251,18 @@ class DataManager:
                 if match:
                     tot_adelantos = self._to_float(match.group(1))
             if tot_adelantos <= 0:
+                via_ref = ''
                 m_orig = re.search(r'Operaci[óo]n origen:\s*([A-Za-z0-9\-]+)', obs_current, re.IGNORECASE)
                 if m_orig:
                     via_ref = m_orig.group(1).strip()
+                else:
+                    v_link = conn.execute(
+                        text("SELECT id_viaje FROM viajes WHERE id_ingreso_factura = :iid LIMIT 1"),
+                        {'iid': i_id_clean}
+                    ).fetchone()
+                    if v_link and v_link[0]:
+                        via_ref = str(v_link[0]).strip()
+                if via_ref:
                     adv_sum = conn.execute(text("""
                         SELECT COALESCE(SUM(total), 0) FROM ingresos
                         WHERE observaciones ILIKE :pat
@@ -2076,15 +2270,21 @@ class DataManager:
                     """), {'pat': f'%{via_ref}%'}).scalar()
                     tot_adelantos = float(adv_sum or 0.0)
 
+            used_prev_sum = False
             if 'parcial' in prev_estado.lower() and total_cobrado_ingresado > 0:
                 if abs(total_dinero_nuevo - prev_cobrado) < 0.01 or (prev_cobrado + total_dinero_nuevo > total_factura + 0.01):
                     importe_final = total_dinero_nuevo
                 else:
                     importe_final = prev_cobrado + total_dinero_nuevo
+                    used_prev_sum = True
             else:
                 importe_final = total_dinero_nuevo if total_cobrado_ingresado > 0 else self._to_float(cdata.get('importe_cobrado'), total_factura)
 
-            total_cobrado_acumulado = importe_final + m_saldo_favor + tot_adelantos
+            # Avoid adding tot_adelantos a second time if prev_cobrado already includes it from a prior Cobrar Saldo event
+            has_prev_cobro_tag = bool(re.search(r'\[Cobro\s+REC-', obs_current, re.IGNORECASE))
+            adelantos_to_add = 0.0 if (used_prev_sum and has_prev_cobro_tag) else tot_adelantos
+
+            total_cobrado_acumulado = importe_final + m_saldo_favor + adelantos_to_add
             if total_factura > 0 and total_cobrado_acumulado > total_factura:
                 total_cobrado_acumulado = total_factura
             saldo = max(0.0, total_factura - total_cobrado_acumulado)
@@ -2104,7 +2304,7 @@ class DataManager:
             monto_este_cobro = round(
                 min(total_cobrado_ingresado, max(0.0, total_factura - prev_cobrado))
                 if (total_cobrado_ingresado > 0 and total_factura > 0)
-                else (total_cobrado_ingresado if total_cobrado_ingresado > 0 else max(0.0, total_cobrado_acumulado - prev_cobrado)),
+                else (total_cobrado_ingresado if total_cobrado_ingresado > 0 else max(0.0, total_cobrado_acumulado - prev_cobrado - adelantos_to_add)),
                 2
             )
 
@@ -2433,11 +2633,39 @@ class DataManager:
                 row_curr = target_rows[iid]
                 curr_tot = float(row_curr[0] or 0.0)
                 curr_cob = float(row_curr[1] or 0.0)
-                new_cob = curr_cob + m_imp
-                new_saldo = max(0.0, curr_tot - new_cob)
-                new_est = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
                 curr_obs = str(row_curr[3] or '')
                 prev_medio = str(row_curr[4] or '').strip()
+
+                # Respect verifiable Viaje señas/adelantos when computing remaining saldo
+                tot_adelantos_cm = 0.0
+                if not re.search(r'\[Cobro\s+REC-', curr_obs, re.IGNORECASE):
+                    if 'Señas/Adelantos cobrados previamente:' in curr_obs:
+                        m_ad_cm = re.search(r'Señas\/Adelantos cobrados previamente:\s*\$?([\d\.,]+)', curr_obs)
+                        if m_ad_cm:
+                            tot_adelantos_cm = self._to_float(m_ad_cm.group(1))
+                    if tot_adelantos_cm <= 0:
+                        via_ref_cm = ''
+                        m_orig_cm = re.search(r'Operaci[óo]n origen:\s*([A-Za-z0-9\-]+)', curr_obs, re.IGNORECASE)
+                        if m_orig_cm:
+                            via_ref_cm = m_orig_cm.group(1).strip()
+                        else:
+                            v_link_cm = conn.execute(
+                                text("SELECT id_viaje FROM viajes WHERE id_ingreso_factura = :iid LIMIT 1"),
+                                {'iid': iid}
+                            ).fetchone()
+                            if v_link_cm and v_link_cm[0]:
+                                via_ref_cm = str(v_link_cm[0]).strip()
+                        if via_ref_cm:
+                            adv_sum_cm = conn.execute(text("""
+                                SELECT COALESCE(SUM(total), 0) FROM ingresos
+                                WHERE observaciones ILIKE :pat
+                                  AND (tipo_comprobante ILIKE '%Adelanto%' OR tipo_comprobante ILIKE '%Seña%')
+                            """), {'pat': f'%{via_ref_cm}%'}).scalar()
+                            tot_adelantos_cm = float(adv_sum_cm or 0.0)
+
+                new_cob = curr_cob + m_imp
+                new_saldo = max(0.0, curr_tot - new_cob - tot_adelantos_cm)
+                new_est = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
                 if curr_cob > 0.01 and prev_medio and batch_medio_tag not in prev_medio:
                     new_medio_row = f"{prev_medio} + {batch_medio_tag}"
                 else:
@@ -4215,32 +4443,50 @@ class DataManager:
         facturado_bruto = facturado_neto + iva_facturado
 
         entrega_cc_ids = self._get_entrega_cc_ids(ingresos_raw)
+        viaje_adelantos_map = self._get_viaje_adelantos_map(ingresos_raw)
+        ingreso_to_viaje = self._build_ingreso_to_viaje_map(viajes_raw)
 
-        def _effective_cobrado(r):
-            m_cob = self._to_float(r.get('Importe cobrado', 0))
-            if m_cob <= 0:
-                return 0.0
-            tipo_c = str(self._get_row_prop(r, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
-            if tipo_c == 'Entrega CC':
-                return m_cob
-            cc_imp, _ = self._extract_cc_imputado_from_row(r, entrega_cc_ids)
-            return max(0.0, round(m_cob - cc_imp, 2))
+        months = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
+        monthly_data = {m: {"facturado": 0.0, "facturado_neto": 0.0, "iva": 0.0, "cobrado": 0.0, "egresos": 0.0, "caja": 0.0, "viajes": 0} for m in months}
 
-        cobrado = sum(_effective_cobrado(r) for r in ingresos)
+        cobrado = 0.0
+        for r in ingresos_raw:
+            ev_list = self._extract_effective_cobro_events(
+                r, entrega_cc_ids, viaje_adelantos_map, ingreso_to_viaje, parse_dt
+            )
+            for ev_dt, ev_amt in ev_list:
+                if target_year and ev_dt and ev_dt.year != target_year:
+                    continue
+                cobrado += ev_amt
+                if ev_dt and 1 <= ev_dt.month <= 12:
+                    m_name = months[ev_dt.month - 1]
+                    monthly_data[m_name]["cobrado"] += ev_amt
+
         egresos_pagados = sum(max(0.0, self._to_float(r.get('Importe pagado', 0))) for r in egresos)
         remuneracion_generada = sum(self._to_float(r.get('Importe remuneración', 0)) for r in remu)
-        
-        saldo_por_cobrar = sum(
-            self._to_float(r.get('Total', 0)) - self._to_float(r.get('Importe cobrado', 0)) 
-            for r in ingresos if str(r.get('Estado cobro', '')).lower() != 'cobrado'
-        )
+
+        def _row_saldo_pendiente(r):
+            if str(r.get('Estado cobro', '')).strip().lower() == 'cobrado':
+                return 0.0
+            tot = self._to_float(r.get('Total', 0))
+            imp = self._to_float(r.get('Importe cobrado', 0))
+            base_sal = max(0.0, tot - imp)
+            sal_raw = r.get('Saldo')
+            if sal_raw not in (None, '', '-'):
+                sal_val = self._to_float(sal_raw, -1.0)
+                if sal_val > 0.005:
+                    base_sal = min(base_sal, sal_val)
+            if imp <= 0.005 and not self._is_adelanto_entry(r):
+                via_id = self._extract_viaje_id_from_ingreso(r, ingreso_to_viaje=ingreso_to_viaje)
+                if via_id and via_id in viaje_adelantos_map:
+                    base_sal = min(base_sal, max(0.0, tot - viaje_adelantos_map[via_id]))
+            return max(0.0, round(base_sal, 2))
+
+        saldo_por_cobrar = sum(_row_saldo_pendiente(r) for r in ingresos)
         if saldo_por_cobrar < 0:
             saldo_por_cobrar = 0.0
 
         resultado_caja = cobrado - egresos_pagados
-
-        months = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
-        monthly_data = {m: {"facturado": 0.0, "facturado_neto": 0.0, "iva": 0.0, "cobrado": 0.0, "egresos": 0.0, "caja": 0.0, "viajes": 0} for m in months}
 
         for r in ingresos:
             dt = r.get('_dt')
@@ -4250,14 +4496,12 @@ class DataManager:
             if not is_ad and iva <= 0 and r.get('Total'):
                 iva = self._to_float(r.get('Total', 0)) - neto
             if iva < 0: iva = 0.0
-            cob = _effective_cobrado(r)
 
             if dt and 1 <= dt.month <= 12:
                 m_name = months[dt.month - 1]
                 monthly_data[m_name]["facturado"] += neto
                 monthly_data[m_name]["facturado_neto"] += neto
                 monthly_data[m_name]["iva"] += iva
-                monthly_data[m_name]["cobrado"] += cob
 
         for r in egresos:
             dt = r.get('_dt')
@@ -4312,12 +4556,16 @@ class DataManager:
             "Efectivo": 0.0,
             "Tarjeta / Otros": 0.0
         }
-        ingresos_cobrado_rows = [
-            r for r in ingresos
-            if str(r.get('Estado cobro', '')).strip().upper() == 'COBRADO'
-        ]
+        ingresos_cobrado_rows = []
+        for r in ingresos_raw:
+            if str(r.get('Estado cobro', '')).strip().upper() != 'COBRADO':
+                continue
+            dt_cob = parse_dt(self._get_row_prop(r, ['Fecha cobro', 'Fecha cobro / depósito', 'Fecha emisión', 'Fecha emisió­n', 'Fecha']))
+            if target_year and dt_cob and dt_cob.year != target_year:
+                continue
+            ingresos_cobrado_rows.append(r)
         grouped_cobrado_entries, dash_ambiguous = self._group_ingresos_by_recibo(
-            ingresos_cobrado_rows, all_ingresos_rows=ingresos_raw
+            ingresos_cobrado_rows, all_ingresos_rows=ingresos_raw, viajes_rows=viajes_raw
         )
         for entry in grouped_cobrado_entries:
             medio_str = str(entry.get('medio') or '').strip()
@@ -6792,6 +7040,9 @@ class DataManager:
 
         # Also pull billed trips and invoices from INGRESOS if not explicitly logged in CUENTAS_CORRIENTES
         _, ing_rows = self.get_sheet_data('INGRESOS')
+        _, viajes_cc_rows = self.get_sheet_data('VIAJES')
+        viaje_adelantos_cc_map = self._get_viaje_adelantos_map(ing_rows)
+        ingreso_to_viaje_cc = self._build_ingreso_to_viaje_map(viajes_cc_rows)
 
         logged_refs = set(m['ref_id'] for m in all_movs if m.get('ref_id'))
         logged_cc_ids = {
@@ -6878,7 +7129,10 @@ class DataManager:
                             sf_deduct = sf_amt
 
                     cc_imputed_amt, _ = self._extract_cc_imputado_from_row(r, logged_cc_ids)
-                    real_cash_cobro = max(0.0, round(m_cob - sf_deduct - cc_imputed_amt, 2))
+                    viaje_adv_overlap = self._extract_viaje_adelanto_overlap(
+                        r, viaje_adelantos_cc_map, ingreso_to_viaje=ingreso_to_viaje_cc, cc_imp=cc_imputed_amt
+                    )
+                    real_cash_cobro = max(0.0, round(m_cob - sf_deduct - cc_imputed_amt - viaje_adv_overlap, 2))
 
                     # Filter out [Pago CC CC-...] tags from label when displaying the non-CC portion of cobro
                     non_cc_medio_parts = [
@@ -7477,11 +7731,14 @@ class DataManager:
 
         # Calculate Income by Account / Method (grouped by REC-... so Cobranza Múltiple is counted once per receipt)
         _, ing_data = self.get_sheet_data('INGRESOS')
+        _, viajes_tes_data = self.get_sheet_data('VIAJES')
         ing_valid_rows = [
             r for r in (ing_data or [])
             if str(self._get_row_prop(r, ['ID ingreso', 'ID']) or '').strip().startswith('ING-')
         ]
-        ingresos_raw, tes_ambiguous = self._group_ingresos_by_recibo(ing_valid_rows, chq_rows=chq_data)
+        ingresos_raw, tes_ambiguous = self._group_ingresos_by_recibo(
+            ing_valid_rows, chq_rows=chq_data, viajes_rows=viajes_tes_data
+        )
 
         # Calculate Expenses by Account / Method
         egresos_raw = []
