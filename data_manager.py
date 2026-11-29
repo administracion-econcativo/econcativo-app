@@ -997,8 +997,13 @@ class DataManager:
         crear_viaje = bool(idata.get('crear_viaje', False))
 
         neto_val = float(idata['neto']) if idata.get('neto') else 0.0
-        pct_val = float(idata.get('iva_pct', 21)) if idata.get('iva_pct') is not None else 21.0
-        if idata.get('total') and float(idata['total']) > 0:
+        raw_iva_pct = idata.get('iva_pct')
+        has_explicit_iva_pct = raw_iva_pct is not None and str(raw_iva_pct).strip() != ''
+        pct_val = float(raw_iva_pct) if has_explicit_iva_pct else 21.0
+        if has_explicit_iva_pct and pct_val == 0.0:
+            iva_amt = 0.0
+            total_val = round(neto_val, 2)
+        elif idata.get('total') and float(idata['total']) > 0:
             total_val = round(float(idata['total']), 2)
             iva_amt = round(total_val - neto_val, 2)
         else:
@@ -1144,9 +1149,11 @@ class DataManager:
             est_cobro = 'Pendiente de Cobro'
 
         neto_val = float(idata['neto']) if idata.get('neto') else None
-        pct_val = float(idata.get('iva_pct', 21)) if idata.get('neto') else None
-        iva_amt = (neto_val * (pct_val / 100.0)) if neto_val is not None else None
-        total_val = (neto_val + iva_amt) if neto_val is not None else None
+        raw_iva_pct = idata.get('iva_pct')
+        has_explicit_iva_pct = raw_iva_pct is not None and str(raw_iva_pct).strip() != ''
+        pct_val = (float(raw_iva_pct) if has_explicit_iva_pct else 21.0) if neto_val is not None else None
+        iva_amt = round(neto_val * (pct_val / 100.0), 2) if neto_val is not None else None
+        total_val = round(neto_val + iva_amt, 2) if neto_val is not None else None
 
         def _tx(conn):
             res = conn.execute(text("""

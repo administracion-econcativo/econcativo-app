@@ -412,7 +412,10 @@ function completarFacturacionData(iid) {
 
     document.getElementById('i-neto').value = getRowProp(target, ['Neto']) || 0;
     
-    const rawIvaIngreso = getRowProp(target, ['IVA %', 'IVA', 'iva_pct']);
+    const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+    const rawIvaIngreso = hasVal(target['IVA %'])
+        ? target['IVA %']
+        : (hasVal(target['iva_pct']) ? target['iva_pct'] : getRowProp(target, ['IVA %', 'iva_pct']));
     const parsedIvaIngreso = parseFloat(rawIvaIngreso);
     document.getElementById('i-ivapct').value = !isNaN(parsedIvaIngreso) ? String(parsedIvaIngreso) : '21';
     
