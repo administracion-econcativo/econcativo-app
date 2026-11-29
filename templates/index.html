@@ -526,9 +526,11 @@
                     <button type="button" onclick="openNuevaFacturaDirectaModal()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2.5 rounded-xl shadow-sm transition-all flex items-center gap-2 text-xs cursor-pointer">
                         <i class="fa-solid fa-file-circle-plus text-white"></i> Cargar Factura Directa / Histórica
                     </button>
-                    <button onclick="openConfigSMTPModal()" class="bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold px-4 py-2.5 rounded-xl border border-amber-200 shadow-sm transition-all flex items-center gap-2 text-xs cursor-pointer" title="Configurar correo Gmail y número de Administración">
+                    {% if user_role == 'Administrador' %}
+                    <button id="btn-config-smtp-facturacion" onclick="openConfigSMTPModal()" class="bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold px-4 py-2.5 rounded-xl border border-amber-200 shadow-sm transition-all flex items-center gap-2 text-xs cursor-pointer" title="Configurar correo Gmail y número de Administración">
                         <i class="fa-solid fa-gear text-amber-600"></i> Configurar Email / Gmail
                     </button>
+                    {% endif %}
                 </div>
             </div>
 
@@ -4849,9 +4851,11 @@
                 <div>
                     <div class="flex items-center justify-between mb-1">
                         <label class="font-bold text-slate-700">Mensaje Prearmado (Limpio y Corporativo):</label>
-                        <button type="button" onclick="openConfigSMTPModal()" class="text-amber-700 hover:text-amber-900 hover:underline font-bold text-[11px] flex items-center gap-1">
+                        {% if user_role == 'Administrador' %}
+                        <button id="btn-config-smtp-modal-email" type="button" onclick="openConfigSMTPModal()" class="text-amber-700 hover:text-amber-900 hover:underline font-bold text-[11px] flex items-center gap-1">
                             <i class="fa-solid fa-gear"></i> Configurar Email / Gmail Empresa
                         </button>
+                        {% endif %}
                     </div>
                     <textarea id="mfe-message" rows="8" required class="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:ring-2 focus:ring-navy"></textarea>
                     <p class="text-[10px] text-slate-500 mt-1"><i class="fa-solid fa-circle-info text-blue-500"></i> Los datos bancarios y el teléfono de administración se actualizan automáticamente según las cuentas activas registradas en Tesorería y Configuración.</p>

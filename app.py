@@ -1710,6 +1710,11 @@ def api_marcar_cheque_debitado():
 
 @app.route('/api/config/smtp', methods=['GET', 'POST'])
 def api_config_smtp():
+    if session.get('user_role') != 'Administrador':
+        return jsonify({
+            "status": "error",
+            "message": "Acceso restringido únicamente a usuarios con rol Administrador."
+        }), 403
     try:
         if request.method == 'POST':
             payload = request.json or {}

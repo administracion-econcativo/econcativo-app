@@ -648,8 +648,9 @@ async function marcarComoCobrado(iid) {
 
     const obs = str(getRowProp(target, ['Observaciones']) || '');
     let assocViajeId = '';
-    if (obs.includes('Operación origen:')) {
-        assocViajeId = obs.split('Operación origen:')[1].trim().split(' ')[0];
+    const origMatch = obs.match(/Operaci[óo]n origen:\s*([A-Za-z0-9\-]+)/i);
+    if (origMatch) {
+        assocViajeId = origMatch[1].trim();
     }
 
     const totalVal = parseFloat(getRowProp(target, ['Total']) || 0);
@@ -664,17 +665,19 @@ async function marcarComoCobrado(iid) {
 
     if (assocViajeId && !totAdelantos) {
         try {
-            const res = await fetch(`/api/viajes/${assocViajeId}/facturacion_summary`);
-            const sjson = await res.json();
-            if (sjson.status === 'success' && sjson.summary) {
-                totAdelantos = parseFloat(sjson.summary.tot_adelantos || 0);
+            const res = await fetch(`/api/viajes/${encodeURIComponent(assocViajeId)}/summary`);
+            if (res.ok) {
+                const sjson = await res.json();
+                if (sjson.status === 'success' && sjson.summary) {
+                    totAdelantos = parseFloat(sjson.summary.tot_adelantos || 0);
+                }
             }
         } catch (e) {}
     }
 
     const rawSaldo = parseFloat(getRowProp(target, ['Saldo']));
     let saldoACobrar = !isNaN(rawSaldo) && rawSaldo > 0 ? rawSaldo : Math.max(0, totalVal - totAdelantos);
-    if (totAdelantos > 0 && (isNaN(rawSaldo) || rawSaldo === totalVal)) {
+    if (totAdelantos > 0 && (isNaN(rawSaldo) || Math.abs(rawSaldo - totalVal) < 0.01)) {
         saldoACobrar = Math.max(0, totalVal - totAdelantos);
     }
 
@@ -1069,10 +1072,18 @@ async function submitSendFacturaEmail(e) {
 }
 
 async function openConfigSMTPModal() {
+    if (window.CURRENT_USER_ROLE && window.CURRENT_USER_ROLE !== 'Administrador') {
+        showToast("Acceso restringido únicamente a usuarios con rol Administrador.", "error");
+        return;
+    }
     try {
         const res = await fetch('/api/config/smtp');
         const json = await res.json();
-        if (json.status === 'success' && json.data) {
+        if (!res.ok || json.status !== 'success') {
+            showToast(json.message || "Acceso restringido a administradores.", "error");
+            return;
+        }
+        if (json.data) {
             if (document.getElementById('cfg-smtp-email')) document.getElementById('cfg-smtp-email').value = json.data.smtp_email || '';
             if (document.getElementById('cfg-smtp-password')) document.getElementById('cfg-smtp-password').value = json.data.smtp_password || '';
             if (document.getElementById('cfg-admin-phone')) document.getElementById('cfg-admin-phone').value = json.data.telefono_administracion || '';
@@ -1080,6 +1091,8 @@ async function openConfigSMTPModal() {
         }
     } catch (e) {
         console.error("Error al cargar configuración SMTP:", e);
+        showToast("Error de conexión al cargar la configuración.", "error");
+        return;
     }
     openModal('modal-config-smtp');
 }

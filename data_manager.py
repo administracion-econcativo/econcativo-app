@@ -1390,17 +1390,91 @@ class DataManager:
                 return m.group(1)
         return str(self._get_row_prop(row_item, ['Fecha cobro', 'fecha_cobro', 'Fecha emisión', 'fecha_emision']) or datetime.now().strftime('%Y-%m-%d'))
 
-    def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None):
+    def _get_entrega_cc_ids(self, rows):
+        """Returns upper-cased verifiable CC-... references that exist as 'Entrega CC' rows in ingresos."""
+        cc_ids = set()
+        for r in (rows or []):
+            tipo_c = str(self._get_row_prop(r, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+            if tipo_c == 'Entrega CC':
+                ref = str(self._get_row_prop(r, ['ID acuerdo', 'id_acuerdo', 'N° factura ARCA', 'nro_factura_arca']) or '').strip().upper()
+                if ref.startswith('CC-'):
+                    cc_ids.add(ref)
+        return cc_ids
+
+    def _extract_cc_imputado_from_row(self, row, verifiable_cc_ids):
+        """
+        Extracts the verifiable amount on a non-'Entrega CC' invoice row that came from
+        one or more 'Entrega CC' rows present in `verifiable_cc_ids`.
+        Never guesses by client/date/amount; relies strictly on CC-... references
+        ([Pago CC CC-...], [Imputación CC CC-...], or legacy id_acuerdo='CC-...').
+        """
+        if not verifiable_cc_ids:
+            return 0.0, set()
+        tipo_c = str(self._get_row_prop(row, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+        if tipo_c == 'Entrega CC':
+            return 0.0, set()
+
+        m_cob = self._to_float(self._get_row_prop(row, ['Importe cobrado', 'importe_cobrado']))
+        st = str(self._get_row_prop(row, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
+        if m_cob <= 0 and 'COBRADO' in st:
+            m_cob = self._to_float(self._get_row_prop(row, ['Total', 'total', 'Importe total']))
+        if m_cob <= 0:
+            return 0.0, set()
+
+        medio_str = str(self._get_row_prop(row, ['Medio de cobro', 'Medio cobro', 'medio_cobro']) or '').strip()
+        obs_str = str(self._get_row_prop(row, ['Observaciones', 'observaciones']) or '').strip()
+        acuerdo_ref = str(self._get_row_prop(row, ['ID acuerdo', 'id_acuerdo']) or '').strip().upper()
+
+        by_cc = {}
+        for part in self._split_chained_medio_parts(medio_str):
+            m_tag = re.match(r'^\[Pago CC\s+(CC-[^\]]+)\](.*)$', part, re.IGNORECASE)
+            if m_tag:
+                cc_ref = m_tag.group(1).strip().upper()
+                if cc_ref in verifiable_cc_ids:
+                    m_amt = re.search(r':\s*\$?\s*([\d\.,]+)', m_tag.group(2))
+                    if m_amt:
+                        by_cc[cc_ref] = self._to_float(m_amt.group(1))
+                    else:
+                        by_cc[cc_ref] = by_cc.get(cc_ref, 0.0)
+
+        for m_obs in re.finditer(r'\[Imputaci[óo]n CC\s+(CC-[^:\]]+):\s*\$?\s*([\d\.,]+)', obs_str, re.IGNORECASE):
+            cc_ref = m_obs.group(1).strip().upper()
+            if cc_ref in verifiable_cc_ids and cc_ref not in by_cc:
+                by_cc[cc_ref] = self._to_float(m_obs.group(2))
+
+        if by_cc:
+            total_cc = round(min(m_cob, sum(v for v in by_cc.values() if v > 0)), 2)
+            return total_cc, set(by_cc.keys())
+
+        # Legacy rows written before [Pago CC CC-...] tagging: id_acuerdo directly stores CC-...
+        if acuerdo_ref in verifiable_cc_ids:
+            rec_parts = [
+                m_p.group(1).strip()
+                for p in self._split_chained_medio_parts(medio_str)
+                for m_p in [re.match(r'^\[Recibo\s+(REC-[^\]]+)\]', p, re.IGNORECASE)]
+                if m_p
+            ]
+            if not rec_parts:
+                return round(m_cob, 2), {acuerdo_ref}
+            rec_sum = sum(self._extract_imputado_for_recibo(row, rid) for rid in rec_parts)
+            return round(max(0.0, m_cob - rec_sum), 2), {acuerdo_ref}
+
+        return 0.0, set()
+
+    def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None, all_ingresos_rows=None):
         """
         Groups ingresos rows sharing a Cobranza Múltiple reference (REC-...) so the shared
         payment breakdown is counted once per receipt while preserving individual cobros,
         independent payments on the same date/amount with different REC- IDs, and chained
         partial payments (each tagged part grouped under its own REC-... ID).
+        Also deduplicates verifiable CC-... imputations whose cash inflow is already
+        represented by an 'Entrega CC' row in ingresos.
         """
         entries = []
         ambiguous_recibos = []
         rec_order = []
         rec_buckets = {}
+        entrega_cc_ids = self._get_entrega_cc_ids(all_ingresos_rows if all_ingresos_rows is not None else rows)
 
         def _row_monto(r):
             m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'importe_cobrado']))
@@ -1419,6 +1493,7 @@ class DataManager:
             rec_buckets[bucket_rec_id].append(item_dict)
 
         for r in (rows or []):
+            tipo_c = str(self._get_row_prop(r, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
             rec_id_row, has_batch_tag_row, medio_str = self._extract_recibo_ref(r)
             monto_r = _row_monto(r)
             iid = _row_id(r)
@@ -1426,15 +1501,78 @@ class DataManager:
             cli = str(self._get_row_prop(r, ['Cliente', 'cliente', 'Nombre']) or '').strip()
             obs = str(self._get_row_prop(r, ['Observaciones', 'observaciones']) or '').strip()
 
+            # 'Entrega CC' is the single canonical cash-inflow row for CC-... payments
+            if tipo_c == 'Entrega CC':
+                entries.append({
+                    'recibo_id': '',
+                    'is_batch': False,
+                    'monto': monto_r,
+                    'medio': medio_str,
+                    'cliente': cli,
+                    'estado': st,
+                    'observaciones': obs,
+                    'rows': [r],
+                    'ingreso_ids': [iid] if iid else [],
+                })
+                continue
+
+            acuerdo_ref = str(self._get_row_prop(r, ['ID acuerdo', 'id_acuerdo']) or '').strip().upper()
+            cc_imputed_amt, matched_cc_ids = self._extract_cc_imputado_from_row(r, entrega_cc_ids)
+
             chained_parts = self._split_chained_medio_parts(medio_str)
             tagged_parts = []
             untagged_parts = []
+            skipped_cc_parts = 0
             for p in chained_parts:
+                m_cc = re.match(r'^\[Pago CC\s+(CC-[^\]]+)\]', p, re.IGNORECASE)
+                if m_cc and m_cc.group(1).strip().upper() in entrega_cc_ids:
+                    skipped_cc_parts += 1
+                    continue
                 m_p = re.match(r'^\[Recibo\s+(REC-[^\]]+)\]\s*(.*)$', p, re.IGNORECASE)
                 if m_p:
                     tagged_parts.append((m_p.group(1).strip(), p))
                 else:
                     untagged_parts.append(p)
+
+            # Legacy CC imputation (no [Pago CC ...] tag, id_acuerdo matches an existing 'Entrega CC' row):
+            # skip untagged parts (already counted on 'Entrega CC') while preserving any verifiable [Recibo REC-...] parts.
+            is_legacy_cc_row = (skipped_cc_parts == 0 and acuerdo_ref in entrega_cc_ids)
+            if is_legacy_cc_row:
+                untagged_parts = []
+
+            if skipped_cc_parts > 0 or is_legacy_cc_row:
+                if not tagged_parts and not untagged_parts:
+                    continue
+                rem_monto = max(0.0, round(monto_r - cc_imputed_amt, 2))
+                if tagged_parts:
+                    for part_rec_id, part_str in tagged_parts:
+                        part_monto = self._extract_imputado_for_recibo(r, part_rec_id) if len(chained_parts) > 1 else rem_monto
+                        if part_monto <= 0 and len(tagged_parts) == 1 and not untagged_parts:
+                            part_monto = rem_monto
+                        _add_to_bucket(part_rec_id, {
+                            'row': r,
+                            'iid': iid,
+                            'monto': part_monto,
+                            'medio': part_str,
+                            'has_batch_tag': True,
+                            'cliente': cli,
+                            'estado': st,
+                            'observaciones': obs,
+                        })
+                for up in untagged_parts:
+                    if rem_monto > 0.001:
+                        entries.append({
+                            'recibo_id': '',
+                            'is_batch': False,
+                            'monto': rem_monto,
+                            'medio': up,
+                            'cliente': cli,
+                            'estado': st,
+                            'observaciones': obs,
+                            'rows': [r],
+                            'ingreso_ids': [iid] if iid else [],
+                        })
+                continue
 
             if tagged_parts:
                 # Bucket each tagged payment event under its OWN REC-... ID so chained partial payments
@@ -1927,6 +2065,16 @@ class DataManager:
                 match = re.search(r'Señas\/Adelantos cobrados previamente:\s*\$?([\d\.,]+)', obs_current)
                 if match:
                     tot_adelantos = self._to_float(match.group(1))
+            if tot_adelantos <= 0:
+                m_orig = re.search(r'Operaci[óo]n origen:\s*([A-Za-z0-9\-]+)', obs_current, re.IGNORECASE)
+                if m_orig:
+                    via_ref = m_orig.group(1).strip()
+                    adv_sum = conn.execute(text("""
+                        SELECT COALESCE(SUM(total), 0) FROM ingresos
+                        WHERE observaciones ILIKE :pat
+                          AND (tipo_comprobante ILIKE '%Adelanto%' OR tipo_comprobante ILIKE '%Seña%')
+                    """), {'pat': f'%{via_ref}%'}).scalar()
+                    tot_adelantos = float(adv_sum or 0.0)
 
             if 'parcial' in prev_estado.lower() and total_cobrado_ingresado > 0:
                 if abs(total_dinero_nuevo - prev_cobrado) < 0.01 or (prev_cobrado + total_dinero_nuevo > total_factura + 0.01):
@@ -4066,7 +4214,19 @@ class DataManager:
                     iva_facturado += (tot - net)
         facturado_bruto = facturado_neto + iva_facturado
 
-        cobrado = sum(self._to_float(r.get('Importe cobrado', 0)) for r in ingresos)
+        entrega_cc_ids = self._get_entrega_cc_ids(ingresos_raw)
+
+        def _effective_cobrado(r):
+            m_cob = self._to_float(r.get('Importe cobrado', 0))
+            if m_cob <= 0:
+                return 0.0
+            tipo_c = str(self._get_row_prop(r, ['Tipo comprobante', 'tipo_comprobante', 'Tipo']) or '').strip()
+            if tipo_c == 'Entrega CC':
+                return m_cob
+            cc_imp, _ = self._extract_cc_imputado_from_row(r, entrega_cc_ids)
+            return max(0.0, round(m_cob - cc_imp, 2))
+
+        cobrado = sum(_effective_cobrado(r) for r in ingresos)
         egresos_pagados = sum(max(0.0, self._to_float(r.get('Importe pagado', 0))) for r in egresos)
         remuneracion_generada = sum(self._to_float(r.get('Importe remuneración', 0)) for r in remu)
         
@@ -4090,7 +4250,7 @@ class DataManager:
             if not is_ad and iva <= 0 and r.get('Total'):
                 iva = self._to_float(r.get('Total', 0)) - neto
             if iva < 0: iva = 0.0
-            cob = self._to_float(r.get('Importe cobrado', 0))
+            cob = _effective_cobrado(r)
 
             if dt and 1 <= dt.month <= 12:
                 m_name = months[dt.month - 1]
@@ -4156,7 +4316,9 @@ class DataManager:
             r for r in ingresos
             if str(r.get('Estado cobro', '')).strip().upper() == 'COBRADO'
         ]
-        grouped_cobrado_entries, dash_ambiguous = self._group_ingresos_by_recibo(ingresos_cobrado_rows)
+        grouped_cobrado_entries, dash_ambiguous = self._group_ingresos_by_recibo(
+            ingresos_cobrado_rows, all_ingresos_rows=ingresos_raw
+        )
         for entry in grouped_cobrado_entries:
             medio_str = str(entry.get('medio') or '').strip()
             if not medio_str:
@@ -6632,6 +6794,11 @@ class DataManager:
         _, ing_rows = self.get_sheet_data('INGRESOS')
 
         logged_refs = set(m['ref_id'] for m in all_movs if m.get('ref_id'))
+        logged_cc_ids = {
+            str(m.get('id') or '').strip().upper()
+            for m in all_movs
+            if str(m.get('id') or '').strip().upper().startswith('CC-')
+        } | self._get_entrega_cc_ids(ing_rows)
         explicit_sf_debe_by_ref = {}
         for m in all_movs:
             ref_m = str(m.get('ref_id') or '').strip()
@@ -6710,18 +6877,27 @@ class DataManager:
                         else:
                             sf_deduct = sf_amt
 
-                    real_cash_cobro = max(0.0, m_cob - sf_deduct)
+                    cc_imputed_amt, _ = self._extract_cc_imputado_from_row(r, logged_cc_ids)
+                    real_cash_cobro = max(0.0, round(m_cob - sf_deduct - cc_imputed_amt, 2))
 
-                    if ('cobrado' in est_cobro or 'parcial' in est_cobro) and real_cash_cobro > 0 and not (ref_cc.startswith('CC-') or 'Cuentas Corrientes' in ref_cc):
+                    # Filter out [Pago CC CC-...] tags from label when displaying the non-CC portion of cobro
+                    non_cc_medio_parts = [
+                        p for p in self._split_chained_medio_parts(medio_str)
+                        if not re.match(r'^\[Pago CC\s+CC-[^\]]+\]', p, re.IGNORECASE)
+                    ]
+                    display_medio_str = " + ".join(non_cc_medio_parts).strip() if non_cc_medio_parts else medio_str
+
+                    is_pure_legacy_cc = (cc_imputed_amt <= 0 and (ref_cc.startswith('CC-') or 'Cuentas Corrientes' in ref_cc))
+                    if ('cobrado' in est_cobro or 'parcial' in est_cobro) and real_cash_cobro > 0.01 and not is_pure_legacy_cc:
                         f_cobro = self._get_row_prop(r, ['Fecha cobro / depósito', 'Fecha cobro']) or f_ing
                         if sf_deduct > 0:
-                            cash_part_str = re.sub(r'\s*\+\s*Saldo a Favor C\/C:\s*\$?[\d\.,]+', '', medio_str, flags=re.IGNORECASE).strip()
+                            cash_part_str = re.sub(r'\s*\+\s*Saldo a Favor C\/C:\s*\$?[\d\.,]+', '', display_medio_str, flags=re.IGNORECASE).strip()
                             sf_formatted = f"${sf_deduct:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
                             pago_tipo = f"Pago Parcial / {cash_part_str}" if 'parcial' in est_cobro else f"Pago / {cash_part_str}"
                             pago_concepto = f"Cobro Parcial de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)"
                         else:
-                            pago_tipo = f"Seña / Adelanto ({medio_str})" if is_adelanto else (f"Pago Parcial / {medio_str}" if 'parcial' in est_cobro else f"Pago / {medio_str}")
-                            pago_concepto = f"Seña / Adelanto cobrado vía {medio_str}" if is_adelanto else (f"Cobro Parcial de {fact_label} vía {medio_str}" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {medio_str}")
+                            pago_tipo = f"Seña / Adelanto ({display_medio_str})" if is_adelanto else (f"Pago Parcial / {display_medio_str}" if 'parcial' in est_cobro else f"Pago / {display_medio_str}")
+                            pago_concepto = f"Seña / Adelanto cobrado vía {display_medio_str}" if is_adelanto else (f"Cobro Parcial de {fact_label} vía {display_medio_str}" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {display_medio_str}")
 
                         all_movs.append({
                             'id': f"CC-PAGO-{ing_id}",
@@ -6992,77 +7168,86 @@ class DataManager:
                 'obs_ing': f"Entrega a cuenta Cuentas Corrientes ({cc_id}). {obs}".strip()
             })
 
+            def _apply_cc_imputation_to_invoice(inv_id, inv_row_map, apply_amount):
+                tot_val = float(inv_row_map.get('total') or 0.0)
+                prev_cob_val = float(inv_row_map.get('importe_cobrado') or 0.0)
+                prev_medio = str(inv_row_map.get('medio_cobro') or '').strip()
+                prev_obs = str(inv_row_map.get('observaciones') or '').strip()
+                prev_acuerdo = str(inv_row_map.get('id_acuerdo') or '').strip()
+
+                new_cob = round(prev_cob_val + apply_amount, 2)
+                new_saldo = max(0.0, round(tot_val - new_cob, 2))
+                new_st = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
+
+                cc_medio_tag = f"[Pago CC {cc_id}] Imputación Entrega CC ({cc_id}): ${apply_amount:,.2f}"
+                if prev_cob_val > 0.01 and prev_medio:
+                    prev_medio_tagged = prev_medio
+                    if prev_acuerdo.upper().startswith('REC-') and not re.search(r'\[Recibo\s+REC-', prev_medio_tagged, re.IGNORECASE):
+                        prev_medio_tagged = f"[Recibo {prev_acuerdo}] {prev_medio_tagged}"
+                    new_medio = f"{prev_medio_tagged} + {cc_medio_tag}"
+                else:
+                    new_medio = cc_medio_tag
+
+                obs_tag = f"[Imputación CC {cc_id}: ${apply_amount:,.2f} | Fecha: {fecha}]"
+                new_obs = f"{prev_obs} | {obs_tag}".strip(' |') if obs_tag not in prev_obs else prev_obs
+                kept_acuerdo = prev_acuerdo if prev_acuerdo.upper().startswith('REC-') else cc_id
+
+                conn.execute(text("""
+                    UPDATE ingresos SET
+                        importe_cobrado = :cob,
+                        fecha_cobro = CAST(:fecha AS date),
+                        medio_cobro = :medio,
+                        saldo = :saldo,
+                        estado_cobro = :st,
+                        id_acuerdo = :acuerdo,
+                        observaciones = :obs,
+                        updated_at = NOW()
+                    WHERE id_ingreso = :iid
+                """), {
+                    'cob': new_cob,
+                    'fecha': fecha,
+                    'medio': new_medio,
+                    'saldo': new_saldo,
+                    'st': new_st,
+                    'acuerdo': kept_acuerdo,
+                    'obs': new_obs,
+                    'iid': inv_id
+                })
+
             if imputar_id:
                 if imputar_id == 'auto_fifo':
                     unpaid_rows = conn.execute(text("""
-                        SELECT id_ingreso, total, importe_cobrado FROM ingresos
+                        SELECT id_ingreso, total, importe_cobrado, medio_cobro, observaciones, id_acuerdo FROM ingresos
                         WHERE LOWER(cliente) = LOWER(:cli)
                           AND COALESCE(tipo_comprobante, '') <> 'Entrega CC'
-                          AND (estado_cobro != 'COBRADO' OR estado_cobro IS NULL)
+                          AND (UPPER(COALESCE(estado_cobro, '')) != 'COBRADO')
                         ORDER BY fecha_emision ASC, id_ingreso ASC
-                    """), {'cli': cliente}).fetchall()
+                        FOR UPDATE
+                    """), {'cli': cliente}).mappings().fetchall()
                     rem_monto = monto
                     for u_row in unpaid_rows:
-                        if rem_monto <= 0:
+                        if rem_monto <= 0.001:
                             break
-                        u_id = str(u_row[0])
-                        tot_val = float(u_row[1] or 0.0)
-                        prev_cob_val = float(u_row[2] or 0.0)
+                        u_id = str(u_row.get('id_ingreso') or '').strip()
+                        tot_val = float(u_row.get('total') or 0.0)
+                        prev_cob_val = float(u_row.get('importe_cobrado') or 0.0)
                         pend_val = max(0.0, tot_val - prev_cob_val)
                         apply_amt = min(rem_monto, pend_val if pend_val > 0 else tot_val)
-                        new_cob = prev_cob_val + apply_amt
-                        new_saldo = max(0.0, tot_val - new_cob)
-                        new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
-                        conn.execute(text("""
-                            UPDATE ingresos SET
-                                importe_cobrado = :cob,
-                                fecha_cobro = CAST(:fecha AS date),
-                                medio_cobro = :medio,
-                                saldo = :saldo,
-                                estado_cobro = :st,
-                                id_acuerdo = :cc_id,
-                                updated_at = NOW()
-                            WHERE id_ingreso = :iid
-                        """), {
-                            'cob': new_cob,
-                            'fecha': fecha,
-                            'medio': medio_clean,
-                            'saldo': new_saldo,
-                            'st': new_st,
-                            'cc_id': cc_id,
-                            'iid': u_id
-                        })
-                        rem_monto -= apply_amt
+                        if apply_amt <= 0.001:
+                            continue
+                        _apply_cc_imputation_to_invoice(u_id, u_row, apply_amt)
+                        rem_monto = round(rem_monto - apply_amt, 2)
                 else:
                     inv_row = conn.execute(
-                        text("SELECT total, importe_cobrado FROM ingresos WHERE id_ingreso = :iid"),
+                        text("SELECT total, importe_cobrado, medio_cobro, observaciones, id_acuerdo FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
                         {'iid': imputar_id}
-                    ).fetchone()
+                    ).mappings().fetchone()
                     if inv_row:
-                        tot_val = float(inv_row[0] or 0.0)
-                        prev_cob_val = float(inv_row[1] or 0.0)
-                        new_cob = prev_cob_val + monto
-                        new_saldo = max(0.0, tot_val - new_cob)
-                        new_st = 'COBRADO' if new_saldo <= 0 else 'COBRADO PARCIAL'
-                        conn.execute(text("""
-                            UPDATE ingresos SET
-                                importe_cobrado = :cob,
-                                fecha_cobro = CAST(:fecha AS date),
-                                medio_cobro = :medio,
-                                saldo = :saldo,
-                                estado_cobro = :st,
-                                id_acuerdo = :cc_id,
-                                updated_at = NOW()
-                            WHERE id_ingreso = :iid
-                        """), {
-                            'cob': new_cob,
-                            'fecha': fecha,
-                            'medio': medio_clean,
-                            'saldo': new_saldo,
-                            'st': new_st,
-                            'cc_id': cc_id,
-                            'iid': imputar_id
-                        })
+                        tot_val = float(inv_row.get('total') or 0.0)
+                        prev_cob_val = float(inv_row.get('importe_cobrado') or 0.0)
+                        pend_val = max(0.0, tot_val - prev_cob_val)
+                        apply_amt = min(monto, pend_val) if (tot_val > 0 and pend_val > 0) else monto
+                        _apply_cc_imputation_to_invoice(imputar_id, inv_row, apply_amt)
 
             return {
                 'status': 'success',
