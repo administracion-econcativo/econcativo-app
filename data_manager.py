@@ -107,11 +107,15 @@ class DataManager:
         else:
             print("[DataManager] ADVERTENCIA: Sin conexión inicial con Supabase PostgreSQL. No se usará fallback operativo a Excel.")
 
-    def set_request_idempotency_key(self, key):
+    def set_request_idempotency_key(self, key, meta=None):
         self._req_local.idempotency_key = str(key).strip()[:120] if key else None
+        self._req_local.idempotency_meta = meta if (key and isinstance(meta, dict)) else None
 
     def get_request_idempotency_key(self):
         return getattr(self._req_local, 'idempotency_key', None)
+
+    def get_request_idempotency_meta(self):
+        return getattr(self._req_local, 'idempotency_meta', None)
 
     def _db(self):
         if not self.supabase_service or not self.supabase_service.engine:
@@ -135,7 +139,8 @@ class DataManager:
 
     def _run_tx(self, operacion, fn, idempotency_key=None):
         key = idempotency_key if idempotency_key is not None else self.get_request_idempotency_key()
-        return self._db().run_write_tx(fn, operacion=operacion, idempotency_key=key)
+        meta = self.get_request_idempotency_meta() if key else None
+        return self._db().run_write_tx(fn, operacion=operacion, idempotency_key=key, idempotency_meta=meta)
 
     def _invalidate_cache(self):
         # Ya no existe caché de libro Excel operativo.
@@ -6332,7 +6337,7 @@ class DataManager:
 
         def _tx(conn):
             chq = conn.execute(
-                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid)) FOR UPDATE"),
                 {"cid": cid_clean}
             ).mappings().fetchone()
             if not chq:
@@ -6495,11 +6500,15 @@ class DataManager:
 
         def _tx(conn):
             chq = conn.execute(
-                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid))"),
+                text("SELECT * FROM cheques WHERE TRIM(LOWER(id_cheque)) = TRIM(LOWER(:cid)) FOR UPDATE"),
                 {"cid": cid_clean}
             ).mappings().fetchone()
             if not chq:
                 return {"status": "error", "message": f"Cheque {cid_clean} no encontrado."}
+
+            cur_estado = str(chq.get('estado') or '').strip()
+            if 'regularizado' in cur_estado.lower():
+                return {"status": "error", "message": f"El cheque {cid_clean} ya se encuentra regularizado ({cur_estado})."}
 
             cliente_emisor = str(chq.get('cliente_emisor') or '').strip()
             cuit_emisor = str(chq.get('cuit_emisor') or '').strip()

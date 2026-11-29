@@ -786,6 +786,7 @@ function calcPagosLiquidacionTotales() {
 
 async function submitLiquidacionIndividual(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const item = window.activeLiquidandoItem;
     if (!item) {
         showToast("No hay datos de empleado activos para liquidar.", "error");
@@ -823,40 +824,41 @@ async function submitLiquidacionIndividual(e) {
         return;
     }
 
+    const btn = document.getElementById('btn-confirmar-liq-individual');
+    const guard = beginFormSubmitGuard(e, { button: btn, label: 'Guardando…' });
+    if (!guard) return;
+
     const excedente = roundDecimals(totalPagos - sueldoNeto);
 
-    if (excedente > 0) {
-        const confirmed = await showConfirmModal(
-            "Confirmar Liquidación con Excedente",
-            `El monto asignado (<b>${formatARS(totalPagos)}</b>) supera el sueldo neto a cobrar (<b>${formatARS(sueldoNeto)}</b>).<br><br>El excedente de <b>${formatARS(excedente)}</b> se registrará automáticamente como un <b>Adelanto de Sueldo (Deducción)</b> para la <b>siguiente quincena</b> de <b>${item.nombre}</b>.<br><br>¿Deseas confirmar y registrar la liquidación?`,
-            {
-                iconClass: "fa-solid fa-hand-holding-dollar text-emerald-600 text-3xl",
-                confirmText: "Sí, Confirmar y Registrar"
-            }
-        );
-        if (!confirmed) return;
-    } else {
-        const confirmed = await showConfirmModal(
-            "Confirmar Liquidación de Sueldo",
-            `¿Confirmar y liquidar el sueldo de <b>${item.nombre}</b> por un total de <b>${formatARS(sueldoNeto)}</b> para el período <b>${item.periodo_label}</b>?`,
-            {
-                iconClass: "fa-solid fa-circle-check text-emerald-600 text-3xl",
-                confirmText: "Sí, Confirmar Sueldo"
-            }
-        );
-        if (!confirmed) return;
-    }
-
-    const btn = document.getElementById('btn-confirmar-liq-individual');
-    if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando...`;
-    }
-
     try {
+        let confirmed = false;
+        if (excedente > 0) {
+            confirmed = await showConfirmModal(
+                "Confirmar Liquidación con Excedente",
+                `El monto asignado (<b>${formatARS(totalPagos)}</b>) supera el sueldo neto a cobrar (<b>${formatARS(sueldoNeto)}</b>).<br><br>El excedente de <b>${formatARS(excedente)}</b> se registrará automáticamente como un <b>Adelanto de Sueldo (Deducción)</b> para la <b>siguiente quincena</b> de <b>${item.nombre}</b>.<br><br>¿Deseas confirmar y registrar la liquidación?`,
+                {
+                    iconClass: "fa-solid fa-hand-holding-dollar text-emerald-600 text-3xl",
+                    confirmText: "Sí, Confirmar y Registrar"
+                }
+            );
+        } else {
+            confirmed = await showConfirmModal(
+                "Confirmar Liquidación de Sueldo",
+                `¿Confirmar y liquidar el sueldo de <b>${item.nombre}</b> por un total de <b>${formatARS(sueldoNeto)}</b> para el período <b>${item.periodo_label}</b>?`,
+                {
+                    iconClass: "fa-solid fa-circle-check text-emerald-600 text-3xl",
+                    confirmText: "Sí, Confirmar Sueldo"
+                }
+            );
+        }
+        if (!confirmed) {
+            guard.outcome = 'rejected';
+            return;
+        }
+
         const res = await fetch('/api/liquidaciones/confirmar', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard.headers({ 'Content-Type': 'application/json' }),
             body: JSON.stringify({
                 quincena: item.quincena || 'q1',
                 id_empleado: item.id_empleado,
@@ -874,6 +876,7 @@ async function submitLiquidacionIndividual(e) {
         const json = await res.json();
 
         if (json.status === 'success') {
+            guard.outcome = 'success';
             showToast(json.message || `¡Sueldo de ${item.nombre} liquidado con éxito!`);
             closeModal('modal-liquidar-empleado');
             await loadLiquidacionesTab();
@@ -882,16 +885,17 @@ async function submitLiquidacionIndividual(e) {
             try { if (typeof loadTesoreriaData === 'function') await loadTesoreriaData(); } catch(e) {}
             try { await loadDashboardData(); } catch(e) {}
         } else {
+            guard.outcome = 'rejected';
             showToast("Error: " + json.message, "error");
         }
     } catch (err) {
+        guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
         console.error("Error al registrar liquidación individual:", err);
-        showToast("Error al conectar con el servidor para registrar la liquidación.", "error");
-    } finally {
-        if (btn) {
-            btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-lock text-sm"></i> Confirmar & Registrar Liquidación`;
+        if (!err || !err.unconfirmed) {
+            showToast("Error al conectar con el servidor para registrar la liquidación.", "error");
         }
+    } finally {
+        endFormSubmitGuard(guard);
     }
 }
 
@@ -900,38 +904,48 @@ async function confirmarLiquidacionActual(btnElement) {
 }
 
 async function deleteHistorialLiquidacion(lid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Liquidación Histórica",
-        `¿Estás seguro de eliminar la liquidación <b>${lid}</b>? Se revertirá también su egreso asociado.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
+    return runConfirmedGuardedAction(
+        `delete-liq-${lid}`,
+        () => showConfirmModal(
+            "Eliminar Liquidación Histórica",
+            `¿Estás seguro de eliminar la liquidación <b>${lid}</b>? Se revertirá también su egreso asociado.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
+            }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Liquidación", `Eliminando ${lid} del historial y de la base de datos...`);
+            try {
+                const res = await fetch('/api/liquidaciones/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: lid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    await loadLiquidacionesTab();
+                    await loadEgresosData();
+                    try { if (typeof loadTesoreriaData === 'function') await loadTesoreriaData(); } catch(e) {}
+                    await loadDashboardData();
+                    showToast(`Registro ${lid} eliminado del historial y de Egresos.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error al eliminar: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) {
+                    showToast("Error al eliminar el registro del historial.", "error");
+                }
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
     );
-    if (!confirmed) return;
-
-    showLoading("Eliminando Liquidación", `Eliminando ${lid} del historial y de la base de datos...`);
-    try {
-        const res = await fetch('/api/liquidaciones/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: lid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadLiquidacionesTab();
-            await loadEgresosData();
-            await loadDashboardData();
-            showToast(`Registro ${lid} eliminado del historial y de Egresos.`);
-        } else {
-            showToast("Error al eliminar: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar el registro del historial.", "error");
-    } finally {
-        hideLoading();
-    }
 }
 
 
@@ -1226,33 +1240,42 @@ function renderListadoNovedadesTable() {
 }
 
 async function confirmarEliminarNovedad(novId, emp, monto) {
-    if (!confirm(`¿Estás seguro de eliminar el movimiento ${novId} de ${emp} por ${formatARS(monto)}?\n\nSi era una deducción/adelanto, se eliminará el egreso correspondiente y se reintegrará el dinero a la cuenta bancaria o caja.`)) {
-        return;
-    }
-
-    try {
-        const res = await fetch('/api/liquidaciones/novedades/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: novId })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            showToast(`¡Movimiento ${novId} eliminado con éxito!`);
-            await openModalListadoNovedades();
-            await loadLiquidacionesTab();
-            try { 
-                if (typeof loadTesoreriaSummary === 'function') await loadTesoreriaSummary();
-                if (typeof loadChequesData === 'function') await loadChequesData();
-                if (typeof loadEgresosTable === 'function') await loadEgresosTable();
-            } catch(e) {}
-        } else {
-            showToast("Error: " + json.message, "error");
+    return await runConfirmedGuardedAction(`delete-novedad-${novId}`, () => showConfirmModal(
+        "Eliminar Movimiento de Personal",
+        `¿Estás seguro de eliminar el movimiento <b>${novId}</b> de <b>${emp}</b> por <b>${formatARS(monto)}</b>? Si era una deducción/adelanto, se revertirá el egreso asociado.`,
+        {
+            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+            confirmText: "Sí, Eliminar",
+            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    } catch(err) {
-        console.error("Error al eliminar novedad:", err);
-        showToast("Error de conexión al eliminar novedad.", "error");
-    }
+    ), async (guard) => {
+        try {
+            const res = await fetch('/api/liquidaciones/novedades/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: novId })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                showToast(`¡Movimiento ${novId} eliminado con éxito!`);
+                await openModalListadoNovedades();
+                await loadLiquidacionesTab();
+                try { 
+                    if (typeof loadTesoreriaSummary === 'function') await loadTesoreriaSummary();
+                    if (typeof loadChequesData === 'function') await loadChequesData();
+                    if (typeof loadEgresosTable === 'function') await loadEgresosTable();
+                } catch(e) {}
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch(err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            console.error("Error al eliminar novedad:", err);
+            showToast("Error de conexión al eliminar novedad.", "error");
+        }
+    });
 }
 
 

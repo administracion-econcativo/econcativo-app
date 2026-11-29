@@ -668,6 +668,7 @@ async function confirmarPagoOrdenCompra(oid) {
 
 async function submitConfirmarPagoOrden(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const oid = document.getElementById('pago-oid').value;
     if (!oid) return;
 
@@ -701,14 +702,18 @@ async function submitConfirmarPagoOrden(e) {
         cuenta_origen: cuentaOrigen
     };
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     try {
         const res = await fetch('/api/ordenes_compra/confirmar_pago', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-confirmar-pago-orden');
             await loadOrdenesCompraData();
             await loadEgresosData();
@@ -718,6 +723,7 @@ async function submitConfirmarPagoOrden(e) {
             await loadDashboardData();
             showToast(`¡Pago de Órden ${oid} confirmado con éxito!`);
         } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             const alertEl = document.getElementById('alert-oc-fondos');
             if (alertEl) {
                 alertEl.classList.remove('hidden');
@@ -737,7 +743,10 @@ async function submitConfirmarPagoOrden(e) {
             showToast("Error: " + (json.message || ''), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error al procesar el pago de la órden.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 
@@ -801,41 +810,51 @@ async function editOrdenCompra(oid) {
 }
 
 async function deleteOrdenCompra(oid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Órden de Compra",
-        `¿Eliminar la Órden de Compra <b>${oid}</b>? Se eliminará también el egreso asociado si existiera.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Órden de Compra", `Eliminando ${oid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/ordenes_compra/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: oid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('o-id-edit') && document.getElementById('o-id-edit').value === oid) {
-                document.getElementById('o-id-edit').value = '';
-                const form = document.getElementById('form-orden-compra');
-                if (form) form.reset();
+    return runConfirmedGuardedAction(
+        `delete-oc-${oid}`,
+        () => showConfirmModal(
+            "Eliminar Órden de Compra",
+            `¿Eliminar la Órden de Compra <b>${oid}</b>? Se eliminará también el egreso asociado si existiera.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
-            await loadOrdenesCompraData();
-            await loadEgresosData();
-            await loadDashboardData();
-            showToast(`Órden de Compra ${oid} eliminada.`);
-        } else {
-            showToast("Error al eliminar: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar la orden de compra.", "error");
-    } finally {
-        hideLoading();
-    }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Órden de Compra", `Eliminando ${oid} de la base de datos...`);
+            try {
+                const res = await fetch('/api/ordenes_compra/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: oid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    if (document.getElementById('o-id-edit') && document.getElementById('o-id-edit').value === oid) {
+                        document.getElementById('o-id-edit').value = '';
+                        const form = document.getElementById('form-orden-compra');
+                        if (form) form.reset();
+                    }
+                    await loadOrdenesCompraData();
+                    await loadEgresosData();
+                    await loadDashboardData();
+                    showToast(`Órden de Compra ${oid} eliminada.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error al eliminar: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) {
+                    showToast("Error al eliminar la orden de compra.", "error");
+                }
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
+    );
 }
 

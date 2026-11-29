@@ -1,5 +1,7 @@
 import os
 import re
+import json
+import hashlib
 import threading
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -66,6 +68,33 @@ def _release_idem_lock(key):
         if entry[1] <= 0:
             _IDEM_LOCKS.pop(key, None)
 
+def _compute_request_payload_hash():
+    """Computes a canonical SHA-256 fingerprint of the current mutating request body."""
+    try:
+        if request.is_json:
+            body_obj = request.get_json(silent=True)
+            if isinstance(body_obj, dict):
+                clean_obj = {k: v for k, v in body_obj.items() if k != 'idempotency_key'}
+            else:
+                clean_obj = body_obj
+            canonical = json.dumps(clean_obj, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
+            return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+        if request.form or request.files:
+            parts = []
+            for k in sorted(request.form.keys()):
+                if k == 'idempotency_key':
+                    continue
+                parts.append((k, request.form.getlist(k)))
+            for k in sorted(request.files.keys()):
+                fl = request.files.getlist(k)
+                parts.append((f"file:{k}", [(f.filename or '', f.content_type or '') for f in fl]))
+            canonical = json.dumps(parts, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+            return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+        raw_bytes = request.get_data(cache=True) or b''
+        return hashlib.sha256(raw_bytes).hexdigest()
+    except Exception:
+        return ''
+
 @app.before_request
 def check_authentication():
     # Capturar clave de idempotencia (header o body) para escrituras seguras ante cortes de conexión y reenvíos
@@ -80,38 +109,69 @@ def check_authentication():
         except Exception:
             idem_key = None
     idem_key = str(idem_key).strip()[:120] if idem_key else None
-    db.set_request_idempotency_key(idem_key)
 
     path = request.path
     if path in PUBLIC_PATHS or path.startswith('/static/'):
+        db.set_request_idempotency_key(None)
         return None
     
     if not session.get('user_id'):
+        db.set_request_idempotency_key(None)
         if path.startswith('/api/'):
             return jsonify({"status": "error", "message": "Acceso no autorizado o sesión expirada. Inicie sesión.", "session_expired": True}), 401
         return redirect(url_for('login_page', expired=1))
     
     session.modified = True
 
-    # Serializar solicitudes simultáneas con la misma X-Idempotency-Key y devolver replay si ya se confirmó
+    # Coordinación distribuida multi-proceso (PostgreSQL) + vinculación estricta a usuario, operación y payload
     if idem_key and request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and path.startswith('/api/'):
+        user_id = str(session.get('user_id') or '').strip()
+        op_scope = f"{request.method.upper()} {path}"
+        payload_hash = _compute_request_payload_hash()
+        idem_meta = {"user_id": user_id, "op_scope": op_scope, "payload_hash": payload_hash}
+
         g._held_idem_lock_key = _acquire_idem_lock(idem_key)
-        existing_op = db._db().get_idempotency_status(idem_key)
-        if existing_op and existing_op.get('found') and existing_op.get('status') == 'completed':
-            resp_data = existing_op.get('response')
-            if isinstance(resp_data, dict):
-                replay = dict(resp_data)
-                replay['idempotent_replay'] = True
-            else:
-                replay = {
-                    "status": "success",
-                    "id": existing_op.get('entidad_id'),
-                    "idempotent_replay": True
-                }
-            return jsonify(replay), 200
+        claim = db._db().claim_idempotency_key(
+            idem_key, user_id=user_id, op_scope=op_scope, payload_hash=payload_hash
+        )
+        state = claim.get('state')
+        if state == 'forbidden_user':
+            db.set_request_idempotency_key(None)
+            return jsonify({
+                "status": "error",
+                "error_code": "IDEMPOTENCY_FORBIDDEN",
+                "message": "La clave de idempotencia pertenece a otro usuario y no puede reutilizarse."
+            }), 403
+        if state == 'conflict_mismatch':
+            db.set_request_idempotency_key(None)
+            return jsonify({
+                "status": "error",
+                "error_code": "IDEMPOTENCY_KEY_CONFLICT",
+                "message": "La clave de idempotencia ya fue utilizada para otra operación o con datos distintos. Generá un envío nuevo."
+            }), 409
+        if state == 'in_progress_timeout':
+            db.set_request_idempotency_key(None)
+            return jsonify({
+                "status": "error",
+                "error_code": "IDEMPOTENCY_IN_PROGRESS",
+                "message": "Esta operación todavía se está procesando. Esperá unos segundos y verificá el estado."
+            }), 409
+        if state == 'replay':
+            db.set_request_idempotency_key(None)
+            return jsonify(claim.get('response') or {"status": "success", "idempotent_replay": True}), 200
+        if state == 'claimed':
+            g._idem_claim_key = idem_key
+            db.set_request_idempotency_key(idem_key, meta=idem_meta)
+    else:
+        db.set_request_idempotency_key(idem_key)
 
 @app.teardown_request
 def clear_request_idempotency(exception=None):
+    claim_key = getattr(g, '_idem_claim_key', None)
+    if claim_key:
+        g._idem_claim_key = None
+        # Solo elimina si quedó en estado 'processing' (nunca borra operaciones 'completed')
+        db._db().release_processing_claim(claim_key)
     held_key = getattr(g, '_held_idem_lock_key', None)
     if held_key:
         g._held_idem_lock_key = None
@@ -221,13 +281,32 @@ def api_db_status():
 
 @app.route('/api/operaciones/estado/<idem_key>', methods=['GET'])
 def api_operacion_estado(idem_key):
-    """Permite verificar si una escritura interrumpida llegó a confirmarse en Supabase."""
-    status_info = db._db().get_idempotency_status(idem_key)
+    """Permite verificar si una escritura interrumpida llegó a confirmarse en Supabase (limitado al usuario y operación originales)."""
+    user_id = str(session.get('user_id') or '').strip()
+    op_scope = str(request.args.get('op_scope') or '').strip() or None
+    status_info = db._db().get_idempotency_status(idem_key, user_id=user_id, op_scope=op_scope)
+    if status_info and status_info.get("forbidden"):
+        return jsonify({
+            "status": "error",
+            "error_code": "IDEMPOTENCY_FORBIDDEN",
+            "idempotency_key": idem_key,
+            "found": False,
+            "message": "No tenés permisos para consultar el estado de una operación de otro usuario."
+        }), 403
+    if status_info and status_info.get("mismatch"):
+        return jsonify({
+            "status": "error",
+            "error_code": "IDEMPOTENCY_KEY_CONFLICT",
+            "idempotency_key": idem_key,
+            "found": False,
+            "message": "La clave de idempotencia corresponde a una operación distinta."
+        }), 409
     is_found = bool(status_info and status_info.get("found"))
     return jsonify({
         "status": "success",
         "idempotency_key": idem_key,
         "found": is_found,
+        "in_progress": bool(status_info and status_info.get("in_progress")),
         "operation": status_info if is_found else None,
         "response": status_info.get("response") if is_found else None
     })

@@ -311,25 +311,30 @@ function applyFacturacionFilter() {
 
 // Transfer item from Facturación tab to Ingresos tab
 async function transferirAIngresos(iid) {
-    try {
-        const res = await fetch('/api/ingresos/pasar_a_ingresos', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: iid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadFacturacionData();
-            await loadIngresosData();
-            showToast(`Operación ${iid} transferida a la pestaña INGRESOS (Pendiente de Medio de Pago).`);
-            switchTab('ingresos');
-            marcarComoCobrado(iid);
-        } else {
-            showToast("Error: " + json.message, "error");
+    return await runGuardedAction(`pasar-ingresos-${iid}`, null, async (guard) => {
+        try {
+            const res = await fetch('/api/ingresos/pasar_a_ingresos', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: iid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadFacturacionData();
+                await loadIngresosData();
+                showToast(`Operación ${iid} transferida a la pestaña INGRESOS (Pendiente de Medio de Pago).`);
+                switchTab('ingresos');
+                marcarComoCobrado(iid);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al transferir a Ingresos.", "error");
         }
-    } catch (err) {
-        showToast("Error al transferir a Ingresos.", "error");
-    }
+    });
 }
 
 // Delete invoice and reverse all associated financial/operational movements
@@ -350,7 +355,7 @@ async function confirmarEliminarFactura(iid) {
         </div>
     `;
 
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`delete-factura-${iid}`, () => showConfirmModal(
         "Eliminar Factura",
         messageHtml,
         {
@@ -358,36 +363,38 @@ async function confirmarEliminarFactura(iid) {
             confirmText: "Sí, Eliminar Factura",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
+    ), async (guard) => {
+        const deleteCascade = !!document.getElementById('del-viaje-cascade-chk')?.checked;
 
-    const deleteCascade = !!document.getElementById('del-viaje-cascade-chk')?.checked;
-
-    showLoading("Eliminando Factura", `Eliminando ${iid} y revirtiendo movimientos...`);
-    try {
-        const res = await fetch('/api/ingresos/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: iid, delete_viaje_cascade: deleteCascade })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (typeof loadFacturacionData === 'function') await loadFacturacionData();
-            if (typeof loadIngresosData === 'function') await loadIngresosData();
-            if (typeof loadViajesData === 'function') await loadViajesData();
-            if (typeof loadPresupuestosData === 'function') await loadPresupuestosData();
-            if (typeof loadChequesData === 'function') await loadChequesData();
-            if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
-            if (typeof loadCuentasCorrientesData === 'function') await loadCuentasCorrientesData();
-            showToast(json.message || `Factura ${iid} eliminada correctamente.`);
-        } else {
-            showToast("Error al eliminar factura: " + (json.message || 'Error desconocido'), "error");
+        showLoading("Eliminando Factura", `Eliminando ${iid} y revirtiendo movimientos...`);
+        try {
+            const res = await fetch('/api/ingresos/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: iid, delete_viaje_cascade: deleteCascade })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                if (typeof loadFacturacionData === 'function') await loadFacturacionData();
+                if (typeof loadIngresosData === 'function') await loadIngresosData();
+                if (typeof loadViajesData === 'function') await loadViajesData();
+                if (typeof loadPresupuestosData === 'function') await loadPresupuestosData();
+                if (typeof loadChequesData === 'function') await loadChequesData();
+                if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
+                if (typeof loadCuentasCorrientesData === 'function') await loadCuentasCorrientesData();
+                showToast(json.message || `Factura ${iid} eliminada correctamente.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al eliminar factura: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error de conexión al eliminar la factura.", "error");
+        } finally {
+            hideLoading();
         }
-    } catch (err) {
-        showToast("Error de conexión al eliminar la factura.", "error");
-    } finally {
-        hideLoading();
-    }
+    });
 }
 
 // ==================== CARGAR FACTURA DIRECTA / HISTÓRICA ====================

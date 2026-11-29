@@ -353,7 +353,7 @@ async function aprobarPresupuesto(pid, btnElement) {
 }
 
 async function deletePresupuesto(pid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`delete-presupuesto-${pid}`, () => showConfirmModal(
         "Eliminar Presupuesto",
         `¿Estás seguro de eliminar el presupuesto <b>${pid}</b>? Si tenía un viaje asociado también será eliminado.`,
         {
@@ -361,34 +361,36 @@ async function deletePresupuesto(pid) {
             confirmText: "Sí, Eliminar",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    showLoading("Eliminando Presupuesto", `Eliminando ${pid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/presupuestos/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: pid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('p-id-edit') && document.getElementById('p-id-edit').value === pid) {
-                document.getElementById('p-id-edit').value = '';
-                const form = document.getElementById('form-presupuesto');
-                if (form) form.reset();
+    ), async (guard) => {
+        showLoading("Eliminando Presupuesto", `Eliminando ${pid} de la base de datos...`);
+        try {
+            const res = await fetch('/api/presupuestos/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: pid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                if (document.getElementById('p-id-edit') && document.getElementById('p-id-edit').value === pid) {
+                    document.getElementById('p-id-edit').value = '';
+                    const form = document.getElementById('form-presupuesto');
+                    if (form) form.reset();
+                }
+                await loadPresupuestosData();
+                await loadViajesData();
+                showToast(`Presupuesto ${pid} eliminado correctamente.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al eliminar: " + (json.message || 'Error desconocido'), "error");
             }
-            await loadPresupuestosData();
-            await loadViajesData();
-            showToast(`Presupuesto ${pid} eliminado correctamente.`);
-        } else {
-            showToast("Error al eliminar: " + json.message, "error");
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al eliminar presupuesto.", "error");
+        } finally {
+            hideLoading();
         }
-    } catch (err) {
-        showToast("Error al eliminar presupuesto.", "error");
-    } finally {
-        hideLoading();
-    }
+    });
 }
 
 function setPresupuestoTipoOperacion(tipo) {

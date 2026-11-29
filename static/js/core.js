@@ -160,26 +160,42 @@ function endFormSubmitGuard(guard, explicitOutcome) {
 }
 window.endFormSubmitGuard = endFormSubmitGuard;
 
+function _detectTriggerButton(btnEl) {
+    if (btnEl && btnEl.tagName === 'BUTTON') return btnEl;
+    try {
+        const ev = window.event;
+        if (ev) {
+            if (ev.currentTarget && ev.currentTarget.tagName === 'BUTTON') return ev.currentTarget;
+            if (ev.target && typeof ev.target.closest === 'function') {
+                const b = ev.target.closest('button');
+                if (b) return b;
+            }
+        }
+    } catch (_) {}
+    return null;
+}
+
 async function runGuardedAction(actionId, btnEl, asyncFn, opts) {
     const keyName = String(actionId || 'action');
     if (window._inFlightActions.has(keyName)) return null;
     window._inFlightActions.add(keyName);
 
+    const resolvedBtn = _detectTriggerButton(btnEl);
     const options = opts || {};
     const label = options.label || 'Guardando…';
     let origHtml = null;
     let origDisabled = false;
 
-    if (btnEl) {
-        origHtml = btnEl.innerHTML;
-        origDisabled = !!btnEl.disabled;
-        btnEl.disabled = true;
-        btnEl.setAttribute('aria-busy', 'true');
-        btnEl.classList.add('opacity-60', 'cursor-not-allowed');
-        if (btnEl.tagName === 'BUTTON') {
-            btnEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> ${label}`;
+    if (resolvedBtn) {
+        origHtml = resolvedBtn.innerHTML;
+        origDisabled = !!resolvedBtn.disabled;
+        resolvedBtn.disabled = true;
+        resolvedBtn.setAttribute('aria-busy', 'true');
+        resolvedBtn.classList.add('opacity-60', 'cursor-not-allowed');
+        if (resolvedBtn.tagName === 'BUTTON') {
+            resolvedBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> ${label}`;
         }
-        try { btnEl.blur(); } catch (_) {}
+        try { resolvedBtn.blur(); } catch (_) {}
     }
 
     const prevState = window._actionIdemKeys[keyName];
@@ -190,7 +206,7 @@ async function runGuardedAction(actionId, btnEl, asyncFn, opts) {
     const guard = {
         type: 'action',
         actionId: keyName,
-        submitBtn: btnEl,
+        submitBtn: resolvedBtn,
         idempotencyKey: idemKey,
         isUnconfirmed: isUnconfirmed,
         outcome: null,
@@ -212,16 +228,34 @@ async function runGuardedAction(actionId, btnEl, asyncFn, opts) {
         } else {
             delete window._actionIdemKeys[keyName];
         }
-        if (btnEl) {
-            if (origHtml !== null) btnEl.innerHTML = origHtml;
-            btnEl.disabled = origDisabled;
-            btnEl.removeAttribute('aria-busy');
-            btnEl.classList.remove('opacity-60', 'cursor-not-allowed');
+        if (resolvedBtn) {
+            if (origHtml !== null) resolvedBtn.innerHTML = origHtml;
+            resolvedBtn.disabled = origDisabled;
+            resolvedBtn.removeAttribute('aria-busy');
+            resolvedBtn.classList.remove('opacity-60', 'cursor-not-allowed');
         }
         window._inFlightActions.delete(keyName);
     }
 }
 window.runGuardedAction = runGuardedAction;
+
+async function runConfirmedGuardedAction(actionId, confirmFn, asyncFn, opts) {
+    const keyName = String(actionId || 'action');
+    if (window._inFlightActions.has(keyName)) return null;
+    const options = opts || {};
+    const triggerBtn = _detectTriggerButton(options.button || null);
+    window._inFlightActions.add(keyName);
+    let confirmed = false;
+    try {
+        confirmed = await confirmFn();
+    } catch (_) {
+        confirmed = false;
+    }
+    window._inFlightActions.delete(keyName);
+    if (!confirmed) return null;
+    return await runGuardedAction(keyName, triggerBtn, asyncFn, options);
+}
+window.runConfirmedGuardedAction = runConfirmedGuardedAction;
 
 // Bloqueo global en fase de captura para impedir doble envío por doble clic o Enter mientras una operación está en curso
 if (!window._globalSubmitGuardInstalled) {
@@ -229,7 +263,7 @@ if (!window._globalSubmitGuardInstalled) {
     document.addEventListener('submit', function(e) {
         const form = e.target;
         if (!form || form.tagName !== 'FORM') return;
-        if (form.dataset.submitting === 'true') {
+        if (form.dataset.submitting === 'true' || form.closest('.hidden')) {
             e.preventDefault();
             e.stopImmediatePropagation();
             return false;
@@ -242,8 +276,20 @@ if (!window._globalSubmitGuardInstalled) {
 
     document.addEventListener('keydown', function(e) {
         if (e.key !== 'Enter' && e.key !== ' ') return;
+        const loadingOverlay = document.getElementById('global-loading-overlay');
+        if (loadingOverlay && !loadingOverlay.classList.contains('hidden')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return false;
+        }
         const target = e.target;
         if (!target || typeof target.closest !== 'function') return;
+        if (target.closest('.hidden')) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            try { target.blur(); } catch (_) {}
+            return false;
+        }
         const form = target.closest('form');
         if (!form || form.dataset.submitting !== 'true') return;
         if (e.key === 'Enter' || target.type === 'submit' || target.tagName === 'BUTTON') {
@@ -470,7 +516,9 @@ if (!window._fetchInterceptorInstalled) {
                 || (window._lastUnconfirmedOp && window._lastUnconfirmedOp.idempotencyKey === idemKey);
             if (isRetryUnconfirmed && idemKey) {
                 try {
-                    const stResp = await originalFetch(`/api/operaciones/estado/${encodeURIComponent(idemKey)}`, {
+                    const pathOnly = url.split('?')[0].replace(/^https?:\/\/[^/]+/i, '');
+                    const scopeQs = `?op_scope=${encodeURIComponent(`${method} ${pathOnly}`)}`;
+                    const stResp = await originalFetch(`/api/operaciones/estado/${encodeURIComponent(idemKey)}${scopeQs}`, {
                         method: 'GET',
                         headers: { 'Accept': 'application/json' }
                     });
@@ -998,8 +1046,25 @@ function openModal(modalId) {
 function closeModal(modalId) {
     const el = document.getElementById(modalId);
     if (el) {
+        try {
+            if (document.activeElement && (el.contains(document.activeElement) || document.activeElement.closest('.hidden'))) {
+                document.activeElement.blur();
+            }
+        } catch (_) {}
         el.classList.add('hidden');
         el.style.zIndex = '';
+    }
+
+    if (modalId === 'modal-cheque-regularizar') {
+        const idEl = document.getElementById('reg-chq-id');
+        if (idEl) idEl.value = '';
+        const form = document.getElementById('form-cheque-regularizar');
+        if (form) form.reset();
+    } else if (modalId === 'modal-cheque-revertir') {
+        const idEl = document.getElementById('rev-chq-id');
+        if (idEl) idEl.value = '';
+        const form = document.getElementById('form-cheque-revertir');
+        if (form) form.reset();
     }
 
     // Limpieza automática del ID de edición y formularios al cerrar el modal
@@ -1143,17 +1208,32 @@ function showConfirmModal(title, message, options = {}) {
         newConfirm.textContent = options.confirmText || 'Confirmar';
         newConfirm.className = options.confirmBtnClass || 'px-5 py-2.5 rounded-xl text-white font-bold bg-amber-500 hover:bg-amber-600 shadow-md transition-all cursor-pointer text-sm';
 
+        let settled = false;
+        newConfirm.disabled = false;
         newConfirm.onclick = () => {
+            if (settled) return;
+            settled = true;
+            newConfirm.disabled = true;
+            try { newConfirm.blur(); } catch (_) {}
             closeModal('modal-confirm-dialog');
             resolve(true);
         };
 
         newCancel.onclick = () => {
+            if (settled) return;
+            settled = true;
+            try { newCancel.blur(); } catch (_) {}
             closeModal('modal-confirm-dialog');
             resolve(false);
         };
 
+        try {
+            if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                document.activeElement.blur();
+            }
+        } catch (_) {}
         openModal('modal-confirm-dialog');
+        try { newConfirm.focus(); } catch (_) {}
     });
 }
 

@@ -8,6 +8,7 @@ y proporciona operaciones optimizadas mediante SQLAlchemy y psycopg2.
 
 import os
 import json
+import time
 from datetime import datetime, date
 from decimal import Decimal
 from dotenv import load_dotenv
@@ -667,6 +668,133 @@ class SupabaseService:
                 raise DatabaseUnavailableError(f"Sin conexión al generar ID para {table_name}: {e}") from e
             raise
 
+    @staticmethod
+    def _unwrap_idem_payload(raw_json):
+        """Unwraps optional internal `_idem_meta` envelope while staying backwards-compatible with plain response dicts."""
+        parsed = raw_json
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except Exception:
+                parsed = None
+        if isinstance(parsed, dict) and '_idem_meta' in parsed:
+            meta = parsed.get('_idem_meta') if isinstance(parsed.get('_idem_meta'), dict) else {}
+            resp = parsed.get('response')
+            return meta, resp
+        return {}, parsed
+
+    @staticmethod
+    def _wrap_idem_payload(response_dict, meta=None):
+        """Wraps response payload together with ownership/scope/payload metadata inside response_json."""
+        if meta and isinstance(meta, dict):
+            return {
+                "_idem_meta": {
+                    "user_id": str(meta.get("user_id") or "").strip(),
+                    "op_scope": str(meta.get("op_scope") or "").strip(),
+                    "payload_hash": str(meta.get("payload_hash") or "").strip(),
+                },
+                "response": response_dict,
+            }
+        return response_dict
+
+    def claim_idempotency_key(self, idempotency_key, user_id="", op_scope="", payload_hash="", wait_timeout=15.0):
+        """
+        Multi-process, PgBouncer-safe idempotency claim using `operaciones_idempotencia`.
+        - Winner atomically inserts status='processing' with `_idem_meta` (user_id, op_scope, payload_hash).
+        - Followers verify user/operation/payload binding:
+          * Different user -> {'state': 'forbidden_user'}
+          * Different operation or payload -> {'state': 'conflict_mismatch'}
+          * Same attempt & completed -> {'state': 'replay', 'response': ..., 'entidad_id': ...}
+          * Same attempt & processing -> polls until winner commits or releases claim.
+        """
+        key = str(idempotency_key or '').strip()[:120]
+        if not key:
+            return {"state": "skip"}
+        u_id = str(user_id or '').strip()
+        op_s = str(op_scope or '').strip()[:100]
+        p_hash = str(payload_hash or '').strip()
+        meta_doc = self._wrap_idem_payload(None, {"user_id": u_id, "op_scope": op_s, "payload_hash": p_hash})
+        meta_json = json.dumps(meta_doc, ensure_ascii=False, default=str)
+
+        engine = self.require_engine()
+        deadline = time.time() + float(wait_timeout or 15.0)
+
+        try:
+            while True:
+                with engine.begin() as conn:
+                    res = conn.execute(text("""
+                        INSERT INTO operaciones_idempotencia (idempotency_key, operacion, entidad_id, status, response_json, created_at)
+                        VALUES (:k, :op, NULL, 'processing', CAST(:rj AS jsonb), NOW())
+                        ON CONFLICT (idempotency_key) DO NOTHING
+                    """), {"k": key, "op": op_s or "operacion", "rj": meta_json})
+                    if res.rowcount and res.rowcount > 0:
+                        return {"state": "claimed"}
+
+                    row = conn.execute(text("""
+                        SELECT operacion, entidad_id, status, response_json, created_at,
+                               EXTRACT(EPOCH FROM (NOW() - created_at)) AS age_secs
+                        FROM operaciones_idempotencia
+                        WHERE idempotency_key = :k
+                    """), {"k": key}).mappings().fetchone()
+
+                    if not row:
+                        # Winner released a failed 'processing' claim; loop to re-claim
+                        if time.time() < deadline:
+                            continue
+                        return {"state": "in_progress_timeout"}
+
+                    status = str(row.get("status") or "completed").strip().lower()
+                    meta, resp = self._unwrap_idem_payload(row.get("response_json"))
+
+                    stored_user = str(meta.get("user_id") or "").strip()
+                    stored_op = str(meta.get("op_scope") or "").strip()
+                    stored_hash = str(meta.get("payload_hash") or "").strip()
+
+                    if stored_user and u_id and stored_user != u_id:
+                        return {"state": "forbidden_user"}
+                    if (stored_op and op_s and stored_op != op_s) or (stored_hash and p_hash and stored_hash != p_hash):
+                        return {"state": "conflict_mismatch"}
+
+                    if status == "completed":
+                        if isinstance(resp, dict):
+                            out = dict(resp)
+                            out["idempotent_replay"] = True
+                        else:
+                            out = {"status": "success", "id": row.get("entidad_id"), "idempotent_replay": True}
+                        return {"state": "replay", "response": out, "entidad_id": row.get("entidad_id")}
+
+                    # Still processing in another process/thread: clean up only if abandoned >120s
+                    age_secs = float(row.get("age_secs") or 0.0)
+                    if status == "processing" and age_secs > 120.0:
+                        conn.execute(
+                            text("DELETE FROM operaciones_idempotencia WHERE idempotency_key = :k AND status = 'processing'"),
+                            {"k": key}
+                        )
+                        continue
+
+                if time.time() >= deadline:
+                    return {"state": "in_progress_timeout"}
+                time.sleep(0.06)
+        except Exception as e:
+            if is_connection_error(e):
+                raise DatabaseUnavailableError(f"Sin conexión al validar idempotencia: {e}") from e
+            raise
+
+    def release_processing_claim(self, idempotency_key):
+        """Releases an uncommitted 'processing' claim on validation/error rollback; never touches 'completed' rows."""
+        key = str(idempotency_key or '').strip()[:120]
+        if not key:
+            return
+        try:
+            engine = self.require_engine()
+            with engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM operaciones_idempotencia WHERE idempotency_key = :k AND status = 'processing'"),
+                    {"k": key}
+                )
+        except Exception:
+            pass
+
     def check_idempotency_in_tx(self, conn, idempotency_key):
         if not idempotency_key:
             return None
@@ -680,29 +808,32 @@ class SupabaseService:
         ).mappings().fetchone()
         if not row:
             return None
-        resp = row.get('response_json')
-        if isinstance(resp, str):
-            try:
-                resp = json.loads(resp)
-            except Exception:
-                resp = {"status": "success"}
+        st = str(row.get('status') or 'completed').strip().lower()
+        if st != 'completed':
+            return None
+        _, resp = self._unwrap_idem_payload(row.get('response_json'))
         if isinstance(resp, dict):
             out = dict(resp)
             out["idempotent_replay"] = True
             return out
         return {"status": "success", "id": row.get("entidad_id"), "idempotent_replay": True}
 
-    def record_idempotency_in_tx(self, conn, idempotency_key, operacion, entidad_id, response_dict):
+    def record_idempotency_in_tx(self, conn, idempotency_key, operacion, entidad_id, response_dict, meta=None):
         if not idempotency_key:
             return
         key = str(idempotency_key).strip()[:120]
         if not key:
             return
-        payload_json = json.dumps(response_dict or {"status": "success"}, ensure_ascii=False, default=str)
+        wrapped = self._wrap_idem_payload(response_dict or {"status": "success"}, meta=meta)
+        payload_json = json.dumps(wrapped, ensure_ascii=False, default=str)
         conn.execute(text("""
             INSERT INTO operaciones_idempotencia (idempotency_key, operacion, entidad_id, status, response_json, created_at)
             VALUES (:k, :op, :eid, 'completed', CAST(:rj AS jsonb), NOW())
-            ON CONFLICT (idempotency_key) DO NOTHING
+            ON CONFLICT (idempotency_key) DO UPDATE SET
+                operacion = EXCLUDED.operacion,
+                entidad_id = EXCLUDED.entidad_id,
+                status = 'completed',
+                response_json = EXCLUDED.response_json
         """), {
             "k": key,
             "op": str(operacion or 'operacion')[:100],
@@ -710,7 +841,7 @@ class SupabaseService:
             "rj": payload_json
         })
 
-    def get_idempotency_status(self, idempotency_key):
+    def get_idempotency_status(self, idempotency_key, user_id=None, op_scope=None):
         key = str(idempotency_key or '').strip()[:120]
         if not key:
             return {"found": False, "status": "not_found"}
@@ -723,16 +854,28 @@ class SupabaseService:
                 ).mappings().fetchone()
                 if not row:
                     return {"found": False, "status": "not_found"}
-                resp = row.get('response_json')
-                if isinstance(resp, str):
-                    try:
-                        resp = json.loads(resp)
-                    except Exception:
-                        resp = None
+                st = str(row.get('status') or 'completed').strip().lower()
+                meta, resp = self._unwrap_idem_payload(row.get('response_json'))
+
+                stored_user = str(meta.get('user_id') or '').strip()
+                stored_op = str(meta.get('op_scope') or '').strip()
+                if user_id and stored_user and stored_user != str(user_id).strip():
+                    return {"found": False, "status": "forbidden", "forbidden": True}
+                if op_scope and stored_op and stored_op != str(op_scope).strip():
+                    return {"found": False, "status": "operation_mismatch", "mismatch": True}
+                if st == 'processing':
+                    return {
+                        "found": False,
+                        "status": "processing",
+                        "in_progress": True,
+                        "operacion": row.get('operacion'),
+                        "op_scope": stored_op or None,
+                    }
                 return {
                     "found": True,
-                    "status": row.get('status') or 'completed',
+                    "status": st,
                     "operacion": row.get('operacion'),
+                    "op_scope": stored_op or None,
                     "entidad_id": row.get('entidad_id'),
                     "response": resp,
                     "created_at": self._format_val(row.get('created_at'))
@@ -742,7 +885,7 @@ class SupabaseService:
                 raise DatabaseUnavailableError(f"Sin conexión al verificar estado de operación: {e}") from e
             raise
 
-    def run_write_tx(self, fn, operacion="operacion", idempotency_key=None):
+    def run_write_tx(self, fn, operacion="operacion", idempotency_key=None, idempotency_meta=None):
         """
         Executes `fn(conn)` inside a PostgreSQL transaction with optional idempotency.
         - Pre-write connection failures raise DatabaseUnavailableError (confirmed NOT written).
@@ -782,7 +925,7 @@ class SupabaseService:
                         or result.get("id_movimiento")
                         or ""
                     )
-                    self.record_idempotency_in_tx(conn, idempotency_key, operacion, ent_id, result)
+                    self.record_idempotency_in_tx(conn, idempotency_key, operacion, ent_id, result, meta=idempotency_meta)
 
                 trans.commit()
                 return result

@@ -480,43 +480,51 @@ function editUnidad(uid) {
 }
 
 async function deleteUnidad(uid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Unidad",
-        `¿Estás seguro de eliminar la unidad <b>${uid}</b>? Esta acción no se puede deshacer.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Unidad", `Eliminando ${uid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/maestros/unidad/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: uid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('mu-id-edit') && document.getElementById('mu-id-edit').value === uid) {
-                document.getElementById('mu-id-edit').value = '';
-                const form = document.getElementById('form-unidad');
-                if (form) form.reset();
+    return runConfirmedGuardedAction(
+        `delete-unidad-${uid}`,
+        () => showConfirmModal(
+            "Eliminar Unidad",
+            `¿Estás seguro de eliminar la unidad <b>${uid}</b>? Esta acción no se puede deshacer.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
-            await Promise.all([
-                loadMasterLists(),
-                currentMasterTab === 'unidades' ? switchMasterTab('unidades') : Promise.resolve()
-            ]);
-            showToast(`Unidad ${uid} eliminada correctamente.`);
-        } else {
-            showToast("Error: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar unidad.", "error");
-    } finally {
-        hideLoading();
-    }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Unidad", `Eliminando ${uid} de la base de datos...`);
+            try {
+                const res = await fetch('/api/maestros/unidad/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: uid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    if (document.getElementById('mu-id-edit') && document.getElementById('mu-id-edit').value === uid) {
+                        document.getElementById('mu-id-edit').value = '';
+                        const form = document.getElementById('form-unidad');
+                        if (form) form.reset();
+                    }
+                    await Promise.all([
+                        loadMasterLists(),
+                        currentMasterTab === 'unidades' ? switchMasterTab('unidades') : Promise.resolve()
+                    ]);
+                    showToast(`Unidad ${uid} eliminada correctamente.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) showToast("Error al eliminar unidad.", "error");
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
+    );
 }
 
 function editEmpleado(eid) {
@@ -577,78 +585,94 @@ function editEmpleado(eid) {
 
 async function toggleEstadoEmpleado(eid, nuevoEstado) {
     const accion = nuevoEstado === 'Baja' ? 'dar de baja' : 'reactivar';
-    const confirmed = await showConfirmModal(
-        nuevoEstado === 'Baja' ? "Dar de Baja Personal" : "Reactivar Personal",
-        `¿Deseas ${accion} al empleado <b>${eid}</b>?<br><span class="text-xs text-slate-500">${nuevoEstado === 'Baja' ? 'Al darlo de baja no figurará para liquidaciones de sueldo ni como chofer activo en nuevos viajes, pero se conservará todo su legajo e historial.' : 'El empleado volverá a figurar activo en la nómina y liquidaciones.'}</span>`,
-        {
-            iconClass: nuevoEstado === 'Baja' ? "fa-solid fa-user-slash text-amber-500 text-3xl" : "fa-solid fa-user-check text-emerald-500 text-3xl",
-            confirmText: nuevoEstado === 'Baja' ? "Sí, Dar de Baja" : "Sí, Activar",
-            confirmBtnClass: nuevoEstado === 'Baja' ? "px-5 py-2.5 rounded-xl text-white font-bold bg-amber-600 hover:bg-amber-700 shadow-md transition-all cursor-pointer text-sm" : "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-sm"
-        }
+    return runConfirmedGuardedAction(
+        `toggle-emp-${eid}-${nuevoEstado}`,
+        () => showConfirmModal(
+            nuevoEstado === 'Baja' ? "Dar de Baja Personal" : "Reactivar Personal",
+            `¿Deseas ${accion} al empleado <b>${eid}</b>?<br><span class="text-xs text-slate-500">${nuevoEstado === 'Baja' ? 'Al darlo de baja no figurará para liquidaciones de sueldo ni como chofer activo en nuevos viajes, pero se conservará todo su legajo e historial.' : 'El empleado volverá a figurar activo en la nómina y liquidaciones.'}</span>`,
+            {
+                iconClass: nuevoEstado === 'Baja' ? "fa-solid fa-user-slash text-amber-500 text-3xl" : "fa-solid fa-user-check text-emerald-500 text-3xl",
+                confirmText: nuevoEstado === 'Baja' ? "Sí, Dar de Baja" : "Sí, Activar",
+                confirmBtnClass: nuevoEstado === 'Baja' ? "px-5 py-2.5 rounded-xl text-white font-bold bg-amber-600 hover:bg-amber-700 shadow-md transition-all cursor-pointer text-sm" : "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-sm"
+            }
+        ),
+        async (guard) => {
+            showLoading("Actualizando Estado", `Actualizando estado de ${eid}...`);
+            try {
+                const res = await fetch('/api/maestros/empleado/estado', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: eid, estado: nuevoEstado })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    await Promise.all([
+                        loadMasterLists(),
+                        currentMasterTab === 'empleados' ? switchMasterTab('empleados') : Promise.resolve()
+                    ]);
+                    showToast(`Estado del empleado ${eid} actualizado a '${nuevoEstado}'.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast(json.message || "Error al actualizar estado", "error");
+                }
+            } catch (e) {
+                guard.outcome = (e && e.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!e || !e.unconfirmed) showToast("Error de conexión al actualizar estado.", "error");
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Guardando…' }
     );
-    if (!confirmed) return;
-    showLoading("Actualizando Estado", `Actualizando estado de ${eid}...`);
-    try {
-        const res = await fetch('/api/maestros/empleado/estado', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: eid, estado: nuevoEstado })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await Promise.all([
-                loadMasterLists(),
-                currentMasterTab === 'empleados' ? switchMasterTab('empleados') : Promise.resolve()
-            ]);
-            showToast(`Estado del empleado ${eid} actualizado a '${nuevoEstado}'.`);
-        } else {
-            showToast(json.message || "Error al actualizar estado", "error");
-        }
-    } catch (e) {
-        showToast("Error de conexión al actualizar estado.", "error");
-    } finally {
-        hideLoading();
-    }
 }
 
 async function deleteEmpleado(eid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Personal",
-        `¿Estás seguro de eliminar el empleado <b>${eid}</b>? Se removerá de la nómina.<br><span class="text-xs text-slate-500">Los registros históricos de viajes y liquidaciones pasadas permanecerán archivados.</span>`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Personal", `Eliminando ${eid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/maestros/empleado/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: eid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('me-id-edit') && document.getElementById('me-id-edit').value === eid) {
-                document.getElementById('me-id-edit').value = '';
-                const form = document.getElementById('form-empleado');
-                if (form) form.reset();
+    return runConfirmedGuardedAction(
+        `delete-emp-${eid}`,
+        () => showConfirmModal(
+            "Eliminar Personal",
+            `¿Estás seguro de eliminar el empleado <b>${eid}</b>? Se removerá de la nómina.<br><span class="text-xs text-slate-500">Los registros históricos de viajes y liquidaciones pasadas permanecerán archivados.</span>`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
-            await Promise.all([
-                loadMasterLists(),
-                currentMasterTab === 'empleados' ? switchMasterTab('empleados') : Promise.resolve()
-            ]);
-            showToast(`Personal ${eid} eliminado correctamente.`);
-        } else {
-            showToast("Error: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar personal.", "error");
-    } finally {
-        hideLoading();
-    }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Personal", `Eliminando ${eid} de la base de datos...`);
+            try {
+                const res = await fetch('/api/maestros/empleado/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: eid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    if (document.getElementById('me-id-edit') && document.getElementById('me-id-edit').value === eid) {
+                        document.getElementById('me-id-edit').value = '';
+                        const form = document.getElementById('form-empleado');
+                        if (form) form.reset();
+                    }
+                    await Promise.all([
+                        loadMasterLists(),
+                        currentMasterTab === 'empleados' ? switchMasterTab('empleados') : Promise.resolve()
+                    ]);
+                    showToast(`Personal ${eid} eliminado correctamente.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) showToast("Error al eliminar personal.", "error");
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
+    );
 }
 
 function onClienteSelectChange(clientName, cuitInputId = 'p-cuit') {
@@ -926,43 +950,51 @@ async function editCliente(cid) {
 }
 
 async function deleteCliente(cid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Cliente",
-        `¿Estás seguro de eliminar el cliente <b>${cid}</b>? Esta acción no se puede deshacer.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Cliente", `Eliminando ${cid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/maestros/cliente/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: cid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('mc-id') && document.getElementById('mc-id').value === cid) {
-                document.getElementById('mc-id').value = '';
-                const form = document.getElementById('form-cliente');
-                if (form) form.reset();
+    return runConfirmedGuardedAction(
+        `delete-cliente-${cid}`,
+        () => showConfirmModal(
+            "Eliminar Cliente",
+            `¿Estás seguro de eliminar el cliente <b>${cid}</b>? Esta acción no se puede deshacer.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
-            await Promise.all([
-                loadMasterLists(),
-                currentMasterTab === 'clientes' ? switchMasterTab('clientes') : Promise.resolve()
-            ]);
-            showToast(`Cliente ${cid} eliminado.`);
-        } else {
-            showToast("Error: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar cliente.", "error");
-    } finally {
-        hideLoading();
-    }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Cliente", `Eliminando ${cid} de la base de datos...`);
+            try {
+                const res = await fetch('/api/maestros/cliente/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: cid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    if (document.getElementById('mc-id') && document.getElementById('mc-id').value === cid) {
+                        document.getElementById('mc-id').value = '';
+                        const form = document.getElementById('form-cliente');
+                        if (form) form.reset();
+                    }
+                    await Promise.all([
+                        loadMasterLists(),
+                        currentMasterTab === 'clientes' ? switchMasterTab('clientes') : Promise.resolve()
+                    ]);
+                    showToast(`Cliente ${cid} eliminado.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) showToast("Error al eliminar cliente.", "error");
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
+    );
 }
 
 async function submitUnidad(e) {
@@ -1393,43 +1425,51 @@ async function editProveedor(pid) {
 }
 
 async function deleteProveedor(pid) {
-    const confirmed = await showConfirmModal(
-        "Eliminar Proveedor",
-        `¿Estás seguro de eliminar el proveedor <b>${pid}</b>? Esta acción no se puede deshacer.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Proveedor", `Eliminando ${pid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/maestros/proveedor/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: pid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (document.getElementById('mp-id') && document.getElementById('mp-id').value === pid) {
-                document.getElementById('mp-id').value = '';
-                const form = document.getElementById('form-proveedor');
-                if (form) form.reset();
+    return runConfirmedGuardedAction(
+        `delete-proveedor-${pid}`,
+        () => showConfirmModal(
+            "Eliminar Proveedor",
+            `¿Estás seguro de eliminar el proveedor <b>${pid}</b>? Esta acción no se puede deshacer.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
-            await Promise.all([
-                loadMasterLists(),
-                currentMasterTab === 'proveedores' ? switchMasterTab('proveedores') : Promise.resolve()
-            ]);
-            showToast(`Proveedor ${pid} eliminado.`);
-        } else {
-            showToast("Error: " + json.message, "error");
-        }
-    } catch (err) {
-        showToast("Error al eliminar proveedor.", "error");
-    } finally {
-        hideLoading();
-    }
+        ),
+        async (guard) => {
+            showLoading("Eliminando Proveedor", `Eliminando ${pid} de la base de datos...`);
+            try {
+                const res = await fetch('/api/maestros/proveedor/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id: pid })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    if (document.getElementById('mp-id') && document.getElementById('mp-id').value === pid) {
+                        document.getElementById('mp-id').value = '';
+                        const form = document.getElementById('form-proveedor');
+                        if (form) form.reset();
+                    }
+                    await Promise.all([
+                        loadMasterLists(),
+                        currentMasterTab === 'proveedores' ? switchMasterTab('proveedores') : Promise.resolve()
+                    ]);
+                    showToast(`Proveedor ${pid} eliminado.`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error: " + json.message, "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (!err || !err.unconfirmed) showToast("Error al eliminar proveedor.", "error");
+            } finally {
+                hideLoading();
+            }
+        },
+        { label: 'Eliminando…' }
+    );
 }
 
 // Master Tabs Switcher
@@ -2337,41 +2377,49 @@ async function toggleEstadoUsuario(userId, username = '', estadoActual = 'Activo
         ? "px-5 py-2.5 rounded-xl text-white font-bold bg-amber-600 hover:bg-amber-700 shadow-md transition-all cursor-pointer text-sm"
         : "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-sm";
 
-    const confirmed = await showConfirmModal(
-        `${accion} Usuario`,
-        `¿Estás seguro de ${accion.toLowerCase()} el acceso al sistema para el usuario ${userLabel}?`,
-        {
-            iconClass: iconClass,
-            confirmText: `Sí, ${accion}`,
-            confirmBtnClass: btnClass
-        }
+    return runConfirmedGuardedAction(
+        `toggle-usr-${userId}`,
+        () => showConfirmModal(
+            `${accion} Usuario`,
+            `¿Estás seguro de ${accion.toLowerCase()} el acceso al sistema para el usuario ${userLabel}?`,
+            {
+                iconClass: iconClass,
+                confirmText: `Sí, ${accion}`,
+                confirmBtnClass: btnClass
+            }
+        ),
+        async (guard) => {
+            if (typeof showLoading === 'function') {
+                showLoading(`${accion} Usuario`, `Actualizando estado de ${userId}...`);
+            }
+            try {
+                const res = await fetch('/api/maestros/usuario/toggle_estado', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id_usuario: userId })
+                });
+                const data = await res.json();
+                if (typeof hideLoading === 'function') hideLoading();
+
+                if (data.status === 'success') {
+                    guard.outcome = 'success';
+                    if (typeof showToast === 'function') showToast(data.message, 'success');
+                    await switchMasterTab('usuarios');
+                } else {
+                    guard.outcome = 'rejected';
+                    if (typeof showToast === 'function') showToast(data.message || "Error al modificar estado.", 'error');
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (typeof hideLoading === 'function') hideLoading();
+                console.error("Error al modificar estado:", err);
+                if (!err || !err.unconfirmed) {
+                    if (typeof showToast === 'function') showToast("Error de conexión al modificar estado.", 'error');
+                }
+            }
+        },
+        { label: 'Guardando…' }
     );
-    if (!confirmed) return;
-
-    if (typeof showLoading === 'function') {
-        showLoading(`${accion} Usuario`, `Actualizando estado de ${userId}...`);
-    }
-
-    try {
-        const res = await fetch('/api/maestros/usuario/toggle_estado', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id_usuario: userId })
-        });
-        const data = await res.json();
-        if (typeof hideLoading === 'function') hideLoading();
-
-        if (data.status === 'success') {
-            if (typeof showToast === 'function') showToast(data.message, 'success');
-            await switchMasterTab('usuarios');
-        } else {
-            if (typeof showToast === 'function') showToast(data.message || "Error al modificar estado.", 'error');
-        }
-    } catch (err) {
-        if (typeof hideLoading === 'function') hideLoading();
-        console.error("Error al modificar estado:", err);
-        if (typeof showToast === 'function') showToast("Error de conexión al modificar estado.", 'error');
-    }
 }
 
 async function deleteUsuario(userId, username) {
@@ -2381,41 +2429,49 @@ async function deleteUsuario(userId, username) {
     }
 
     const userLabel = username ? `<b>@${username}</b>` : `<b>${userId}</b>`;
-    const confirmed = await showConfirmModal(
-        "Eliminar Usuario",
-        `¿Estás seguro de eliminar definitivamente al usuario ${userLabel}? Esta acción borrará sus credenciales y no se puede deshacer.`,
-        {
-            iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-            confirmText: "Sí, Eliminar Usuario",
-            confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
-        }
+    return runConfirmedGuardedAction(
+        `delete-usr-${userId}`,
+        () => showConfirmModal(
+            "Eliminar Usuario",
+            `¿Estás seguro de eliminar definitivamente al usuario ${userLabel}? Esta acción borrará sus credenciales y no se puede deshacer.`,
+            {
+                iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
+                confirmText: "Sí, Eliminar Usuario",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
+            }
+        ),
+        async (guard) => {
+            if (typeof showLoading === 'function') {
+                showLoading("Eliminando Usuario", `Eliminando ${userId} de la base de datos...`);
+            }
+            try {
+                const res = await fetch('/api/maestros/usuario/delete', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ id_usuario: userId })
+                });
+                const data = await res.json();
+                if (typeof hideLoading === 'function') hideLoading();
+
+                if (data.status === 'success') {
+                    guard.outcome = 'success';
+                    if (typeof showToast === 'function') showToast(data.message, 'success');
+                    await switchMasterTab('usuarios');
+                } else {
+                    guard.outcome = 'rejected';
+                    if (typeof showToast === 'function') showToast(data.message || "Error al eliminar usuario.", 'error');
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                if (typeof hideLoading === 'function') hideLoading();
+                console.error("Error al eliminar usuario:", err);
+                if (!err || !err.unconfirmed) {
+                    if (typeof showToast === 'function') showToast("Error de conexión al eliminar usuario.", 'error');
+                }
+            }
+        },
+        { label: 'Eliminando…' }
     );
-    if (!confirmed) return;
-
-    if (typeof showLoading === 'function') {
-        showLoading("Eliminando Usuario", `Eliminando ${userId} de la base de datos...`);
-    }
-
-    try {
-        const res = await fetch('/api/maestros/usuario/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id_usuario: userId })
-        });
-        const data = await res.json();
-        if (typeof hideLoading === 'function') hideLoading();
-
-        if (data.status === 'success') {
-            if (typeof showToast === 'function') showToast(data.message, 'success');
-            await switchMasterTab('usuarios');
-        } else {
-            if (typeof showToast === 'function') showToast(data.message || "Error al eliminar usuario.", 'error');
-        }
-    } catch (err) {
-        if (typeof hideLoading === 'function') hideLoading();
-        console.error("Error al eliminar usuario:", err);
-        if (typeof showToast === 'function') showToast("Error de conexión al eliminar usuario.", 'error');
-    }
 }
 
 

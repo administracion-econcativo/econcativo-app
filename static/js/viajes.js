@@ -783,7 +783,7 @@ async function submitAdicionalViaje(e) {
 // Delete viaje and unlink associated presupuesto
 async function confirmarEliminarViaje(vid) {
     if (!vid) return;
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`delete-viaje-${vid}`, () => showConfirmModal(
         "Eliminar Viaje",
         `<div class="text-left space-y-2">
             <p class="text-sm text-slate-700">¿Estás seguro de que deseas eliminar el viaje <b>${vid}</b>?</p>
@@ -794,29 +794,31 @@ async function confirmarEliminarViaje(vid) {
             confirmText: "Sí, Eliminar Viaje",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    showLoading("Eliminando Viaje", `Eliminando ${vid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/viajes/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: vid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            if (typeof loadViajesData === 'function') await loadViajesData();
-            if (typeof loadPresupuestosData === 'function') await loadPresupuestosData();
-            showToast(json.message || `Viaje ${vid} eliminado correctamente.`);
-        } else {
-            showToast("Error al eliminar viaje: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        showLoading("Eliminando Viaje", `Eliminando ${vid} de la base de datos...`);
+        try {
+            const res = await fetch('/api/viajes/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: vid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                if (typeof loadViajesData === 'function') await loadViajesData();
+                if (typeof loadPresupuestosData === 'function') await loadPresupuestosData();
+                showToast(json.message || `Viaje ${vid} eliminado correctamente.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al eliminar viaje: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error de conexión al eliminar viaje.", "error");
+        } finally {
+            hideLoading();
         }
-    } catch (err) {
-        showToast("Error de conexión al eliminar viaje.", "error");
-    } finally {
-        hideLoading();
-    }
+    });
 }
 
 

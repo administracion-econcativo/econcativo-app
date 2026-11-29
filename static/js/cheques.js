@@ -631,6 +631,7 @@ function openRevertirChequeModal(cid) {
 
 async function submitRevertirCheque(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const cid = document.getElementById('rev-chq-id').value;
     const accion = document.querySelector('input[name="rev-accion"]:checked')?.value || 'rechazado_pendiente';
     const motivoSelect = document.getElementById('rev-chq-motivo').value;
@@ -644,14 +645,18 @@ async function submitRevertirCheque(e) {
         motivo: fullMotivo
     };
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     try {
         const res = await fetch('/api/cheques/revertir', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-cheque-revertir');
             await loadChequesData();
             await loadDashboardData();
@@ -661,11 +666,15 @@ async function submitRevertirCheque(e) {
                 showToast(`Estado del cheque ${cid} actualizado a '${json.estado}'.`);
             }
         } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             showToast("Error al revertir cheque: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         console.error("Error al revertir cheque:", err);
         showToast("Error de conexión con el servidor.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 
@@ -699,6 +708,7 @@ function toggleRegNuevoChequeFields() {
 
 async function submitRegularizarCheque(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const cid = document.getElementById('reg-chq-id').value;
     const payload = {
         id: cid,
@@ -713,32 +723,40 @@ async function submitRegularizarCheque(e) {
         observaciones: document.getElementById('reg-obs').value
     };
 
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
     try {
         const res = await fetch('/api/cheques/regularizar', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-cheque-regularizar');
             await loadChequesData();
             await loadIngresosData();
             await loadDashboardData();
             showToast(`Cheque ${cid} regularizado con éxito (${json.estado}).`);
         } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             showToast("Error al regularizar cheque: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         console.error("Error al regularizar cheque:", err);
         showToast("Error de conexión con el servidor.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
     }
 }
 
 
 
 async function representarCheque(cid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`representar-cheque-${cid}`, () => showConfirmModal(
         "Re-presentar Cheque",
         `¿Confirmas re-presentar el cheque <b>${cid}</b> al banco para un segundo intento de cobro?`,
         {
@@ -746,29 +764,31 @@ async function representarCheque(cid) {
             confirmText: "Sí, Re-presentar",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-amber-500 hover:bg-amber-600 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    try {
-        const res = await fetch('/api/cheques/representar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: cid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            showToast(`Cheque ${cid} marcado como 'En Re-presentación Bancaria'.`);
-        } else {
-            showToast("Error: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        try {
+            const res = await fetch('/api/cheques/representar', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: cid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                showToast(`Cheque ${cid} marcado como 'En Re-presentación Bancaria'.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al conectar con el servidor.", "error");
         }
-    } catch (err) {
-        showToast("Error al conectar con el servidor.", "error");
-    }
+    });
 }
 
 async function acreditarSegundaVuelta(cid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`acreditar-cheque-${cid}`, () => showConfirmModal(
         "Acreditar Cheque en 2° Intento",
         `¿Confirmas que el cheque <b>${cid}</b> fue cobrado/acreditado exitosamente en el segundo intento de depósito bancario?`,
         {
@@ -776,29 +796,31 @@ async function acreditarSegundaVuelta(cid) {
             confirmText: "Sí, Acreditar Cobro",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    try {
-        const res = await fetch('/api/cheques/regularizar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: cid, metodo: 'acreditado', concepto: `Acreditación exitosa en 2° intento de re-presentación del cheque ${cid}` })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            showToast(`Cheque ${cid} acreditado y cobrado exitosamente en 2° intento.`);
-        } else {
-            showToast("Error: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        try {
+            const res = await fetch('/api/cheques/regularizar', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: cid, metodo: 'acreditado', concepto: `Acreditación exitosa en 2° intento de re-presentación del cheque ${cid}` })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                showToast(`Cheque ${cid} acreditado y cobrado exitosamente en 2° intento.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al conectar con el servidor.", "error");
         }
-    } catch (err) {
-        showToast("Error al conectar con el servidor.", "error");
-    }
+    });
 }
 
 async function marcarIncobrableCheque(cid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`incobrable-cheque-${cid}`, () => showConfirmModal(
         "Marcar como Incobrable",
         `¿Estás seguro de marcar el cheque <b>${cid}</b> como Anulado / Incobrable?`,
         {
@@ -806,29 +828,31 @@ async function marcarIncobrableCheque(cid) {
             confirmText: "Marcar Incobrable",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-700 hover:bg-rose-800 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    try {
-        const res = await fetch('/api/cheques/incobrable', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: cid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            showToast(`Cheque ${cid} registrado como Anulado / Incobrable.`, "error");
-        } else {
-            showToast("Error: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        try {
+            const res = await fetch('/api/cheques/incobrable', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: cid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                showToast(`Cheque ${cid} registrado como Anulado / Incobrable.`, "error");
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al conectar con el servidor.", "error");
         }
-    } catch (err) {
-        showToast("Error al conectar con el servidor.", "error");
-    }
+    });
 }
 
 async function restaurarChequeDisponible(cid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`restaurar-cheque-${cid}`, () => showConfirmModal(
         "Restaurar Cheque a Cartera",
         `¿Deseas restaurar el cheque <b>${cid}</b> a <b>Disponible</b> en cartera?`,
         {
@@ -836,33 +860,35 @@ async function restaurarChequeDisponible(cid) {
             confirmText: "Restaurar a Disponible",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    try {
-        const res = await fetch('/api/cheques/revertir', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                id: cid,
-                accion: 'disponible',
-                motivo: 'Restaurado a Cartera Disponible'
-            })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            showToast(`Cheque ${cid} restaurado a Disponible en Cartera.`, "success");
-        } else {
-            showToast("Error: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        try {
+            const res = await fetch('/api/cheques/revertir', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({
+                    id: cid,
+                    accion: 'disponible',
+                    motivo: 'Restaurado a Cartera Disponible'
+                })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                showToast(`Cheque ${cid} restaurado a Disponible en Cartera.`, "success");
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error al conectar con el servidor.", "error");
         }
-    } catch (err) {
-        showToast("Error al conectar con el servidor.", "error");
-    }
+    });
 }
 
 async function deleteCheque(cid) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`delete-cheque-${cid}`, () => showConfirmModal(
         "Eliminar Cheque",
         `¿Estás seguro de eliminar el cheque <b>${cid}</b> de la cartera?`,
         {
@@ -870,29 +896,32 @@ async function deleteCheque(cid) {
             confirmText: "Sí, Eliminar",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-    showLoading("Eliminando Cheque", `Eliminando ${cid} de la base de datos...`);
-    try {
-        const res = await fetch('/api/cheques/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: cid })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadChequesData();
-            await loadEgresosData();
-            await loadDashboardData();
-            showToast(`Cheque ${cid} eliminado.`);
-        } else {
-            showToast("Error al eliminar cheque: " + (json.message || 'Error desconocido'), "error");
+    ), async (guard) => {
+        showLoading("Eliminando Cheque", `Eliminando ${cid} de la base de datos...`);
+        try {
+            const res = await fetch('/api/cheques/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ id: cid })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadChequesData();
+                await loadEgresosData();
+                await loadDashboardData();
+                showToast(`Cheque ${cid} eliminado.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al eliminar cheque: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            showToast("Error de conexión al eliminar cheque.", "error");
+        } finally {
+            hideLoading();
         }
-    } catch (err) {
-        showToast("Error de conexión al eliminar cheque.", "error");
-    } finally {
-        hideLoading();
-    }
+    });
 }
 
 // EMISIÓN & MANEJO DE CHEQUES PROPIOS (CHEQUERA)

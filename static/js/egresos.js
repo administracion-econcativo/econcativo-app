@@ -551,63 +551,74 @@ function loadCustomEgresoCategorias() {
 }
 
 async function promptAgregarCategoriaEgreso() {
-    const nuevaCat = await showPromptModal({
-        title: "Nueva Categoría de Gasto",
-        message: "Crea una categoría personalizada para clasificar los egresos de la empresa.",
-        label: "Nombre de la Categoría *",
-        placeholder: "Ej: Alquiler Oficina, Impuestos Municipales, Servicios...",
-        iconClass: "fa-solid fa-tags text-rose-600 text-xl",
-        confirmText: "Agregar Categoría",
-        errorMessage: "Por favor, ingresa el nombre de la categoría."
-    });
-
-    if (!nuevaCat || !nuevaCat.trim()) return;
-
-    const nombreCat = nuevaCat.trim();
-
-    // Persistir directamente en backend (Base de Datos Supabase y Excel)
-    try {
-        const res = await fetch('/api/categorias/add', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ categoria: nombreCat })
-        });
-        const json = await res.json();
-        if (json.status !== 'success') {
-            showToast("Advertencia: No se pudo guardar en base de datos: " + (json.message || ''), "warning");
-        }
-    } catch (err) {
-        console.error("Error al persistir categoría en backend:", err);
-    }
-
-    // Recargar maestros desde la base de datos para sincronizar todos los selects de inmediato
-    if (typeof loadMasterLists === 'function') {
-        await loadMasterLists();
-    } else {
-        const allCats = getUnifiedCategoriasList([nombreCat]);
-        const targetSelectIds = ['e-categoria', 'filter-egresos-categoria', 'o-tipo-insumo', 'filter-ord-tipo', 'mp-rubro'];
-        targetSelectIds.forEach(sId => {
-            const el = document.getElementById(sId);
-            if (el) {
-                const placeholder = (sId === 'filter-egresos-categoria') ? 'Todos los Rubros / Categorías' :
-                                   (sId === 'filter-ord-tipo') ? 'Todos los Insumos / Rubros' :
-                                   (sId === 'mp-rubro') ? 'Seleccione Tipo de Proveedor...' :
-                                   (sId === 'o-tipo-insumo') ? 'Seleccionar Tipo de Insumo / Rubro...' :
-                                   'Seleccionar Categoría...';
-
-                el.innerHTML = `<option value="">${placeholder}</option>` +
-                    allCats.map(c => `<option value="${c}">${c}</option>`).join('');
+    let nombreCat = '';
+    return runConfirmedGuardedAction(
+        'add-categoria-egreso',
+        async () => {
+            const nuevaCat = await showPromptModal({
+                title: "Nueva Categoría de Gasto",
+                message: "Crea una categoría personalizada para clasificar los egresos de la empresa.",
+                label: "Nombre de la Categoría *",
+                placeholder: "Ej: Alquiler Oficina, Impuestos Municipales, Servicios...",
+                iconClass: "fa-solid fa-tags text-rose-600 text-xl",
+                confirmText: "Agregar Categoría",
+                errorMessage: "Por favor, ingresa el nombre de la categoría."
+            });
+            if (!nuevaCat || !nuevaCat.trim()) return false;
+            nombreCat = nuevaCat.trim();
+            return true;
+        },
+        async (guard) => {
+            try {
+                const res = await fetch('/api/categorias/add', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ categoria: nombreCat })
+                });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Advertencia: No se pudo guardar en base de datos: " + (json.message || ''), "warning");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                console.error("Error al persistir categoría en backend:", err);
+                if (err && err.unconfirmed) return;
             }
-        });
-    }
 
-    const sel = document.getElementById('e-categoria');
-    if (sel) {
-        sel.value = nombreCat;
-        if (typeof onEgresoCategoriaChanged === 'function') onEgresoCategoriaChanged();
-    }
+            // Recargar maestros desde la base de datos para sincronizar todos los selects de inmediato
+            if (typeof loadMasterLists === 'function') {
+                await loadMasterLists();
+            } else {
+                const allCats = getUnifiedCategoriasList([nombreCat]);
+                const targetSelectIds = ['e-categoria', 'filter-egresos-categoria', 'o-tipo-insumo', 'filter-ord-tipo', 'mp-rubro'];
+                targetSelectIds.forEach(sId => {
+                    const el = document.getElementById(sId);
+                    if (el) {
+                        const placeholder = (sId === 'filter-egresos-categoria') ? 'Todos los Rubros / Categorías' :
+                                           (sId === 'filter-ord-tipo') ? 'Todos los Insumos / Rubros' :
+                                           (sId === 'mp-rubro') ? 'Seleccione Tipo de Proveedor...' :
+                                           (sId === 'o-tipo-insumo') ? 'Seleccionar Tipo de Insumo / Rubro...' :
+                                           'Seleccionar Categoría...';
 
-    showToast(`¡Categoría "${nombreCat}" guardada en la base de datos y disponible en todos los selectores!`);
+                        el.innerHTML = `<option value="">${placeholder}</option>` +
+                            allCats.map(c => `<option value="${c}">${c}</option>`).join('');
+                    }
+                });
+            }
+
+            const sel = document.getElementById('e-categoria');
+            if (sel) {
+                sel.value = nombreCat;
+                if (typeof onEgresoCategoriaChanged === 'function') onEgresoCategoriaChanged();
+            }
+
+            showToast(`¡Categoría "${nombreCat}" guardada en la base de datos y disponible en todos los selectores!`);
+        },
+        { label: 'Guardando…' }
+    );
 }
 
 function onEgresoCategoriaChanged() {

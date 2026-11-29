@@ -257,59 +257,72 @@ async function submitSaldosIniciales(e) {
 }
 
 async function promptAgregarNuevoBanco(targetSelectId = null) {
-    const nuevoBanco = await showPromptModal({
-        title: "Nuevo Banco / Cuenta de Tesorería",
-        message: "Ingresá el nombre del banco o cuenta corriente para darlo de alta en el sistema.",
-        label: "Nombre del Banco / Cuenta *",
-        placeholder: "Ej: Banco Santander, Banco BBVA, Banco Nación...",
-        iconClass: "fa-solid fa-building-columns text-emerald-600 text-xl",
-        confirmText: "Crear Banco",
-        confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-xs flex items-center gap-1.5",
-        errorMessage: "Por favor, ingresá el nombre del banco."
-    });
-
-    if (!nuevoBanco || !nuevoBanco.trim()) return;
-    const nombreBanco = nuevoBanco.trim();
-
-    try {
-        const res = await fetch('/api/tesoreria/account/add', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                nombre: nombreBanco,
-                banco: nombreBanco,
-                tipo: 'Banco',
-                saldo_inicial: 0
-            })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadTesoreriaData();
-            if (typeof loadMasterLists === 'function') await loadMasterLists();
-
-            // Auto-select in the target select if specified
-            if (targetSelectId) {
-                const targetEl = document.getElementById(targetSelectId);
-                if (targetEl) {
-                    targetEl.value = nombreBanco;
-                    if (targetSelectId === 'e-cuenta-tesoreria' && typeof toggleMedioPagoEgresoDirecto === 'function') {
-                        toggleMedioPagoEgresoDirecto();
-                    }
-                }
-            } else {
-                ['chqp-banco', 'e-cuenta-tesoreria', 'o-cuenta-tesoreria', 'pago-cc-cuenta-tesoreria'].forEach(sId => {
-                    const el = document.getElementById(sId);
-                    if (el && Array.from(el.options).some(o => o.value === nombreBanco)) el.value = nombreBanco;
+    let nombreBanco = '';
+    return runConfirmedGuardedAction(
+        `add-banco-${targetSelectId || 'default'}`,
+        async () => {
+            const nuevoBanco = await showPromptModal({
+                title: "Nuevo Banco / Cuenta de Tesorería",
+                message: "Ingresá el nombre del banco o cuenta corriente para darlo de alta en el sistema.",
+                label: "Nombre del Banco / Cuenta *",
+                placeholder: "Ej: Banco Santander, Banco BBVA, Banco Nación...",
+                iconClass: "fa-solid fa-building-columns text-emerald-600 text-xl",
+                confirmText: "Crear Banco",
+                confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-emerald-600 hover:bg-emerald-700 shadow-md transition-all cursor-pointer text-xs flex items-center gap-1.5",
+                errorMessage: "Por favor, ingresá el nombre del banco."
+            });
+            if (!nuevoBanco || !nuevoBanco.trim()) return false;
+            nombreBanco = nuevoBanco.trim();
+            return true;
+        },
+        async (guard) => {
+            try {
+                const res = await fetch('/api/tesoreria/account/add', {
+                    method: 'POST',
+                    headers: guard.headers({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        nombre: nombreBanco,
+                        banco: nombreBanco,
+                        tipo: 'Banco',
+                        saldo_inicial: 0
+                    })
                 });
+                const json = await res.json();
+                if (json.status === 'success') {
+                    guard.outcome = 'success';
+                    await loadTesoreriaData();
+                    if (typeof loadMasterLists === 'function') await loadMasterLists();
+
+                    // Auto-select in the target select if specified
+                    if (targetSelectId) {
+                        const targetEl = document.getElementById(targetSelectId);
+                        if (targetEl) {
+                            targetEl.value = nombreBanco;
+                            if (targetSelectId === 'e-cuenta-tesoreria' && typeof toggleMedioPagoEgresoDirecto === 'function') {
+                                toggleMedioPagoEgresoDirecto();
+                            }
+                        }
+                    } else {
+                        ['chqp-banco', 'e-cuenta-tesoreria', 'o-cuenta-tesoreria', 'pago-cc-cuenta-tesoreria'].forEach(sId => {
+                            const el = document.getElementById(sId);
+                            if (el && Array.from(el.options).some(o => o.value === nombreBanco)) el.value = nombreBanco;
+                        });
+                    }
+                    showToast(`¡Banco "${nombreBanco}" registrado y seleccionado con éxito!`);
+                } else {
+                    guard.outcome = 'rejected';
+                    showToast("Error al crear banco: " + (json.message || ''), "error");
+                }
+            } catch (err) {
+                guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
+                console.error("Error al crear banco:", err);
+                if (!err || !err.unconfirmed) {
+                    showToast("Error de conexión al registrar el banco.", "error");
+                }
             }
-            showToast(`¡Banco "${nombreBanco}" registrado y seleccionado con éxito!`);
-        } else {
-            showToast("Error al crear banco: " + (json.message || ''), "error");
-        }
-    } catch (err) {
-        console.error("Error al crear banco:", err);
-        showToast("Error de conexión al registrar el banco.", "error");
-    }
+        },
+        { label: 'Guardando…' }
+    );
 }
 
 async function submitNuevaCuentaTesoreria(e) {
@@ -365,7 +378,7 @@ async function submitNuevaCuentaTesoreria(e) {
 }
 
 async function deleteCuentaTesoreria(accountId, accountName) {
-    const confirmed = await showConfirmModal(
+    return await runConfirmedGuardedAction(`delete-cuenta-${accountId}`, () => showConfirmModal(
         "Eliminar Cuenta de Tesorería",
         `¿Está seguro de eliminar la cuenta <b>"${accountName}"</b>? Esta acción no se puede deshacer.`,
         {
@@ -373,30 +386,32 @@ async function deleteCuentaTesoreria(accountId, accountName) {
             confirmText: "Sí, Eliminar",
             confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
         }
-    );
-    if (!confirmed) return;
-
-    showLoading("Eliminando Cuenta", `Eliminando "${accountName}" de Tesorería...`);
-    try {
-        const res = await fetch('/api/tesoreria/account/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ account_id: accountId })
-        });
-        const json = await res.json();
-        if (json.status === 'success') {
-            await loadTesoreriaData();
-            if (typeof loadMasterLists === 'function') await loadMasterLists();
-            showToast(`Cuenta "${accountName}" eliminada correctamente.`);
-        } else {
-            showToast("Error al eliminar la cuenta: " + json.message, "error");
+    ), async (guard) => {
+        showLoading("Eliminando Cuenta", `Eliminando "${accountName}" de Tesorería...`);
+        try {
+            const res = await fetch('/api/tesoreria/account/delete', {
+                method: 'POST',
+                headers: guard.headers({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ account_id: accountId })
+            });
+            const json = await res.json();
+            if (res.ok && json.status === 'success') {
+                markGuardOutcome(guard, 'success');
+                await loadTesoreriaData();
+                if (typeof loadMasterLists === 'function') await loadMasterLists();
+                showToast(`Cuenta "${accountName}" eliminada correctamente.`);
+            } else {
+                if (!guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+                showToast("Error al eliminar la cuenta: " + (json.message || 'Error desconocido'), "error");
+            }
+        } catch (err) {
+            if (!guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+            console.error("Error al eliminar cuenta:", err);
+            showToast("Error de conexión al eliminar la cuenta.", "error");
+        } finally {
+            hideLoading();
         }
-    } catch (err) {
-        console.error("Error al eliminar cuenta:", err);
-        showToast("Error de conexión al eliminar la cuenta.", "error");
-    } finally {
-        hideLoading();
-    }
+    });
 }
 
 async function submitGastosBancarios(e) {
