@@ -161,6 +161,7 @@ def check_authentication():
             return jsonify(claim.get('response') or {"status": "success", "idempotent_replay": True}), 200
         if state == 'claimed':
             g._idem_claim_key = idem_key
+            g._idem_claim_token = claim.get('claim_token')
             db.set_request_idempotency_key(idem_key, meta=idem_meta)
     else:
         db.set_request_idempotency_key(idem_key)
@@ -168,10 +169,12 @@ def check_authentication():
 @app.teardown_request
 def clear_request_idempotency(exception=None):
     claim_key = getattr(g, '_idem_claim_key', None)
+    claim_token = getattr(g, '_idem_claim_token', None)
     if claim_key:
         g._idem_claim_key = None
-        # Solo elimina si quedó en estado 'processing' (nunca borra operaciones 'completed')
-        db._db().release_processing_claim(claim_key)
+        g._idem_claim_token = None
+        # Solo elimina si quedó en estado 'processing' con el token de este worker (nunca borra 'completed' ni otro worker)
+        db._db().release_processing_claim(claim_key, claim_token=claim_token)
     held_key = getattr(g, '_held_idem_lock_key', None)
     if held_key:
         g._held_idem_lock_key = None
