@@ -399,7 +399,6 @@ async function confirmarEliminarFactura(iid) {
 
 // ==================== CARGAR FACTURA DIRECTA / HISTÓRICA ====================
 function openNuevaFacturaDirectaModal() {
-    _fdLastEdited = 'neto';
     const form = document.getElementById('form-factura-directa');
     if (form) form.reset();
 
@@ -457,21 +456,12 @@ function openNuevaFacturaDirectaModal() {
 
 let _fdLastEdited = 'neto';
 
-function _getFacturaDirectaIvaPct() {
-    const raw = document.getElementById('fd-iva-pct')?.value;
-    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
-        const parsed = parseFloat(raw);
-        if (!isNaN(parsed)) return parsed;
-    }
-    return 21.0;
-}
-
 function calcFacturaDirectaFromNeto() {
     _fdLastEdited = 'neto';
     const netoInput = document.getElementById('fd-neto');
     const totInput = document.getElementById('fd-total');
     const ivaEl = document.getElementById('fd-iva-calc');
-    const pct = _getFacturaDirectaIvaPct();
+    const pct = parseFloat(document.getElementById('fd-iva-pct')?.value) || 0.0;
 
     const neto = parseFloat(netoInput?.value) || 0.0;
     if (neto <= 0) {
@@ -492,7 +482,7 @@ function calcFacturaDirectaFromTotal() {
     const netoInput = document.getElementById('fd-neto');
     const totInput = document.getElementById('fd-total');
     const ivaEl = document.getElementById('fd-iva-calc');
-    const pct = _getFacturaDirectaIvaPct();
+    const pct = parseFloat(document.getElementById('fd-iva-pct')?.value) || 0.0;
 
     const total = parseFloat(totInput?.value) || 0.0;
     if (total <= 0) {
@@ -557,8 +547,10 @@ async function submitNuevaFacturaDirecta(e) {
     const actividad = (document.getElementById('fd-actividad')?.value || '').trim() || 'Facturación Directa';
     const neto = parseFloat(document.getElementById('fd-neto')?.value) || 0.0;
     const total_input = parseFloat(document.getElementById('fd-total')?.value) || 0.0;
-    const iva_pct = _getFacturaDirectaIvaPct();
-    const total_payload = (iva_pct === 0)
+    const rawIvaPct = document.getElementById('fd-iva-pct')?.value;
+    const iva_pct = parseFloat(rawIvaPct) || 0.0;
+    const isExplicitZeroIva = rawIvaPct !== undefined && rawIvaPct !== null && String(rawIvaPct).trim() !== '' && parseFloat(rawIvaPct) === 0;
+    const total_payload = isExplicitZeroIva
         ? Math.round(neto * 100) / 100
         : (total_input > 0 ? total_input : undefined);
     const obs = (document.getElementById('fd-obs')?.value || '').trim();

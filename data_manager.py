@@ -1152,8 +1152,8 @@ class DataManager:
         raw_iva_pct = idata.get('iva_pct')
         has_explicit_iva_pct = raw_iva_pct is not None and str(raw_iva_pct).strip() != ''
         pct_val = (float(raw_iva_pct) if has_explicit_iva_pct else 21.0) if neto_val is not None else None
-        iva_amt = round(neto_val * (pct_val / 100.0), 2) if neto_val is not None else None
-        total_val = round(neto_val + iva_amt, 2) if neto_val is not None else None
+        iva_amt = (neto_val * (pct_val / 100.0)) if neto_val is not None else None
+        total_val = (neto_val + iva_amt) if neto_val is not None else None
 
         def _tx(conn):
             res = conn.execute(text("""
