@@ -1638,6 +1638,37 @@ class DataManager:
 
         return [(dt_cobro_fallback, effective_total)]
 
+    def enrich_ingresos_effective_cobrado(self, ingresos_rows, viajes_rows=None):
+        """
+        Annotates each INGRESOS row with `'Cobrado efectivo'` reusing the exact verifiable
+        effective-collections logic (`_extract_effective_cobro_events`) used by Inicio/Dashboard.
+        Preserves stored per-invoice fields (`Importe cobrado`, `Total`, `Saldo`, receipts) intact.
+        Returns `(enriched_rows, total_cobrado_efectivo)`.
+        """
+        rows_list = ingresos_rows or []
+        if not rows_list:
+            return rows_list, 0.0
+        if viajes_rows is None:
+            _, viajes_rows = self.get_sheet_data('VIAJES')
+
+        entrega_cc_ids = self._get_entrega_cc_ids(rows_list)
+        viaje_adelantos_map = self._get_viaje_adelantos_map(rows_list)
+        ingreso_to_viaje = self._build_ingreso_to_viaje_map(viajes_rows)
+        parse_identity = lambda s: s
+
+        total_efectivo = 0.0
+        for r in rows_list:
+            events = self._extract_effective_cobro_events(
+                r, entrega_cc_ids, viaje_adelantos_map, ingreso_to_viaje, parse_identity
+            )
+            eff = round(sum(amt for _, amt in events), 2)
+            r['Cobrado efectivo'] = eff
+            st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').strip().upper()
+            if st == 'COBRADO' or 'PARCIAL' in st:
+                total_efectivo += eff
+
+        return rows_list, round(total_efectivo, 2)
+
     def _group_ingresos_by_recibo(self, rows, cc_rows=None, chq_rows=None, all_ingresos_rows=None, viajes_rows=None):
         """
         Groups ingresos rows sharing a Cobranza Múltiple reference (REC-...) so the shared

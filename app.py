@@ -229,6 +229,14 @@ def api_get_sheet(sheet_name):
             return jsonify({"status": "success", "headers": headers, "rows": rows})
 
         headers, rows = db.get_sheet_data(s_upper)
+        if s_upper == 'INGRESOS':
+            rows, total_cobrado_efectivo = db.enrich_ingresos_effective_cobrado(rows)
+            return jsonify({
+                "status": "success",
+                "headers": headers,
+                "rows": rows,
+                "total_cobrado_efectivo": total_cobrado_efectivo
+            })
         return jsonify({"status": "success", "headers": headers, "rows": rows})
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise

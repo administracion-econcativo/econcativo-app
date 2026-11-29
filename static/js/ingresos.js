@@ -43,6 +43,8 @@ async function loadIngresosData() {
         if (json.status !== 'success' || !json.rows.length) {
             document.getElementById('tbody-ingresos').innerHTML = `<tr><td colspan="8" class="text-center py-6 text-slate-400">No hay cobros registrados en Ingresos.</td></tr>`;
             document.getElementById('counter-ingresos').innerText = '0 registros';
+            const sumTotalEl = document.getElementById('ingresos-sum-total');
+            if (sumTotalEl) sumTotalEl.innerText = formatARS(0);
             renderPaginationBar('ingresos', 'pagination-ingresos', { totalItems: 0 });
             currentIngresos = [];
             return;
@@ -70,13 +72,25 @@ function renderIngresosTable(rows) {
 
     let totalIngresado = 0;
     rows.forEach(r => {
-        const total = parseFloat(getRowProp(r, ['Total']) || 0);
-        const cobradoAmt = parseFloat(getRowProp(r, ['Importe cobrado']) || total);
         const st = str(getRowProp(r, ['Estado cobro'])).trim().toUpperCase();
         if (st === 'COBRADO' || st.includes('PARCIAL')) {
+            const hasEff = r && Object.prototype.hasOwnProperty.call(r, 'Cobrado efectivo')
+                && r['Cobrado efectivo'] !== undefined
+                && r['Cobrado efectivo'] !== null
+                && r['Cobrado efectivo'] !== '';
+            if (hasEff) {
+                const effNum = Number(r['Cobrado efectivo']);
+                if (!isNaN(effNum)) {
+                    totalIngresado += effNum;
+                    return;
+                }
+            }
+            const total = parseFloat(getRowProp(r, ['Total']) || 0);
+            const cobradoAmt = parseFloat(getRowProp(r, ['Importe cobrado']) || total);
             totalIngresado += cobradoAmt;
         }
     });
+    totalIngresado = Math.round(totalIngresado * 100) / 100;
 
     if (sumTotalEl) {
         sumTotalEl.innerText = formatARS(totalIngresado);
