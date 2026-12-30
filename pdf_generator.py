@@ -2158,6 +2158,7 @@ def generate_resumen_proveedor_pdf(summary_data):
 
 def generate_estado_general_cc_pdf(data):
     """Generates consolidated General Statement PDF for all Clients and Suppliers Cuentas Corrientes."""
+    from xml.sax.saxutils import escape as _xml_esc
     buffer = BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -2278,8 +2279,8 @@ def generate_estado_general_cc_pdf(data):
                 sal_txt = "$0.00"
                 est_txt = "<font color='#475569'><b>Al día</b></font>"
             cli_rows.append([
-                Paragraph(str(c.get('nombre') or '-'), cell_b),
-                Paragraph(str(c.get('cuit') or '-'), cell_l),
+                Paragraph(_xml_esc(str(c.get('nombre') or '-')), cell_b),
+                Paragraph(_xml_esc(str(c.get('cuit') or '-')), cell_l),
                 Paragraph(f"${float(c.get('total_debe', 0.0) or 0.0):,.2f}", cell_r),
                 Paragraph(f"${float(c.get('total_haber', 0.0) or 0.0):,.2f}", cell_r),
                 Paragraph(sal_txt, cell_r),
@@ -2347,12 +2348,12 @@ def generate_estado_general_cc_pdf(data):
                 est_txt += f"<br/><font size=6.7 color='#B91C1C'><b>(!) Doc. sin atribuir ({docs_lbl})</b></font>"
             elif req_rev and cant_atrib_amb == 0:
                 est_txt += "<br/><font size=6.7 color='#B45309'><b>(*) Requiere revisión</b></font>"
-            pid_lbl = str(p.get('id_proveedor') or '').strip()
-            p_nom = str(p.get('nombre') or '-')
+            pid_lbl = _xml_esc(str(p.get('id_proveedor') or '').strip())
+            p_nom = _xml_esc(str(p.get('nombre') or '-'))
             p_nom_txt = f"{p_nom}<br/><font size=6.8 color='#64748B'>{pid_lbl}</font>" if pid_lbl else p_nom
             prov_rows.append([
                 Paragraph(p_nom_txt, cell_b),
-                Paragraph(str(p.get('cuit') or '-'), cell_l),
+                Paragraph(_xml_esc(str(p.get('cuit') or '-')), cell_l),
                 Paragraph(f"${float(p.get('total_comprado', 0.0) or 0.0):,.2f}", cell_r),
                 Paragraph(f"${float(p.get('total_pagado', 0.0) or 0.0):,.2f}", cell_r),
                 Paragraph(sal_txt, cell_r),
@@ -2405,16 +2406,16 @@ def generate_estado_general_cc_pdf(data):
             Paragraph("<b>Coincidencias / Revisión</b>", th_style),
         ]]
         for a in amb_list:
-            atrib_lbl = str(a.get('atribuido_a') or 'Sin atribuir (pendiente)')
+            atrib_lbl = _xml_esc(str(a.get('atribuido_a') or 'Sin atribuir (pendiente)'))
             if not a.get('atribuido_id'):
                 atrib_lbl = f"<font color='#B91C1C'><b>{atrib_lbl}</b></font>"
             amb_rows.append([
-                Paragraph(f"<b>{a.get('id_doc') or '-'}</b><br/><font size=6.8 color='#64748B'>{a.get('origen') or ''}</font>", cell_l),
+                Paragraph(f"<b>{_xml_esc(str(a.get('id_doc') or '-'))}</b><br/><font size=6.8 color='#64748B'>{_xml_esc(str(a.get('origen') or ''))}</font>", cell_l),
                 Paragraph(_format_date_ar(a.get('fecha'), default='-'), cell_l),
-                Paragraph(str(a.get('nombre_registrado') or '-'), cell_b),
+                Paragraph(_xml_esc(str(a.get('nombre_registrado') or '-')), cell_b),
                 Paragraph(f"${float(a.get('monto', 0.0) or 0.0):,.2f}", cell_r),
                 Paragraph(atrib_lbl, cell_l),
-                Paragraph(str(a.get('motivo') or '-'), cell_l),
+                Paragraph(_xml_esc(str(a.get('motivo') or '-')), cell_l),
             ])
         if tot_amb_unalloc > 0.01:
             amb_rows.append([

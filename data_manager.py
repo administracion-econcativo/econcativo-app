@@ -8600,10 +8600,23 @@ class DataManager:
         }
 
     # CUENTAS CORRIENTES DE CLIENTES MODULE
-    def get_cuenta_corriente_cliente(self, cliente_nombre, fecha_desde=None, fecha_hasta=None):
+    def get_cuenta_corriente_cliente(self, cliente_nombre, fecha_desde=None, fecha_hasta=None, _preloaded=None):
         """Returns chronological statement of account (Libro Mayor) for a specific client (100% Supabase)."""
         from sqlalchemy import text
-        _, raw_rows = self.get_sheet_data('CUENTAS_CORRIENTES')
+        if _preloaded is not None:
+            raw_rows = _preloaded['cc_rows']
+            ing_rows = _preloaded['ing_rows']
+            viajes_cc_rows = _preloaded['viajes_cc_rows']
+            viaje_adelantos_cc_map = _preloaded['viaje_adelantos_cc_map']
+            ingreso_to_viaje_cc = _preloaded['ingreso_to_viaje_cc']
+            entrega_cc_ids = _preloaded['entrega_cc_ids']
+        else:
+            _, raw_rows = self.get_sheet_data('CUENTAS_CORRIENTES')
+            _, ing_rows = self.get_sheet_data('INGRESOS')
+            _, viajes_cc_rows = self.get_sheet_data('VIAJES')
+            viaje_adelantos_cc_map = self._get_viaje_adelantos_map(ing_rows)
+            ingreso_to_viaje_cc = self._build_ingreso_to_viaje_map(viajes_cc_rows)
+            entrega_cc_ids = self._get_entrega_cc_ids(ing_rows)
 
         client_norm = str(cliente_nombre or '').strip().lower()
 
@@ -8626,18 +8639,12 @@ class DataManager:
                     'observaciones': self._get_row_prop(r, ['Observaciones'])
                 })
 
-        # Also pull billed trips and invoices from INGRESOS if not explicitly logged in CUENTAS_CORRIENTES
-        _, ing_rows = self.get_sheet_data('INGRESOS')
-        _, viajes_cc_rows = self.get_sheet_data('VIAJES')
-        viaje_adelantos_cc_map = self._get_viaje_adelantos_map(ing_rows)
-        ingreso_to_viaje_cc = self._build_ingreso_to_viaje_map(viajes_cc_rows)
-
         logged_refs = set(m['ref_id'] for m in all_movs if m.get('ref_id'))
         logged_cc_ids = {
             str(m.get('id') or '').strip().upper()
             for m in all_movs
             if str(m.get('id') or '').strip().upper().startswith('CC-')
-        } | self._get_entrega_cc_ids(ing_rows)
+        } | entrega_cc_ids
         explicit_sf_debe_by_ref = {}
         for m in all_movs:
             ref_m = str(m.get('ref_id') or '').strip()
@@ -8790,24 +8797,34 @@ class DataManager:
         else:
             estado_saldo = "SALDO ACREEDOR"
 
-        # Resolve client CUIT/CUIL from Supabase
+        # Resolve client CUIT/CUIL (reusing preloaded master when available to avoid N+1 queries)
         client_cuit = None
-        with self._read_conn() as conn:
-            res_c = conn.execute(text("""
-                SELECT cuit_cuil FROM clientes
-                WHERE LOWER(TRIM(razon_social)) = :cname
-                LIMIT 1
-            """), {"cname": client_norm}).fetchone()
-            if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
-                client_cuit = str(res_c[0]).strip()
+        if _preloaded is not None:
+            cli_cuit_exact = _preloaded.get('cli_cuit_by_name', {})
+            if client_norm in cli_cuit_exact:
+                client_cuit = cli_cuit_exact[client_norm]
             else:
+                for kn, cv in cli_cuit_exact.items():
+                    if client_norm and client_norm in kn:
+                        client_cuit = cv
+                        break
+        else:
+            with self._read_conn() as conn:
                 res_c = conn.execute(text("""
                     SELECT cuit_cuil FROM clientes
-                    WHERE LOWER(TRIM(razon_social)) LIKE :cname
+                    WHERE LOWER(TRIM(razon_social)) = :cname
                     LIMIT 1
-                """), {"cname": f"%{client_norm}%"}).fetchone()
+                """), {"cname": client_norm}).fetchone()
                 if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
                     client_cuit = str(res_c[0]).strip()
+                else:
+                    res_c = conn.execute(text("""
+                        SELECT cuit_cuil FROM clientes
+                        WHERE LOWER(TRIM(razon_social)) LIKE :cname
+                        LIMIT 1
+                    """), {"cname": f"%{client_norm}%"}).fetchone()
+                    if res_c and res_c[0] and str(res_c[0]).strip().lower() not in ['none', 'null', '-', '']:
+                        client_cuit = str(res_c[0]).strip()
 
         if not client_cuit:
             for m in all_movs:
@@ -8826,8 +8843,8 @@ class DataManager:
                         break
 
         if not client_cuit:
-            _, pres_rows = self.get_sheet_data('PRESUPUESTOS')
-            for pr in pres_rows:
+            pres_rows = _preloaded['pres_rows'] if _preloaded is not None else self.get_sheet_data('PRESUPUESTOS')[1]
+            for pr in (pres_rows or []):
                 pr_name = str(self._get_row_prop(pr, ['Cliente', 'Razon social / Nombre']) or '').strip().lower()
                 if pr_name == client_norm or (pr_name and (client_norm in pr_name or pr_name in client_norm)):
                     cval = self._get_row_prop(pr, ['CUIT', 'cuit', 'CUIT / CUIL'])
@@ -10178,8 +10195,28 @@ class DataManager:
         _, prov_master = self.get_sheet_data('PROVEEDORES')
         _, ing_rows = self.get_sheet_data('INGRESOS')
         _, cc_rows = self.get_sheet_data('CUENTAS_CORRIENTES')
+        _, viajes_cc_rows = self.get_sheet_data('VIAJES')
+        _, pres_rows = self.get_sheet_data('PRESUPUESTOS')
         all_ordenes = self.get_ordenes_compra()
         _, egr_rows = self.get_sheet_data('EGRESOS')
+
+        cli_cuit_by_name = {}
+        for c in (cli_master or []):
+            nm = str(self._get_row_prop(c, ['Razón social / Nombre', 'razon_social', 'Nombre']) or '').strip()
+            cv = str(self._get_row_prop(c, ['CUIT/CUIL', 'cuit_cuil']) or '').strip()
+            if nm and cv and cv.lower() not in ('none', 'null', '-', ''):
+                cli_cuit_by_name[nm.lower()] = cv
+
+        preloaded_cli = {
+            'cc_rows': cc_rows or [],
+            'ing_rows': ing_rows or [],
+            'viajes_cc_rows': viajes_cc_rows or [],
+            'pres_rows': pres_rows or [],
+            'viaje_adelantos_cc_map': self._get_viaje_adelantos_map(ing_rows or []),
+            'ingreso_to_viaje_cc': self._build_ingreso_to_viaje_map(viajes_cc_rows or []),
+            'entrega_cc_ids': self._get_entrega_cc_ids(ing_rows or []),
+            'cli_cuit_by_name': cli_cuit_by_name
+        }
 
         # Gather unique client names (master + any referenced in ingresos/cc)
         client_names = {}
@@ -10203,7 +10240,7 @@ class DataManager:
         total_a_cobrar = 0.0
         total_sf_clientes = 0.0
         for _, (cname, cuit_fallback) in sorted(client_names.items(), key=lambda x: x[1][0].lower()):
-            cc = self.get_cuenta_corriente_cliente(cname)
+            cc = self.get_cuenta_corriente_cliente(cname, _preloaded=preloaded_cli)
             sal = round(float(cc.get('saldo_final', 0.0) or 0.0), 2)
             if sal > 0.01:
                 estado = 'Pendiente de cobro'
