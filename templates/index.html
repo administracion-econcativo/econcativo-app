@@ -1405,8 +1405,11 @@
                     <button onclick="openModalPagoCC()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all">
                         <i class="fa-solid fa-plus-circle"></i> + Registrar Entrega / Pago
                     </button>
-                    <button onclick="openModalCompensacionCC()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all" title="Compensar deuda con proveedor contra factura a cobrar del mismo tercero (sin mover Tesorería)">
+                    <button onclick="openModalCompensacionCC()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all" title="Compensar deuda con proveedor contra factura a cobrar (mismo o distinto CUIT autorizado, sin mover Tesorería)">
                         <i class="fa-solid fa-scale-balanced"></i> Compensar Deuda / Factura
+                    </button>
+                    <button onclick="openModalHistorialCompensaciones()" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold px-3.5 py-2 rounded-xl shadow-sm text-xs flex items-center gap-2 cursor-pointer transition-all" title="Consultar historial, detalle y anulaciones de compensaciones C/C">
+                        <i class="fa-solid fa-clock-rotate-left"></i> Historial Compensaciones
                     </button>
                     <button onclick="downloadPdfCuentaCorriente()" class="bg-navy hover:bg-navy-dark text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all">
                         <i class="fa-solid fa-file-pdf text-amber"></i> Descargar Resumen PDF
@@ -4246,9 +4249,12 @@
                             <label class="font-semibold text-slate-700 block mb-1">Factura Pendiente *</label>
                             <select id="comp-factura" onchange="updateCompensacionPreview()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-semibold text-slate-800"></select>
                         </div>
-                        <div class="flex justify-between text-[11px] pt-1 border-t border-slate-200">
-                            <span class="text-slate-500">Pendiente actual:</span>
-                            <b id="comp-pend-cli" class="text-rose-700">$0.00</b>
+                        <div class="space-y-0.5 text-[11px] pt-1 border-t border-slate-200">
+                            <div id="comp-cli-breakdown" class="text-[10px] text-slate-500"></div>
+                            <div class="flex justify-between">
+                                <span class="text-slate-500">Pendiente actual:</span>
+                                <b id="comp-pend-cli" class="text-rose-700">$0.00</b>
+                            </div>
                         </div>
                     </div>
 
@@ -4263,11 +4269,30 @@
                             <label class="font-semibold text-slate-700 block mb-1">Deuda / Orden Pendiente *</label>
                             <select id="comp-deuda" onchange="updateCompensacionPreview()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-semibold text-slate-800"></select>
                         </div>
-                        <div class="flex justify-between text-[11px] pt-1 border-t border-slate-200">
-                            <span class="text-slate-500">Pendiente actual:</span>
-                            <b id="comp-pend-prov" class="text-rose-700">$0.00</b>
+                        <div class="space-y-0.5 text-[11px] pt-1 border-t border-slate-200">
+                            <div id="comp-prov-breakdown" class="text-[10px] text-slate-500"></div>
+                            <div class="flex justify-between">
+                                <span class="text-slate-500">Pendiente actual:</span>
+                                <b id="comp-pend-prov" class="text-rose-700">$0.00</b>
+                            </div>
                         </div>
                     </div>
+                </div>
+
+                <!-- Advertencia y confirmación expresa para compensaciones entre empresas con distinto CUIT -->
+                <div id="comp-diff-cuit-box" class="hidden bg-amber-50 border-2 border-amber-300 rounded-xl p-3.5 space-y-2">
+                    <div class="flex items-start gap-2">
+                        <i class="fa-solid fa-triangle-exclamation text-amber-600 text-base mt-0.5"></i>
+                        <div class="space-y-1">
+                            <div class="font-bold text-amber-950 text-xs">Compensación entre empresas con distinto CUIT</div>
+                            <p id="comp-diff-cuit-detail" class="text-[11px] text-amber-900 leading-snug"></p>
+                            <p class="text-[10.5px] text-amber-800">No se fusionarán cuentas corrientes ni se modificarán datos maestros. Se reducirá únicamente el saldo de los dos comprobantes seleccionados.</p>
+                        </div>
+                    </div>
+                    <label class="flex items-start gap-2 bg-white/90 border border-amber-200 rounded-lg p-2.5 cursor-pointer select-none">
+                        <input type="checkbox" id="comp-confirm-diff-cuit" onchange="updateCompensacionPreview()" class="mt-0.5 w-4 h-4 accent-amber-600 cursor-pointer">
+                        <span class="text-[11px] font-bold text-amber-950 leading-tight">Confirmo expresamente autorizar esta compensación entre empresas con distinto CUIT conforme al acuerdo entre las partes.</span>
+                    </label>
                 </div>
 
                 <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/70 p-3.5 rounded-xl border border-indigo-200">
@@ -4288,8 +4313,8 @@
                 <div id="comp-result-preview" class="hidden bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs"></div>
 
                 <div>
-                    <label class="font-semibold text-slate-700 block mb-1">Observaciones</label>
-                    <input type="text" id="comp-obs" placeholder="Ej: Cruce de cuentas acordado con el tercero..." class="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                    <label id="comp-obs-label" class="font-semibold text-slate-700 block mb-1">Observaciones / Justificación del acuerdo</label>
+                    <input type="text" id="comp-obs" placeholder="Ej: Acuerdo de compensación entre empresas del grupo económico..." class="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg">
                 </div>
 
                 <div class="flex items-center justify-between pt-3 border-t border-slate-100">
@@ -4302,6 +4327,53 @@
                     </div>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Modal: Historial de Compensaciones C/C y Anulación Segura -->
+    <div id="modal-historial-compensaciones" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-6xl w-full p-5 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                    <h3 class="text-base font-bold text-navy flex items-center gap-2">
+                        <i class="fa-solid fa-clock-rotate-left text-indigo-600"></i> Historial de Compensaciones de Cuentas Corrientes
+                    </h3>
+                    <p class="text-xs text-slate-500 mt-0.5">Trazabilidad completa de cruces entre facturas de clientes y deudas con proveedores (sin movimiento de Tesorería).</p>
+                </div>
+                <button type="button" onclick="closeModal('modal-historial-compensaciones')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs">
+                <div class="flex flex-wrap items-center gap-2">
+                    <select id="hist-comp-estado" onchange="loadHistorialCompensaciones()" class="p-1.5 bg-white border border-slate-200 rounded-lg font-semibold text-slate-700">
+                        <option value="">Todos los estados</option>
+                        <option value="activa">Solo Activas</option>
+                        <option value="anulada">Solo Anuladas</option>
+                    </select>
+                    <label class="inline-flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 cursor-pointer">
+                        <input type="checkbox" id="hist-comp-diff-cuit" onchange="loadHistorialCompensaciones()" class="accent-amber-600">
+                        <span class="font-semibold text-slate-700">Solo distinto CUIT</span>
+                    </label>
+                </div>
+                <div class="font-bold text-navy">Total Activo Compensado: <span id="hist-comp-total" class="text-indigo-700 font-mono">$0,00</span></div>
+            </div>
+
+            <div class="overflow-x-auto border border-slate-200 rounded-xl">
+                <table class="w-full text-left text-xs text-slate-700">
+                    <thead class="bg-slate-100 text-slate-600 uppercase text-[10px] font-bold border-b border-slate-200">
+                        <tr>
+                            <th class="px-3 py-2.5">ID / Fecha</th>
+                            <th class="px-3 py-2.5">Cliente (Factura)</th>
+                            <th class="px-3 py-2.5">Proveedor (Deuda)</th>
+                            <th class="px-3 py-2.5 text-right">Importe</th>
+                            <th class="px-3 py-2.5">Usuario / Obs.</th>
+                            <th class="px-3 py-2.5">Estado</th>
+                            <th class="px-3 py-2.5 text-right">Acción</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tbody-historial-compensaciones" class="divide-y divide-slate-100"></tbody>
+                </table>
+            </div>
         </div>
     </div>
 
@@ -5395,12 +5467,12 @@
     <script src="/static/js/presupuestos.js?v=supabase_v43"></script>
     <script src="/static/js/viajes.js?v=supabase_v48"></script>
     <script src="/static/js/facturacion.js?v=supabase_v47"></script>
-    <script src="/static/js/ingresos.js?v=supabase_v50"></script>
+    <script src="/static/js/ingresos.js?v=supabase_v51"></script>
     <script src="/static/js/egresos.js?v=supabase_v48"></script>
-    <script src="/static/js/ordenes_compra.js?v=supabase_v49"></script>
+    <script src="/static/js/ordenes_compra.js?v=supabase_v51"></script>
     <script src="/static/js/cheques.js?v=supabase_v43"></script>
     <script src="/static/js/liquidaciones.js?v=supabase_v47"></script>
-    <script src="/static/js/cuentas_corrientes.js?v=supabase_v47"></script>
+    <script src="/static/js/cuentas_corrientes.js?v=supabase_v51"></script>
     <script src="/static/js/tesoreria.js?v=supabase_v47"></script>
     <script src="/static/js/init.js?v=supabase_v35"></script>
     <script>

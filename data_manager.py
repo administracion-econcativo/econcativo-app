@@ -1114,11 +1114,11 @@ class DataManager:
             return True, "Tiene cobros o imputaciones registradas en Cuenta Corriente."
 
         comp_cnt = conn.execute(
-            text("SELECT COUNT(*) FROM compensaciones_cc WHERE id_ingreso = :iid"),
+            text("SELECT COUNT(*) FROM compensaciones_cc WHERE id_ingreso = :iid AND COALESCE(estado, 'Activa') = 'Activa'"),
             {'iid': i_id_clean}
         ).scalar() or 0
         if comp_cnt > 0:
-            return True, "Tiene compensaciones registradas."
+            return True, "Tiene compensaciones activas registradas."
 
         return False, ""
 
@@ -2145,9 +2145,14 @@ class DataManager:
 
         def _row_monto(r):
             m_cob = self._to_float(self._get_row_prop(r, ['Importe cobrado', 'importe_cobrado']))
+            m_comp = self._to_float(self._get_row_prop(r, ['Monto compensado', 'monto_compensado']))
             st = str(self._get_row_prop(r, ['Estado cobro', 'estado_cobro', 'Estado']) or '').upper()
-            if m_cob <= 0 and 'COBRADO' in st:
-                m_cob = self._to_float(self._get_row_prop(r, ['Total', 'total', 'Importe total']))
+            if m_cob <= 0.005:
+                if m_comp > 0.005:
+                    # Factura cancelada por compensación C/C (sin cobro monetario): nunca inventar entrada de caja
+                    return 0.0
+                if 'COBRADO' in st:
+                    return max(0.0, round(self._to_float(self._get_row_prop(r, ['Total', 'total', 'Importe total'])) - m_comp, 2))
             return m_cob
 
         def _row_id(r):
@@ -2757,32 +2762,33 @@ class DataManager:
                     """), {'pat': f'%{via_ref}%'}).scalar()
                     tot_adelantos = float(adv_sum or 0.0)
 
+            prev_compensado = round(float(s_row.get('monto_compensado') or 0.0), 2)
+            max_cash_cov = round(max(0.0, total_factura - prev_compensado), 2)
+
             used_prev_sum = False
-            if 'parcial' in prev_estado.lower() and total_cobrado_ingresado > 0:
-                if abs(total_dinero_nuevo - prev_cobrado) < 0.01 or (prev_cobrado + total_dinero_nuevo > total_factura + 0.01):
-                    importe_final = total_dinero_nuevo
-                else:
-                    importe_final = prev_cobrado + total_dinero_nuevo
+            if ('parcial' in prev_estado.lower() or prev_cobrado > 0.005) and total_cobrado_ingresado > 0:
+                if prev_cobrado + total_dinero_nuevo <= max_cash_cov + 0.01:
+                    importe_final = round(prev_cobrado + total_dinero_nuevo, 2)
                     used_prev_sum = True
+                else:
+                    importe_final = round(total_dinero_nuevo, 2)
             else:
-                importe_final = total_dinero_nuevo if total_cobrado_ingresado > 0 else self._to_float(cdata.get('importe_cobrado'), total_factura)
+                importe_final = total_dinero_nuevo if total_cobrado_ingresado > 0 else self._to_float(cdata.get('importe_cobrado'), max_cash_cov)
 
             # Avoid adding tot_adelantos a second time if prev_cobrado already includes it from a prior Cobrar Saldo event
             has_prev_cobro_tag = bool(re.search(r'\[Cobro\s+REC-', obs_current, re.IGNORECASE))
             adelantos_to_add = 0.0 if (used_prev_sum and has_prev_cobro_tag) else tot_adelantos
 
-            prev_compensado = float(s_row.get('monto_compensado') or 0.0)
-            total_cobrado_acumulado = importe_final + m_saldo_favor + adelantos_to_add
-            max_cash_cov = max(0.0, total_factura - prev_compensado)
+            total_cobrado_acumulado = round(importe_final + m_saldo_favor + adelantos_to_add, 2)
             if total_factura > 0 and total_cobrado_acumulado > max_cash_cov:
                 total_cobrado_acumulado = max_cash_cov
-            saldo = max(0.0, total_factura - total_cobrado_acumulado - prev_compensado)
+            saldo = round(max(0.0, total_factura - total_cobrado_acumulado - prev_compensado), 2)
 
             # Cada evento de cobro genera un REC-... propio para preservar recibos anteriores intactos
             recibo_id = self._db().next_id_in_tx(conn, 'ingresos', 'REC', 'id_acuerdo')
             tagged_medio = f"[Recibo {recibo_id}] {medio_str}"
 
-            if prev_medio and 'parcial' in prev_estado.lower():
+            if prev_medio and ('parcial' in prev_estado.lower() or prev_cobrado > 0.005):
                 prev_medio_tagged = prev_medio
                 if existing_rec and existing_rec.startswith('REC-') and not re.search(r'\[Recibo\s+REC-', prev_medio_tagged, re.IGNORECASE):
                     prev_medio_tagged = f"[Recibo {existing_rec}] {prev_medio_tagged}"
@@ -2791,7 +2797,7 @@ class DataManager:
                 combined_medio = tagged_medio
 
             monto_este_cobro = round(
-                min(total_cobrado_ingresado, max(0.0, total_factura - prev_cobrado))
+                min(total_cobrado_ingresado, max(0.0, total_factura - prev_cobrado - prev_compensado))
                 if (total_cobrado_ingresado > 0 and total_factura > 0)
                 else (total_cobrado_ingresado if total_cobrado_ingresado > 0 else max(0.0, total_cobrado_acumulado - prev_cobrado - adelantos_to_add)),
                 2
@@ -2895,10 +2901,10 @@ class DataManager:
             rows = conn.execute(text("""
                 SELECT TRIM(cliente) as cliente,
                        COUNT(*) as cant_facturas,
-                       SUM(COALESCE(saldo, total - COALESCE(importe_cobrado, 0))) as total_deuda
+                       SUM(GREATEST(0, COALESCE(saldo, total - COALESCE(importe_cobrado, 0) - COALESCE(monto_compensado, 0)))) as total_deuda
                 FROM ingresos
                 WHERE (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
-                  AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
+                  AND GREATEST(0, COALESCE(saldo, total - COALESCE(importe_cobrado, 0) - COALESCE(monto_compensado, 0))) > 0.01
                   AND cliente IS NOT NULL AND TRIM(cliente) != ''
                   AND (tipo_comprobante IS NULL OR (
                       LOWER(tipo_comprobante) NOT LIKE '%vuelto%'
@@ -2925,11 +2931,12 @@ class DataManager:
         with self._read_conn() as conn:
             rows = conn.execute(text("""
                 SELECT id_ingreso, fecha_emision, tipo_comprobante, nro_factura_arca,
-                       cliente, cuit_cuil, actividad, total, importe_cobrado, saldo, estado_cobro, observaciones
+                       cliente, cuit_cuil, actividad, total, importe_cobrado,
+                       COALESCE(monto_compensado, 0) AS monto_compensado, saldo, estado_cobro, observaciones
                 FROM ingresos
                 WHERE LOWER(TRIM(cliente)) = LOWER(TRIM(:cli))
                   AND (estado_cobro IS NULL OR UPPER(TRIM(estado_cobro)) NOT IN ('COBRADO', 'ANULADO'))
-                  AND COALESCE(saldo, total - COALESCE(importe_cobrado, 0)) > 0.01
+                  AND GREATEST(0, COALESCE(saldo, total - COALESCE(importe_cobrado, 0) - COALESCE(monto_compensado, 0))) > 0.01
                   AND (tipo_comprobante IS NULL OR (
                       LOWER(tipo_comprobante) NOT LIKE '%vuelto%'
                       AND LOWER(tipo_comprobante) NOT LIKE '%adelanto%'
@@ -2938,9 +2945,13 @@ class DataManager:
                 ORDER BY fecha_emision ASC, id_ingreso ASC
             """), {'cli': cli_clean}).mappings().fetchall()
             for r in rows:
-                tot = float(r['total'] or 0.0)
-                cob = float(r['importe_cobrado'] or 0.0)
-                s = float(r['saldo']) if r['saldo'] is not None else max(0.0, tot - cob)
+                tot = round(float(r['total'] or 0.0), 2)
+                cob = round(float(r['importe_cobrado'] or 0.0), 2)
+                comp = round(float(r['monto_compensado'] or 0.0), 2)
+                calc_sal = round(max(0.0, tot - cob - comp), 2)
+                s = round(min(calc_sal, max(0.0, float(r['saldo']))), 2) if r['saldo'] is not None else calc_sal
+                if s <= 0.01:
+                    continue
                 facturas.append({
                     'id_ingreso': r['id_ingreso'],
                     'fecha_emision': str(r['fecha_emision'] or '-'),
@@ -2951,6 +2962,7 @@ class DataManager:
                     'actividad': r['actividad'] or '',
                     'total': tot,
                     'importe_cobrado': cob,
+                    'monto_compensado': comp,
                     'saldo': s,
                     'estado_cobro': r['estado_cobro'] or 'Pendiente de Cobro',
                     'observaciones': r['observaciones'] or ''
@@ -3153,8 +3165,14 @@ class DataManager:
                             tot_adelantos_cm = float(adv_sum_cm or 0.0)
 
                 curr_comp_cm = float(row_curr[5] or 0.0) if len(row_curr) > 5 else 0.0
-                new_cob = curr_cob + m_imp
-                new_saldo = max(0.0, curr_tot - new_cob - tot_adelantos_cm - curr_comp_cm)
+                pend_real_cm = round(max(0.0, curr_tot - curr_cob - tot_adelantos_cm - curr_comp_cm), 2)
+                if m_imp > pend_real_cm + 0.01:
+                    return {
+                        "status": "error",
+                        "message": f"El importe imputado a la factura {iid} (${m_imp:,.2f}) supera su saldo pendiente actual (${pend_real_cm:,.2f})."
+                    }
+                new_cob = round(curr_cob + m_imp, 2)
+                new_saldo = round(max(0.0, curr_tot - new_cob - tot_adelantos_cm - curr_comp_cm), 2)
                 new_est = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
                 if curr_cob > 0.01 and prev_medio and batch_medio_tag not in prev_medio:
                     new_medio_row = f"{prev_medio} + {batch_medio_tag}"
@@ -3266,13 +3284,13 @@ class DataManager:
                     }
 
             comp_cnt = conn.execute(
-                text("SELECT COUNT(*) FROM compensaciones_cc WHERE id_ingreso = :iid"),
+                text("SELECT COUNT(*) FROM compensaciones_cc WHERE id_ingreso = :iid AND COALESCE(estado, 'Activa') = 'Activa'"),
                 {'iid': i_id_clean}
             ).scalar() or 0
             if comp_cnt > 0:
                 return {
                     "status": "error",
-                    "message": "No se puede eliminar la factura porque tiene compensaciones de cuenta corriente asociadas."
+                    "message": "No se puede eliminar la factura porque tiene compensaciones de cuenta corriente activas asociadas."
                 }
 
             v_rows = conn.execute(
@@ -5203,17 +5221,18 @@ class DataManager:
         remuneracion_generada = sum(self._to_float(r.get('Importe remuneración', 0)) for r in remu)
 
         def _row_saldo_pendiente(r):
-            if str(r.get('Estado cobro', '')).strip().lower() == 'cobrado':
+            if str(r.get('Estado cobro', '')).strip().lower() in ('cobrado', 'anulado'):
                 return 0.0
             tot = self._to_float(r.get('Total', 0))
             imp = self._to_float(r.get('Importe cobrado', 0))
-            base_sal = max(0.0, tot - imp)
+            comp = self._to_float(self._get_row_prop(r, ['Monto compensado', 'monto_compensado']))
+            base_sal = max(0.0, tot - imp - comp)
             sal_raw = r.get('Saldo')
             if sal_raw not in (None, '', '-'):
                 sal_val = self._to_float(sal_raw, -1.0)
-                if sal_val > 0.005:
+                if sal_val >= 0:
                     base_sal = min(base_sal, sal_val)
-            if imp <= 0.005 and not self._is_adelanto_entry(r):
+            if imp <= 0.005 and comp <= 0.005 and not self._is_adelanto_entry(r):
                 via_id = self._extract_viaje_id_from_ingreso(r, ingreso_to_viaje=ingreso_to_viaje)
                 if via_id and via_id in viaje_adelantos_map:
                     base_sal = min(base_sal, max(0.0, tot - viaje_adelantos_map[via_id]))
@@ -5391,6 +5410,45 @@ class DataManager:
         total_gastos_comprados = sum(self._to_float(r.get('Total', 0)) for r in egresos)
         saldo_favor_compensado = max(0.0, total_gastos_comprados - egresos_pagados)
 
+        # Compensaciones C/C no monetarias (separadas estrictamente de los KPIs de caja)
+        total_compensado_periodo = 0.0
+        gastos_oc_compensados_sin_egreso = 0.0
+        for m in months:
+            monthly_data[m]["compensado"] = 0.0
+        try:
+            with self._read_conn() as conn:
+                comp_dash_rows = conn.execute(text("""
+                    SELECT c.fecha, c.monto, c.tipo_deuda_proveedor, c.id_deuda_proveedor,
+                           COALESCE(c.estado, 'Activa') AS estado, c.fecha_anulacion
+                    FROM compensaciones_cc c
+                """)).mappings().fetchall()
+                for cr in comp_dash_rows:
+                    c_amt = round(self._to_float(cr.get('monto')), 2)
+                    if c_amt <= 0:
+                        continue
+                    c_dt = parse_dt(cr.get('fecha'))
+                    if not target_year or (c_dt and c_dt.year == target_year):
+                        total_compensado_periodo = round(total_compensado_periodo + c_amt, 2)
+                        if c_dt and 1 <= c_dt.month <= 12:
+                            monthly_data[months[c_dt.month - 1]]["compensado"] = round(
+                                monthly_data[months[c_dt.month - 1]]["compensado"] + c_amt, 2
+                            )
+                        if str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA':
+                            gastos_oc_compensados_sin_egreso = round(gastos_oc_compensados_sin_egreso + c_amt, 2)
+                    if str(cr.get('estado') or 'Activa').strip().lower() == 'anulada' and cr.get('fecha_anulacion'):
+                        a_dt = parse_dt(cr.get('fecha_anulacion'))
+                        if not target_year or (a_dt and a_dt.year == target_year):
+                            total_compensado_periodo = round(total_compensado_periodo - c_amt, 2)
+                            if a_dt and 1 <= a_dt.month <= 12:
+                                monthly_data[months[a_dt.month - 1]]["compensado"] = round(
+                                    monthly_data[months[a_dt.month - 1]]["compensado"] - c_amt, 2
+                                )
+                            if str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA':
+                                gastos_oc_compensados_sin_egreso = round(gastos_oc_compensados_sin_egreso - c_amt, 2)
+        except Exception:
+            pass
+        gastos_devengados_total = round(total_gastos_comprados + max(0.0, gastos_oc_compensados_sin_egreso), 2)
+
         # Retenciones fiscales acumuladas (Ganancias vs IVA), agrupadas por REC-... para no duplicar lotes
         ret_ganancias = 0.0
         ret_iva = 0.0
@@ -5440,6 +5498,8 @@ class DataManager:
                 "cobrado": round(cobrado, 2),
                 "egresos_pagados": round(egresos_pagados, 2),
                 "total_gastos_comprados": round(total_gastos_comprados, 2),
+                "gastos_devengados_total": round(gastos_devengados_total, 2),
+                "total_compensado": round(total_compensado_periodo, 2),
                 "saldo_favor_compensado": round(saldo_favor_compensado, 2),
                 "resultado_caja": round(resultado_caja, 2),
                 "saldo_por_cobrar": round(saldo_por_cobrar, 2),
@@ -6394,6 +6454,22 @@ class DataManager:
     def get_ordenes_compra(self):
         _, data = self.get_sheet_data('ORDENES_COMPRA')
 
+        comp_by_oc = {}
+        try:
+            with self._read_conn() as conn:
+                c_rows = conn.execute(text("""
+                    SELECT id_deuda_proveedor, COALESCE(SUM(monto), 0) AS comp_sum
+                    FROM compensaciones_cc
+                    WHERE tipo_deuda_proveedor = 'ORDEN_COMPRA'
+                      AND COALESCE(estado, 'Activa') = 'Activa'
+                    GROUP BY id_deuda_proveedor
+                """)).fetchall()
+                for r_c in c_rows:
+                    if r_c[0]:
+                        comp_by_oc[str(r_c[0]).strip().upper()] = round(float(r_c[1] or 0.0), 2)
+        except Exception:
+            pass
+
         rows = []
         for r in data:
             oid = self._get_row_prop(r, ['ID orden', 'ID'])
@@ -6432,6 +6508,8 @@ class DataManager:
             else:
                 sal_val = 0.0 if est_val.strip().lower() == 'pagado' else round(max(0.0, tot_val - pag_val), 2)
             nro_fact_prov = str(self._get_row_prop(r, ['Nº factura proveedor', 'N° factura proveedor', 'nro_factura_proveedor']) or '').strip()
+            comp_oc_val = comp_by_oc.get(str(oid).strip().upper(), 0.0)
+            pag_monetario_val = round(max(0.0, pag_val - comp_oc_val), 2)
 
             rows.append({
                 "ID orden": oid,
@@ -6450,6 +6528,10 @@ class DataManager:
                 "Total": tot_val,
                 "Importe pagado": pag_val,
                 "importe_pagado": pag_val,
+                "Importe pagado monetario": pag_monetario_val,
+                "importe_pagado_monetario": pag_monetario_val,
+                "Monto compensado": comp_oc_val,
+                "monto_compensado": comp_oc_val,
                 "Saldo": sal_val,
                 "saldo": sal_val,
                 "Importe pendiente": imp_pend_val,
@@ -7066,11 +7148,11 @@ class DataManager:
                 return {"status": "error", "message": f"Orden de Compra {oid_clean} no encontrada."}
 
             comp_cnt = conn.execute(
-                text("SELECT COUNT(*) FROM compensaciones_cc WHERE tipo_deuda_proveedor = 'ORDEN_COMPRA' AND id_deuda_proveedor = :oid"),
+                text("SELECT COUNT(*) FROM compensaciones_cc WHERE tipo_deuda_proveedor = 'ORDEN_COMPRA' AND id_deuda_proveedor = :oid AND COALESCE(estado, 'Activa') = 'Activa'"),
                 {'oid': oid_clean}
             ).scalar() or 0
             if comp_cnt > 0:
-                return {"status": "error", "message": f"No se puede eliminar la Orden {oid_clean} porque tiene compensaciones de cuenta corriente asociadas."}
+                return {"status": "error", "message": f"No se puede eliminar la Orden {oid_clean} porque tiene compensaciones de cuenta corriente activas asociadas."}
 
             egreso_id = str(row[0] or '').strip() or None
             cheque_id = str(row[1] or '').strip() or None
@@ -7387,7 +7469,8 @@ class DataManager:
             with self._read_conn() as conn:
                 comp_rows = conn.execute(text("""
                     SELECT id_compensacion, fecha, cliente, id_proveedor, proveedor, cuit_proveedor,
-                           id_ingreso, tipo_deuda_proveedor, id_deuda_proveedor, monto, observaciones
+                           id_ingreso, tipo_deuda_proveedor, id_deuda_proveedor, monto, observaciones,
+                           COALESCE(estado, 'Activa') AS estado, fecha_anulacion, motivo_anulacion
                     FROM compensaciones_cc
                     ORDER BY fecha ASC, id_compensacion ASC
                 """)).mappings().fetchall()
@@ -7591,7 +7674,7 @@ class DataManager:
                 monto_pagado = 0.0
             elif 'saldo a favor' in m_pago_medio and 'neto' not in m_pago_medio and monto_pagado == monto:
                 monto_pagado = 0.0
-            elif monto_pagado == 0 and monto > 0 and 'saldo a favor' not in m_pago_medio and 'entrega' not in cat_str:
+            elif monto_pagado == 0 and monto > 0 and 'saldo a favor' not in m_pago_medio and 'entrega' not in cat_str and st_pago not in ('PENDIENTE', 'PAGADO PARCIAL'):
                 monto_pagado = monto
 
             is_linked_to_oc = bool(linked_ocs) or ('ord-' in det_str or 'ord-' in obs_str or 'órden de compra' in det_str or 'orden de compra' in det_str)
@@ -7672,7 +7755,9 @@ class DataManager:
             elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
                 tot_vueltos += m_vuelto
 
-        # 2d. Compensaciones C/C attributed strictly to `target_key`
+        # 2d. Compensaciones C/C attributed strictly to `target_key` (respetando fechas efectivas de alta y anulación)
+        tot_pagado_monetario = round(tot_pagado, 2)
+        tot_compensado_prov = 0.0
         for cr in comp_rows:
             linked_c_ocs = [str(cr.get('id_deuda_proveedor')).strip().upper()] if str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA' and cr.get('id_deuda_proveedor') else []
             attr = self._attribute_doc_to_proveedor(
@@ -7693,6 +7778,7 @@ class DataManager:
                 saldo_anterior_pagos += c_monto
             elif not is_period_filtered or not dt or (dt >= period_start and dt < period_end):
                 tot_pagado += c_monto
+                tot_compensado_prov = round(tot_compensado_prov + c_monto, 2)
                 filtered_egresos.append({
                     'ID': cr.get('id_compensacion'),
                     'Fecha': c_fecha,
@@ -7702,6 +7788,25 @@ class DataManager:
                     'Pagado': c_monto,
                     'Estado': 'COMPENSADO'
                 })
+
+            if str(cr.get('estado') or 'Activa').strip().lower() == 'anulada' and cr.get('fecha_anulacion'):
+                a_fecha = str(cr.get('fecha_anulacion') or '')[:10]
+                a_dt = parse_dt(a_fecha)
+                if is_period_filtered and a_dt and a_dt < period_start:
+                    saldo_anterior_pagos -= c_monto
+                elif not is_period_filtered or not a_dt or (a_dt >= period_start and a_dt < period_end):
+                    tot_pagado -= c_monto
+                    tot_compensado_prov = round(tot_compensado_prov - c_monto, 2)
+                    mot_a = str(cr.get('motivo_anulacion') or '').strip()
+                    filtered_egresos.append({
+                        'ID': f"ANUL-{cr.get('id_compensacion')}",
+                        'Fecha': a_fecha,
+                        'Forma de Pago': 'Anulación Compensación C/C (Sin mov. Tesorería)',
+                        'Descripción': f"Anulación {cr.get('id_compensacion')} ({cr.get('id_deuda_proveedor')}){' · ' + mot_a if mot_a else ''}",
+                        'Total': -c_monto,
+                        'Pagado': -c_monto,
+                        'Estado': 'ANULADA'
+                    })
 
         saldo_anterior = round(saldo_anterior_compras - saldo_anterior_pagos, 2)
         tot_pagado_neto = round(tot_pagado, 2)
@@ -7738,6 +7843,8 @@ class DataManager:
             'egresos': filtered_egresos,
             'total_comprado': tot_comprado,
             'total_pagado': tot_pagado_neto,
+            'total_pagado_monetario': tot_pagado_monetario,
+            'total_compensado': round(tot_compensado_prov, 2),
             'total_vueltos': tot_vueltos,
             'total_litros': tot_litros,
             'saldo': saldo_final,
@@ -8865,28 +8972,51 @@ class DataManager:
                     is_pure_legacy_cc = (cc_imputed_amt <= 0 and (ref_cc.startswith('CC-') or 'Cuentas Corrientes' in ref_cc))
                     if ('cobrado' in est_cobro or 'parcial' in est_cobro) and real_cash_cobro > 0.01 and not is_pure_legacy_cc:
                         f_cobro = self._get_row_prop(r, ['Fecha cobro / depósito', 'Fecha cobro']) or f_ing
-                        if sf_deduct > 0:
-                            cash_part_str = re.sub(r'\s*\+\s*Saldo a Favor C\/C:\s*\$?[\d\.,]+', '', display_medio_str, flags=re.IGNORECASE).strip()
-                            sf_formatted = f"${sf_deduct:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
-                            pago_tipo = f"Pago Parcial / {cash_part_str}" if 'parcial' in est_cobro else f"Pago / {cash_part_str}"
-                            pago_concepto = f"Cobro Parcial de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)"
+                        # Si existen múltiples cobros monetarios fechados ([Cobro REC-... | Fecha: YYYY-MM-DD]), reflejar cada evento en su fecha efectiva para cierres mensuales exactos
+                        def _parse_iso_str_cc(val):
+                            s = str(val or '').strip().split('T')[0].split(' ')[0]
+                            return s if re.match(r'^\d{4}-\d{2}-\d{2}$', s) else ''
+                        tagged_ev_list = self._extract_tagged_cobro_events(r, parse_dt=_parse_iso_str_cc) if not is_adelanto else []
+                        tagged_sum_cc = round(sum(a for _, a in tagged_ev_list), 2)
+                        if len(tagged_ev_list) > 1 and abs(tagged_sum_cc - real_cash_cobro) <= 0.05:
+                            for idx_ev, (ev_f, ev_amt) in enumerate(tagged_ev_list, start=1):
+                                ev_fecha_eff = ev_f or f_cobro
+                                all_movs.append({
+                                    'id': f"CC-PAGO-{ing_id}-{idx_ev}",
+                                    'fecha': ev_fecha_eff,
+                                    'vencimiento': ev_fecha_eff,
+                                    'cliente': cliente_nombre,
+                                    'cuit': self._get_row_prop(r, ['CUIT / CUIL', 'CUIT']),
+                                    'tipo': f"Cobro Parcial #{idx_ev}",
+                                    'ref_id': ing_id,
+                                    'concepto': f"Cobro #{idx_ev} de {fact_label} ({display_medio_str})",
+                                    'debe': 0.0,
+                                    'haber': round(ev_amt, 2),
+                                    'observaciones': ''
+                                })
                         else:
-                            pago_tipo = f"Seña / Adelanto ({display_medio_str})" if is_adelanto else (f"Pago Parcial / {display_medio_str}" if 'parcial' in est_cobro else f"Pago / {display_medio_str}")
-                            pago_concepto = f"Seña / Adelanto cobrado vía {display_medio_str}" if is_adelanto else (f"Cobro Parcial de {fact_label} vía {display_medio_str}" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {display_medio_str}")
+                            if sf_deduct > 0:
+                                cash_part_str = re.sub(r'\s*\+\s*Saldo a Favor C\/C:\s*\$?[\d\.,]+', '', display_medio_str, flags=re.IGNORECASE).strip()
+                                sf_formatted = f"${sf_deduct:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
+                                pago_tipo = f"Pago Parcial / {cash_part_str}" if 'parcial' in est_cobro else f"Pago / {cash_part_str}"
+                                pago_concepto = f"Cobro Parcial de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {cash_part_str} (+ {sf_formatted} imputados de Saldo a Favor preexistente)"
+                            else:
+                                pago_tipo = f"Seña / Adelanto ({display_medio_str})" if is_adelanto else (f"Pago Parcial / {display_medio_str}" if 'parcial' in est_cobro else f"Pago / {display_medio_str}")
+                                pago_concepto = f"Seña / Adelanto cobrado vía {display_medio_str}" if is_adelanto else (f"Cobro Parcial de {fact_label} vía {display_medio_str}" if 'parcial' in est_cobro else f"Cobro de {fact_label} vía {display_medio_str}")
 
-                        all_movs.append({
-                            'id': f"CC-PAGO-{ing_id}",
-                            'fecha': f_cobro,
-                            'vencimiento': f_cobro,
-                            'cliente': cliente_nombre,
-                            'cuit': self._get_row_prop(r, ['CUIT / CUIL', 'CUIT']),
-                            'tipo': pago_tipo,
-                            'ref_id': ing_id,
-                            'concepto': pago_concepto,
-                            'debe': 0.0,
-                            'haber': real_cash_cobro,
-                            'observaciones': ''
-                        })
+                            all_movs.append({
+                                'id': f"CC-PAGO-{ing_id}",
+                                'fecha': f_cobro,
+                                'vencimiento': f_cobro,
+                                'cliente': cliente_nombre,
+                                'cuit': self._get_row_prop(r, ['CUIT / CUIL', 'CUIT']),
+                                'tipo': pago_tipo,
+                                'ref_id': ing_id,
+                                'concepto': pago_concepto,
+                                'debe': 0.0,
+                                'haber': real_cash_cobro,
+                                'observaciones': ''
+                            })
 
         # Sort movements by date
         all_movs.sort(key=lambda x: str(x.get('fecha') or ''))
@@ -9019,13 +9149,14 @@ class DataManager:
                     nro_fact = self._get_row_prop(r, ['N° factura ARCA', 'Factura']) or ing_id
                     f_ing = self._get_row_prop(r, ['Fecha emisión', 'Fecha'])
                     con = self._get_row_prop(r, ['Concepto / Descripción del servicio', 'Actividad', 'Concepto'])
-                    tot = self._to_float(self._get_row_prop(r, ['Total', 'Importe total']))
-                    cob = self._to_float(self._get_row_prop(r, ['Importe cobrado']))
-                    saldo = self._to_float(self._get_row_prop(r, ['Saldo']))
-                    if saldo <= 0 and tot > 0:
-                        saldo = max(0.0, tot - cob)
+                    tot = round(self._to_float(self._get_row_prop(r, ['Total', 'Importe total'])), 2)
+                    cob = round(self._to_float(self._get_row_prop(r, ['Importe cobrado'])), 2)
+                    comp = round(self._to_float(self._get_row_prop(r, ['Monto compensado', 'monto_compensado'])), 2)
+                    calc_sal = round(max(0.0, tot - cob - comp), 2)
+                    raw_sal = r.get('Saldo') if 'Saldo' in r else r.get('saldo')
+                    saldo = round(min(calc_sal, max(0.0, self._to_float(raw_sal))), 2) if raw_sal not in (None, '', '-') else calc_sal
 
-                    if tot > 0 and (est != 'COBRADO' or saldo > 0):
+                    if tot > 0 and est != 'ANULADO' and saldo > 0.01:
                         unpaid.append({
                             'id': ing_id,
                             'nro_factura': nro_fact,
@@ -9033,8 +9164,9 @@ class DataManager:
                             'concepto': con,
                             'total': tot,
                             'cobrado': cob,
-                            'saldo_pendiente': saldo if saldo > 0 else tot,
-                            'label': f"Factura {nro_fact} ({con}) - Pendiente: ${saldo if saldo > 0 else tot:,.2f}"
+                            'monto_compensado': comp,
+                            'saldo_pendiente': saldo,
+                            'label': f"Factura {nro_fact} ({con}) - Pendiente: ${saldo:,.2f}"
                         })
         return sorted(unpaid, key=lambda x: str(x.get('fecha') or ''))
 
@@ -9154,14 +9286,15 @@ class DataManager:
             })
 
             def _apply_cc_imputation_to_invoice(inv_id, inv_row_map, apply_amount):
-                tot_val = float(inv_row_map.get('total') or 0.0)
-                prev_cob_val = float(inv_row_map.get('importe_cobrado') or 0.0)
+                tot_val = round(float(inv_row_map.get('total') or 0.0), 2)
+                prev_cob_val = round(float(inv_row_map.get('importe_cobrado') or 0.0), 2)
+                prev_comp_val = round(float(inv_row_map.get('monto_compensado') or 0.0), 2)
                 prev_medio = str(inv_row_map.get('medio_cobro') or '').strip()
                 prev_obs = str(inv_row_map.get('observaciones') or '').strip()
                 prev_acuerdo = str(inv_row_map.get('id_acuerdo') or '').strip()
 
                 new_cob = round(prev_cob_val + apply_amount, 2)
-                new_saldo = max(0.0, round(tot_val - new_cob, 2))
+                new_saldo = max(0.0, round(tot_val - new_cob - prev_comp_val, 2))
                 new_st = 'COBRADO' if new_saldo <= 0.01 else 'Cobrado Parcial'
 
                 cc_medio_tag = f"[Pago CC {cc_id}] Imputación Entrega CC ({cc_id}): ${apply_amount:,.2f}"
@@ -9202,10 +9335,11 @@ class DataManager:
             if imputar_id:
                 if imputar_id == 'auto_fifo':
                     unpaid_rows = conn.execute(text("""
-                        SELECT id_ingreso, total, importe_cobrado, medio_cobro, observaciones, id_acuerdo FROM ingresos
+                        SELECT id_ingreso, total, importe_cobrado, COALESCE(monto_compensado, 0) AS monto_compensado,
+                               medio_cobro, observaciones, id_acuerdo FROM ingresos
                         WHERE LOWER(cliente) = LOWER(:cli)
                           AND COALESCE(tipo_comprobante, '') <> 'Entrega CC'
-                          AND (UPPER(COALESCE(estado_cobro, '')) != 'COBRADO')
+                          AND (UPPER(COALESCE(estado_cobro, '')) NOT IN ('COBRADO', 'ANULADO'))
                         ORDER BY fecha_emision ASC, id_ingreso ASC
                         FOR UPDATE
                     """), {'cli': cliente}).mappings().fetchall()
@@ -9214,25 +9348,28 @@ class DataManager:
                         if rem_monto <= 0.001:
                             break
                         u_id = str(u_row.get('id_ingreso') or '').strip()
-                        tot_val = float(u_row.get('total') or 0.0)
-                        prev_cob_val = float(u_row.get('importe_cobrado') or 0.0)
-                        pend_val = max(0.0, tot_val - prev_cob_val)
-                        apply_amt = min(rem_monto, pend_val if pend_val > 0 else tot_val)
+                        tot_val = round(float(u_row.get('total') or 0.0), 2)
+                        prev_cob_val = round(float(u_row.get('importe_cobrado') or 0.0), 2)
+                        prev_comp_val = round(float(u_row.get('monto_compensado') or 0.0), 2)
+                        pend_val = round(max(0.0, tot_val - prev_cob_val - prev_comp_val), 2)
+                        apply_amt = min(rem_monto, pend_val)
                         if apply_amt <= 0.001:
                             continue
                         _apply_cc_imputation_to_invoice(u_id, u_row, apply_amt)
                         rem_monto = round(rem_monto - apply_amt, 2)
                 else:
                     inv_row = conn.execute(
-                        text("SELECT total, importe_cobrado, medio_cobro, observaciones, id_acuerdo FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
+                        text("SELECT total, importe_cobrado, COALESCE(monto_compensado, 0) AS monto_compensado, medio_cobro, observaciones, id_acuerdo FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
                         {'iid': imputar_id}
                     ).mappings().fetchone()
                     if inv_row:
-                        tot_val = float(inv_row.get('total') or 0.0)
-                        prev_cob_val = float(inv_row.get('importe_cobrado') or 0.0)
-                        pend_val = max(0.0, tot_val - prev_cob_val)
-                        apply_amt = min(monto, pend_val) if (tot_val > 0 and pend_val > 0) else monto
-                        _apply_cc_imputation_to_invoice(imputar_id, inv_row, apply_amt)
+                        tot_val = round(float(inv_row.get('total') or 0.0), 2)
+                        prev_cob_val = round(float(inv_row.get('importe_cobrado') or 0.0), 2)
+                        prev_comp_val = round(float(inv_row.get('monto_compensado') or 0.0), 2)
+                        pend_val = round(max(0.0, tot_val - prev_cob_val - prev_comp_val), 2)
+                        apply_amt = min(monto, pend_val) if (tot_val > 0 and pend_val > 0) else 0.0
+                        if apply_amt > 0.001:
+                            _apply_cc_imputation_to_invoice(imputar_id, inv_row, apply_amt)
 
             return {
                 'status': 'success',
@@ -9982,8 +10119,25 @@ class DataManager:
             'movimientos': movs_periodo
         }
 
+    def _to_dec(self, val):
+        """Converts numeric input safely to exact 2-decimal Decimal (ROUND_HALF_UP)."""
+        from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+        if val is None or val == '' or val == '-':
+            return Decimal('0.00')
+        if isinstance(val, Decimal):
+            return val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        try:
+            s = str(val).strip()
+            if isinstance(val, (int, float)):
+                return Decimal(str(val)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            return Decimal(str(self._to_float(s))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError, TypeError):
+            return Decimal('0.00')
+
     def get_compensacion_candidatos(self):
-        """Returns clients with pending invoices, suppliers with pending debts, and suggested CUIT/name matches."""
+        """Returns ALL clients with pending invoices, ALL suppliers with pending debts, and suggested CUIT/name matches.
+        Matching CUIT/name is strictly an automatic suggestion, never a mandatory restriction."""
+        from decimal import Decimal
         from sqlalchemy import text
         with self._read_conn() as conn:
             cli_rows = conn.execute(text("SELECT id_cliente, razon_social, cuit_cuil FROM clientes ORDER BY razon_social ASC")).mappings().fetchall()
@@ -9992,7 +10146,7 @@ class DataManager:
                 SELECT id_ingreso, fecha_emision, nro_factura_arca, tipo_comprobante, cliente, cuit_cuil,
                        total, importe_cobrado, COALESCE(monto_compensado, 0) AS monto_compensado, saldo, estado_cobro
                 FROM ingresos
-                WHERE LOWER(TRIM(COALESCE(estado_cobro, ''))) NOT IN ('cobrado', 'anulado')
+                WHERE LOWER(TRIM(COALESCE(estado_cobro, ''))) NOT IN ('cobrado', 'anulado', 'anulada')
                   AND LOWER(COALESCE(tipo_comprobante, '')) NOT LIKE '%vuelto%'
                   AND LOWER(COALESCE(tipo_comprobante, '')) NOT LIKE '%entrega cc%'
                   AND LOWER(COALESCE(tipo_comprobante, '')) NOT LIKE '%adelanto%'
@@ -10000,96 +10154,157 @@ class DataManager:
                 ORDER BY fecha_emision ASC, id_ingreso ASC
             """)).mappings().fetchall()
             oc_rows = conn.execute(text("""
-                SELECT id_orden, fecha, proveedor, cuit_proveedor, detalle, tipo_insumo,
+                SELECT id_orden, fecha, id_proveedor, proveedor, cuit_proveedor, detalle, tipo_insumo,
                        total, COALESCE(importe_pagado, 0) AS importe_pagado, saldo, importe_pendiente,
                        nro_factura_proveedor, estado
                 FROM ordenes_compra
                 WHERE COALESCE(importe_pendiente, FALSE) = FALSE
                   AND COALESCE(total, 0) > 0
-                  AND LOWER(TRIM(COALESCE(estado, ''))) <> 'pagado'
+                  AND LOWER(TRIM(COALESCE(estado, ''))) NOT IN ('pagado', 'pagada', 'anulado', 'anulada', 'cancelado', 'cancelada')
                 ORDER BY fecha ASC, id_orden ASC
             """)).mappings().fetchall()
             egr_pend_rows = conn.execute(text("""
-                SELECT id_egreso, fecha_comprobante, proveedor, cuit, descripcion, nro_comprobante,
+                SELECT id_egreso, fecha_comprobante, id_proveedor, proveedor, cuit, descripcion, nro_comprobante,
                        total, COALESCE(importe_pagado, 0) AS importe_pagado, saldo, estado_pago
                 FROM egresos
                 WHERE LOWER(TRIM(COALESCE(estado_pago, ''))) IN ('pendiente', 'pagado parcial')
                   AND COALESCE(saldo, 0) > 0.01
                 ORDER BY fecha_comprobante ASC, id_egreso ASC
             """)).mappings().fetchall()
+            comp_agg_rows = conn.execute(text("""
+                SELECT tipo_deuda_proveedor, id_deuda_proveedor, COALESCE(SUM(monto), 0) AS comp_sum
+                FROM compensaciones_cc
+                WHERE COALESCE(estado, 'Activa') = 'Activa'
+                GROUP BY tipo_deuda_proveedor, id_deuda_proveedor
+            """)).fetchall()
+
+        comp_by_deuda = {
+            (str(r[0] or '').strip().upper(), str(r[1] or '').strip().upper()): self._to_dec(r[2])
+            for r in comp_agg_rows if r[1]
+        }
 
         norm_cuit = lambda s: re.sub(r'\D', '', str(s or ''))
+        cli_meta_by_name = {}
+        for c in cli_rows:
+            nm = str(c.get('razon_social') or '').strip()
+            if nm:
+                cli_meta_by_name[nm.lower()] = {
+                    'id_cliente': str(c.get('id_cliente') or '').strip(),
+                    'cuit_raw': str(c.get('cuit_cuil') or '').strip(),
+                    'cuit_norm': norm_cuit(c.get('cuit_cuil'))
+                }
+        prov_meta_by_name = {}
+        prov_meta_by_id = {}
+        for p in prov_rows:
+            nm = str(p.get('razon_social') or '').strip()
+            pid = str(p.get('id_proveedor') or '').strip()
+            meta = {
+                'id_proveedor': pid,
+                'nombre': nm,
+                'cuit_raw': str(p.get('cuit') or '').strip(),
+                'cuit_norm': norm_cuit(p.get('cuit'))
+            }
+            if nm:
+                prov_meta_by_name[nm.lower()] = meta
+            if pid:
+                prov_meta_by_id[pid.lower()] = meta
+
         facturas_by_cli = {}
         for r in ing_rows:
-            tot = round(self._to_float(r.get('total')), 2)
-            cob = round(self._to_float(r.get('importe_cobrado')), 2)
-            comp = round(self._to_float(r.get('monto_compensado')), 2)
+            tot = self._to_dec(r.get('total'))
+            cob = self._to_dec(r.get('importe_cobrado'))
+            comp = self._to_dec(r.get('monto_compensado'))
+            calc_sal = max(Decimal('0.00'), tot - cob - comp)
             sal_raw = r.get('saldo')
-            sal = round(self._to_float(sal_raw), 2) if (sal_raw is not None and self._to_float(sal_raw) > 0) else round(max(0.0, tot - cob - comp), 2)
-            if sal <= 0.01:
+            sal = min(calc_sal, max(Decimal('0.00'), self._to_dec(sal_raw))) if sal_raw is not None else calc_sal
+            if sal <= Decimal('0.00'):
                 continue
             cli = str(r.get('cliente') or '').strip()
+            cmeta = cli_meta_by_name.get(cli.lower(), {})
+            cuit_display = str(r.get('cuit_cuil') or cmeta.get('cuit_raw') or '').strip()
             facturas_by_cli.setdefault(cli, []).append({
                 'id_ingreso': r.get('id_ingreso'),
+                'id_cliente': cmeta.get('id_cliente', ''),
                 'fecha': str(r.get('fecha_emision') or '')[:10],
                 'nro_factura': r.get('nro_factura_arca') or r.get('id_ingreso'),
                 'tipo_comprobante': r.get('tipo_comprobante') or '',
                 'cliente': cli,
-                'cuit': r.get('cuit_cuil') or '',
-                'total': tot,
-                'saldo': sal,
+                'cuit': cuit_display,
+                'total': float(tot),
+                'importe_cobrado': float(cob),
+                'monto_compensado': float(comp),
+                'saldo': float(sal),
                 'estado_cobro': r.get('estado_cobro') or ''
             })
 
         deudas_by_prov = {}
         for o in oc_rows:
-            tot = round(self._to_float(o.get('total')), 2)
-            pag = round(self._to_float(o.get('importe_pagado')), 2)
+            tot = self._to_dec(o.get('total'))
+            pag = self._to_dec(o.get('importe_pagado'))
+            calc_sal = max(Decimal('0.00'), tot - pag)
             sal_raw = o.get('saldo')
-            sal = round(self._to_float(sal_raw), 2) if (sal_raw is not None and self._to_float(sal_raw) > 0) else round(max(0.0, tot - pag), 2)
-            if sal <= 0.01:
+            sal = min(calc_sal, max(Decimal('0.00'), self._to_dec(sal_raw))) if sal_raw is not None else calc_sal
+            if sal <= Decimal('0.00'):
                 continue
             prov = str(o.get('proveedor') or '').strip()
+            oid = str(o.get('id_orden') or '').strip()
+            pmeta = prov_meta_by_id.get(str(o.get('id_proveedor') or '').strip().lower()) or prov_meta_by_name.get(prov.lower(), {})
+            comp_oc = comp_by_deuda.get(('ORDEN_COMPRA', oid.upper()), Decimal('0.00'))
+            pag_mon = max(Decimal('0.00'), pag - comp_oc)
+            cuit_display = str(o.get('cuit_proveedor') or pmeta.get('cuit_raw') or '').strip()
             deudas_by_prov.setdefault(prov, []).append({
                 'tipo_deuda': 'ORDEN_COMPRA',
-                'id_deuda': o.get('id_orden'),
+                'id_deuda': oid,
+                'id_proveedor': str(o.get('id_proveedor') or pmeta.get('id_proveedor') or '').strip(),
                 'fecha': str(o.get('fecha') or '')[:10],
                 'proveedor': prov,
-                'cuit': o.get('cuit_proveedor') or '',
-                'concepto': o.get('detalle') or o.get('tipo_insumo') or o.get('id_orden'),
+                'cuit': cuit_display,
+                'concepto': o.get('detalle') or o.get('tipo_insumo') or oid,
                 'nro_comprobante': o.get('nro_factura_proveedor') or '',
-                'total': tot,
-                'saldo': sal,
+                'total': float(tot),
+                'importe_pagado': float(pag),
+                'importe_pagado_monetario': float(pag_mon),
+                'monto_compensado': float(comp_oc),
+                'saldo': float(sal),
                 'estado': o.get('estado') or 'Pendiente'
             })
         for e in egr_pend_rows:
-            sal = round(self._to_float(e.get('saldo')), 2)
-            if sal <= 0.01:
+            tot = self._to_dec(e.get('total'))
+            pag = self._to_dec(e.get('importe_pagado'))
+            sal = max(Decimal('0.00'), self._to_dec(e.get('saldo')))
+            if sal <= Decimal('0.00'):
                 continue
             prov = str(e.get('proveedor') or '').strip()
             if not prov:
                 continue
+            eid = str(e.get('id_egreso') or '').strip()
+            pmeta = prov_meta_by_id.get(str(e.get('id_proveedor') or '').strip().lower()) or prov_meta_by_name.get(prov.lower(), {})
+            comp_e = comp_by_deuda.get(('EGRESO', eid.upper()), Decimal('0.00'))
+            cuit_display = str(e.get('cuit') or pmeta.get('cuit_raw') or '').strip()
             deudas_by_prov.setdefault(prov, []).append({
                 'tipo_deuda': 'EGRESO',
-                'id_deuda': e.get('id_egreso'),
+                'id_deuda': eid,
+                'id_proveedor': str(e.get('id_proveedor') or pmeta.get('id_proveedor') or '').strip(),
                 'fecha': str(e.get('fecha_comprobante') or '')[:10],
                 'proveedor': prov,
-                'cuit': e.get('cuit') or '',
-                'concepto': e.get('descripcion') or e.get('id_egreso'),
+                'cuit': cuit_display,
+                'concepto': e.get('descripcion') or eid,
                 'nro_comprobante': e.get('nro_comprobante') or '',
-                'total': round(self._to_float(e.get('total')), 2),
-                'saldo': sal,
+                'total': float(tot),
+                'importe_pagado': float(pag),
+                'importe_pagado_monetario': float(pag),
+                'monto_compensado': float(comp_e),
+                'saldo': float(sal),
                 'estado': e.get('estado_pago') or 'Pendiente'
             })
 
-        cli_cuit_map = {str(c['razon_social']).strip(): norm_cuit(c.get('cuit_cuil')) for c in cli_rows if c.get('razon_social')}
-        prov_cuit_map = {str(p['razon_social']).strip(): norm_cuit(p.get('cuit')) for p in prov_rows if p.get('razon_social')}
-
         suggested_pairs = []
         for cli_name, facts in facturas_by_cli.items():
-            c_cuit = cli_cuit_map.get(cli_name) or (norm_cuit(facts[0].get('cuit')) if facts else '')
+            cmeta = cli_meta_by_name.get(cli_name.lower(), {})
+            c_cuit = cmeta.get('cuit_norm') or (norm_cuit(facts[0].get('cuit')) if facts else '')
             for prov_name, debts in deudas_by_prov.items():
-                p_cuit = prov_cuit_map.get(prov_name) or (norm_cuit(debts[0].get('cuit')) if debts else '')
+                pmeta = prov_meta_by_name.get(prov_name.lower(), {})
+                p_cuit = pmeta.get('cuit_norm') or (norm_cuit(debts[0].get('cuit')) if debts else '')
                 match_reason = ''
                 if c_cuit and len(c_cuit) == 11 and c_cuit == p_cuit:
                     match_reason = f"CUIT coincidente ({c_cuit})"
@@ -10106,11 +10321,23 @@ class DataManager:
         return {
             'status': 'success',
             'clientes': [
-                {'nombre': k, 'cuit': cli_cuit_map.get(k, ''), 'facturas': v}
+                {
+                    'id_cliente': cli_meta_by_name.get(k.lower(), {}).get('id_cliente', ''),
+                    'nombre': k,
+                    'cuit': cli_meta_by_name.get(k.lower(), {}).get('cuit_raw') or (v[0].get('cuit', '') if v else ''),
+                    'cuit_norm': cli_meta_by_name.get(k.lower(), {}).get('cuit_norm') or norm_cuit(v[0].get('cuit', '') if v else ''),
+                    'facturas': v
+                }
                 for k, v in sorted(facturas_by_cli.items())
             ],
             'proveedores': [
-                {'nombre': k, 'cuit': prov_cuit_map.get(k, ''), 'deudas': v}
+                {
+                    'id_proveedor': prov_meta_by_name.get(k.lower(), {}).get('id_proveedor', ''),
+                    'nombre': k,
+                    'cuit': prov_meta_by_name.get(k.lower(), {}).get('cuit_raw') or (v[0].get('cuit', '') if v else ''),
+                    'cuit_norm': prov_meta_by_name.get(k.lower(), {}).get('cuit_norm') or norm_cuit(v[0].get('cuit', '') if v else ''),
+                    'deudas': v
+                }
                 for k, v in sorted(deudas_by_prov.items())
             ],
             'suggested_pairs': suggested_pairs
@@ -10119,42 +10346,64 @@ class DataManager:
     def registrar_compensacion_cc(self, payload):
         """
         Compensates a pending supplier debt (ORDEN_COMPRA or pending EGRESO) against a pending client invoice
-        atomically in PostgreSQL:
-        - Reduces both pending balances by the exact same amount (capped at min(pend_cli, pend_prov))
-        - Records paired C/C trail (client `cuentas_corrientes` HABER + `compensaciones_cc` visible in supplier CC)
-        - Generates ZERO cash inflow/outflow in Tesorería and ZERO distortion in Dashboard cash KPIs.
+        atomically in PostgreSQL using exact Decimal arithmetic:
+        - Supports same-CUIT and authorized cross-CUIT (different companies/economic group) compensations.
+        - When CUITs differ, requires explicit confirmation (`confirmar_distinto_cuit=True`) and mandatory
+          observation documenting the agreement.
+        - Reduces both pending balances by the exact same amount (capped at min(pend_cli, pend_prov)).
+        - Preserves original total/neto/IVA, generates ZERO movement in Tesorería/Cheques, and never mutates master data.
         """
+        from decimal import Decimal
         from sqlalchemy import text
         payload = payload or {}
         id_ingreso = str(payload.get('id_ingreso') or '').strip()
         tipo_deuda = str(payload.get('tipo_deuda_proveedor') or 'ORDEN_COMPRA').strip().upper()
         id_deuda = str(payload.get('id_deuda_proveedor') or '').strip()
-        monto_req = round(self._to_float(payload.get('monto')), 2)
-        fecha_val = sanitize_date_str(payload.get('fecha') or datetime.now().strftime('%Y-%m-%d'))
+        monto_raw = payload.get('monto')
+        if monto_raw is None or str(monto_raw).strip() == '':
+            return {"status": "error", "http_status": 400, "message": "El importe a compensar es obligatorio y debe ser mayor a $0."}
+        monto_req = self._to_dec(monto_raw)
+        fecha_raw = str(payload.get('fecha') or datetime.now().strftime('%Y-%m-%d')).strip()
+        try:
+            fecha_val = datetime.strptime(fecha_raw[:10], '%Y-%m-%d').date().isoformat()
+        except ValueError:
+            return {"status": "error", "http_status": 400, "message": "La fecha efectiva de compensación no es válida (se espera AAAA-MM-DD)."}
         obs_in = str(payload.get('observaciones') or '').strip()
+        usuario_resp = str(payload.get('usuario') or 'Sistema').strip() or 'Sistema'
+        confirmar_diff_cuit = bool(payload.get('confirmar_distinto_cuit') in (True, 'true', 'True', 1, '1', 'si', 'sí'))
 
         if not id_ingreso or not id_deuda:
-            return {"status": "error", "message": "Debe seleccionar la factura de cliente y la deuda de proveedor a compensar."}
+            return {"status": "error", "http_status": 400, "message": "Debe seleccionar la factura de cliente y la deuda de proveedor a compensar."}
         if tipo_deuda not in ('ORDEN_COMPRA', 'EGRESO'):
-            return {"status": "error", "message": "Tipo de deuda de proveedor inválido."}
-        if monto_req <= 0:
-            return {"status": "error", "message": "El importe a compensar debe ser mayor a $0."}
+            return {"status": "error", "http_status": 400, "message": "Tipo de deuda de proveedor inválido."}
+        if monto_req <= Decimal('0.00'):
+            return {"status": "error", "http_status": 400, "message": "El importe a compensar debe ser mayor a $0."}
+
+        norm_cuit = lambda s: re.sub(r'\D', '', str(s or ''))
 
         def _tx(conn):
+            # 1. Lock invoice first, then supplier debt (deterministic lock order)
             ing = conn.execute(
                 text("SELECT * FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
                 {'iid': id_ingreso}
             ).mappings().fetchone()
             if not ing:
-                return {"status": "error", "message": f"Factura de cliente {id_ingreso} no encontrada."}
+                return {"status": "error", "http_status": 404, "message": f"Factura de cliente {id_ingreso} no encontrada."}
 
-            tot_cli = round(self._to_float(ing.get('total')), 2)
-            cob_cli = round(self._to_float(ing.get('importe_cobrado')), 2)
-            comp_cli = round(self._to_float(ing.get('monto_compensado')), 2)
+            est_ing_up = str(ing.get('estado_cobro') or '').strip().upper()
+            tipo_ing_low = str(ing.get('tipo_comprobante') or '').strip().lower()
+            if any(k in tipo_ing_low for k in ('vuelto', 'entrega cc', 'adelanto', 'seña')):
+                return {"status": "error", "http_status": 400, "message": f"El comprobante {id_ingreso} ({ing.get('tipo_comprobante')}) no es una factura compensable."}
+
+            tot_cli = self._to_dec(ing.get('total'))
+            cob_cli = self._to_dec(ing.get('importe_cobrado'))
+            comp_cli = self._to_dec(ing.get('monto_compensado'))
+            calc_pend_cli = max(Decimal('0.00'), tot_cli - cob_cli - comp_cli)
             sal_cli_col = ing.get('saldo')
-            pend_cli = round(self._to_float(sal_cli_col), 2) if (sal_cli_col is not None and self._to_float(sal_cli_col) > 0) else round(max(0.0, tot_cli - cob_cli - comp_cli), 2)
-            if str(ing.get('estado_cobro') or '').strip().upper() in ('COBRADO', 'ANULADO') or pend_cli <= 0.01:
-                return {"status": "error", "message": f"La factura {id_ingreso} no tiene saldo pendiente de cobro."}
+            pend_cli = min(calc_pend_cli, max(Decimal('0.00'), self._to_dec(sal_cli_col))) if sal_cli_col is not None else calc_pend_cli
+
+            if est_ing_up in ('COBRADO', 'ANULADO', 'ANULADA') or pend_cli <= Decimal('0.00'):
+                return {"status": "error", "http_status": 400, "message": f"La factura {id_ingreso} no tiene saldo pendiente de cobro (Estado: {ing.get('estado_cobro')})."}
 
             if tipo_deuda == 'ORDEN_COMPRA':
                 deb = conn.execute(
@@ -10162,14 +10411,19 @@ class DataManager:
                     {'oid': id_deuda}
                 ).mappings().fetchone()
                 if not deb:
-                    return {"status": "error", "message": f"Orden de Compra {id_deuda} no encontrada."}
-                if bool(deb.get('importe_pendiente')) or self._to_float(deb.get('total')) <= 0.01:
-                    return {"status": "error", "message": f"La Orden de Compra {id_deuda} no tiene monto confirmado."}
-                tot_prov = round(self._to_float(deb.get('total')), 2)
-                pag_prov = round(self._to_float(deb.get('importe_pagado')), 2)
-                pend_prov = round(max(0.0, tot_prov - pag_prov), 2)
-                if str(deb.get('estado') or '').strip().lower() == 'pagado' or pend_prov <= 0.01:
-                    return {"status": "error", "message": f"La Orden de Compra {id_deuda} ya no tiene saldo pendiente."}
+                    return {"status": "error", "http_status": 404, "message": f"Orden de Compra {id_deuda} no encontrada."}
+                est_deb_low = str(deb.get('estado') or '').strip().lower()
+                if est_deb_low in ('anulado', 'anulada', 'cancelado', 'cancelada'):
+                    return {"status": "error", "http_status": 400, "message": f"La Orden de Compra {id_deuda} está anulada y no puede compensarse."}
+                tot_prov = self._to_dec(deb.get('total'))
+                if bool(deb.get('importe_pendiente')) or tot_prov <= Decimal('0.00'):
+                    return {"status": "error", "http_status": 400, "message": f"La Orden de Compra {id_deuda} no tiene monto confirmado."}
+                pag_prov = self._to_dec(deb.get('importe_pagado'))
+                calc_pend_prov = max(Decimal('0.00'), tot_prov - pag_prov)
+                sal_deb_col = deb.get('saldo')
+                pend_prov = min(calc_pend_prov, max(Decimal('0.00'), self._to_dec(sal_deb_col))) if sal_deb_col is not None else calc_pend_prov
+                if est_deb_low in ('pagado', 'pagada') or pend_prov <= Decimal('0.00'):
+                    return {"status": "error", "http_status": 400, "message": f"La Orden de Compra {id_deuda} ya no tiene saldo pendiente."}
                 prov_nombre = str(deb.get('proveedor') or '').strip()
                 cuit_prov = str(deb.get('cuit_proveedor') or '').strip()
             else:
@@ -10178,10 +10432,15 @@ class DataManager:
                     {'eid': id_deuda}
                 ).mappings().fetchone()
                 if not deb:
-                    return {"status": "error", "message": f"Egreso {id_deuda} no encontrado."}
-                pend_prov = round(self._to_float(deb.get('saldo')), 2)
-                if pend_prov <= 0.01:
-                    return {"status": "error", "message": f"El egreso {id_deuda} no tiene saldo pendiente."}
+                    return {"status": "error", "http_status": 404, "message": f"Egreso {id_deuda} no encontrado."}
+                est_deb_low = str(deb.get('estado_pago') or '').strip().lower()
+                if est_deb_low in ('anulado', 'anulada', 'revertido', 'rechazado', 'pagado'):
+                    return {"status": "error", "http_status": 400, "message": f"El egreso {id_deuda} no está habilitado para compensar (Estado: {deb.get('estado_pago')})."}
+                tot_prov = self._to_dec(deb.get('total'))
+                pag_prov = self._to_dec(deb.get('importe_pagado'))
+                pend_prov = max(Decimal('0.00'), self._to_dec(deb.get('saldo')))
+                if pend_prov <= Decimal('0.00'):
+                    return {"status": "error", "http_status": 400, "message": f"El egreso {id_deuda} no tiene saldo pendiente."}
                 prov_nombre = str(deb.get('proveedor') or '').strip()
                 cuit_prov = str(deb.get('cuit') or '').strip()
 
@@ -10189,24 +10448,65 @@ class DataManager:
             cuit_cli = str(ing.get('cuit_cuil') or '').strip()
             nro_fact = str(ing.get('nro_factura_arca') or id_ingreso).strip()
 
-            max_comp = round(min(pend_cli, pend_prov), 2)
-            if monto_req > max_comp + 0.01:
+            # Resolve master IDs & canonical CUITs without modifying master tables
+            cli_row = conn.execute(
+                text("SELECT id_cliente, cuit_cuil FROM clientes WHERE LOWER(TRIM(razon_social)) = LOWER(TRIM(:cn)) LIMIT 1"),
+                {'cn': cli_nombre}
+            ).mappings().fetchone()
+            id_cli_comp = str(cli_row.get('id_cliente') or '').strip() if cli_row else ''
+            if not cuit_cli and cli_row and cli_row.get('cuit_cuil'):
+                cuit_cli = str(cli_row.get('cuit_cuil')).strip()
+
+            id_prov_comp, cuit_prov_res = self._resolve_proveedor_id_in_tx(
+                conn, prov_nombre, cuit_prov, explicit_id=deb.get('id_proveedor')
+            )
+            if not cuit_prov and cuit_prov_res:
+                cuit_prov = str(cuit_prov_res).strip()
+
+            # Cross-CUIT detection & authorization enforcement (Section 1)
+            cuit_cli_digits = norm_cuit(cuit_cli)
+            cuit_prov_digits = norm_cuit(cuit_prov)
+            if cuit_cli_digits and cuit_prov_digits:
+                is_distinto_cuit = (cuit_cli_digits != cuit_prov_digits)
+            else:
+                is_distinto_cuit = (cli_nombre.lower() != prov_nombre.lower())
+
+            if is_distinto_cuit:
+                if not confirmar_diff_cuit:
+                    return {
+                        "status": "error",
+                        "http_status": 400,
+                        "error_code": "CROSS_CUIT_CONFIRMATION_REQUIRED",
+                        "message": f"El cliente ({cli_nombre} · CUIT {cuit_cli or 'sin CUIT'}) y el proveedor ({prov_nombre} · CUIT {cuit_prov or 'sin CUIT'}) poseen distinto CUIT. Confirmá expresamente la autorización de compensación entre terceros para continuar."
+                    }
+                if len(obs_in) < 5:
+                    return {
+                        "status": "error",
+                        "http_status": 400,
+                        "error_code": "CROSS_CUIT_OBSERVATION_REQUIRED",
+                        "message": "Para compensaciones entre empresas con distinto CUIT es obligatorio ingresar una observación que documente el acuerdo entre las partes."
+                    }
+
+            max_comp = min(pend_cli, pend_prov)
+            if monto_req > max_comp:
                 return {
                     "status": "error",
-                    "message": f"El importe a compensar (${monto_req:,.2f}) supera el máximo compensable (${max_comp:,.2f}, menor saldo pendiente entre ambos documentos)."
+                    "http_status": 400,
+                    "message": f"El importe a compensar (${float(monto_req):,.2f}) supera el máximo compensable (${float(max_comp):,.2f}, menor saldo pendiente entre ambos documentos)."
                 }
-            monto_eff = min(monto_req, max_comp)
+            monto_eff = monto_req
 
-            new_pend_cli = round(max(0.0, pend_cli - monto_eff), 2)
-            new_pend_prov = round(max(0.0, pend_prov - monto_eff), 2)
+            new_pend_cli = max(Decimal('0.00'), pend_cli - monto_eff)
+            new_pend_prov = max(Decimal('0.00'), pend_prov - monto_eff)
 
             comp_id = self._db().next_id_in_tx(conn, 'compensaciones_cc', 'COMP', 'id_compensacion')
             cc_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
 
-            # 1. Update client invoice (reduces saldo & records monto_compensado WITHOUT touching importe_cobrado)
-            new_est_cli = 'COBRADO' if new_pend_cli <= 0.01 else 'Cobrado Parcial'
+            # 1. Update client invoice (reduces saldo & records monto_compensado WITHOUT touching importe_cobrado, total, neto or iva)
+            new_est_cli = 'COBRADO' if new_pend_cli <= Decimal('0.00') else 'Cobrado Parcial'
             obs_cli_prev = str(ing.get('observaciones') or '').strip()
-            obs_cli_note = f"[Compensación {comp_id}: ${monto_eff:,.2f} vs {prov_nombre} ({id_deuda}) | Fecha: {fecha_val}]"
+            cuit_tag = " [Distinto CUIT autorizado]" if is_distinto_cuit else ""
+            obs_cli_note = f"[Compensación {comp_id}: ${float(monto_eff):,.2f} vs {prov_nombre} ({id_deuda}) | Fecha: {fecha_val}{cuit_tag}]"
             obs_cli_new = f"{obs_cli_prev} | {obs_cli_note}".strip(' |')
             conn.execute(text("""
                 UPDATE ingresos SET
@@ -10222,7 +10522,7 @@ class DataManager:
             })
 
             # 2. Insert Client CC movement (referencia_id = comp_id so CC-FACT-<id_ingreso> DEBE is preserved!)
-            cc_concepto = f"Compensación {comp_id} · Factura {nro_fact} ({id_ingreso}) con Proveedor {prov_nombre} ({id_deuda})"
+            cc_concepto = f"Compensación {comp_id} · Factura {nro_fact} ({id_ingreso}) con Proveedor {prov_nombre} ({id_deuda}){' [Distinto CUIT]' if is_distinto_cuit else ''}"
             conn.execute(text("""
                 INSERT INTO cuentas_corrientes (
                     id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
@@ -10239,10 +10539,10 @@ class DataManager:
 
             # 3. Update supplier debt
             if tipo_deuda == 'ORDEN_COMPRA':
-                new_pag_prov = round(pag_prov + monto_eff, 2)
-                new_est_prov = 'Pagado' if new_pend_prov <= 0.01 else 'Pagado Parcial'
+                new_pag_prov = pag_prov + monto_eff
+                new_est_prov = 'Pagado' if new_pend_prov <= Decimal('0.00') else 'Pagado Parcial'
                 obs_oc_prev = str(deb.get('observaciones') or '').strip()
-                obs_oc_new = f"{obs_oc_prev} | [Compensación {comp_id}: ${monto_eff:,.2f} vs {cli_nombre} ({id_ingreso})]".strip(' |')
+                obs_oc_new = f"{obs_oc_prev} | [Compensación {comp_id}: ${float(monto_eff):,.2f} vs {cli_nombre} ({id_ingreso}){cuit_tag}]".strip(' |')
                 conn.execute(text("""
                     UPDATE ordenes_compra SET
                         importe_pagado = :pag,
@@ -10257,9 +10557,9 @@ class DataManager:
                     'fecha': fecha_val, 'obs': obs_oc_new, 'oid': id_deuda
                 })
             else:
-                new_est_egr = 'Pagado' if new_pend_prov <= 0.01 else 'Pagado Parcial'
+                new_est_egr = 'Pagado' if new_pend_prov <= Decimal('0.00') else 'Pagado Parcial'
                 obs_e_prev = str(deb.get('observaciones') or '').strip()
-                obs_e_new = f"{obs_e_prev} | [Compensación {comp_id}: ${monto_eff:,.2f} vs {cli_nombre} ({id_ingreso})]".strip(' |')
+                obs_e_new = f"{obs_e_prev} | [Compensación {comp_id}: ${float(monto_eff):,.2f} vs {cli_nombre} ({id_ingreso}){cuit_tag}]".strip(' |')
                 conn.execute(text("""
                     UPDATE egresos SET
                         saldo = :sal,
@@ -10269,48 +10569,320 @@ class DataManager:
                     WHERE id_egreso = :eid
                 """), {'sal': new_pend_prov, 'est': new_est_egr, 'obs': obs_e_new, 'eid': id_deuda})
 
-            # 4. Insert paired audit record in compensaciones_cc
-            id_prov_comp, _ = self._resolve_proveedor_id_in_tx(
-                conn, prov_nombre, cuit_prov, explicit_id=deb.get('id_proveedor')
-            )
+            # 4. Insert paired audit record in compensaciones_cc with full traceability
             conn.execute(text("""
                 INSERT INTO compensaciones_cc (
-                    id_compensacion, fecha, cliente, cuit_cliente, id_proveedor, proveedor, cuit_proveedor,
+                    id_compensacion, fecha, id_cliente, cliente, cuit_cliente, id_proveedor, proveedor, cuit_proveedor,
                     id_ingreso, tipo_deuda_proveedor, id_deuda_proveedor, monto,
                     pendiente_cliente_antes, pendiente_cliente_despues,
                     pendiente_proveedor_antes, pendiente_proveedor_despues,
-                    id_movimiento_cc, observaciones, created_at
+                    id_movimiento_cc, observaciones, usuario, distinto_cuit, estado, created_at
                 ) VALUES (
-                    :cid, CAST(:fecha AS date), :cli, :cuit_c, :id_prov, :prov, :cuit_p,
+                    :cid, CAST(:fecha AS date), :id_cli, :cli, :cuit_c, :id_prov, :prov, :cuit_p,
                     :iid, :tdeuda, :ideuda, :monto,
                     :pca, :pcd, :ppa, :ppd,
-                    :ccid, :obs, NOW()
+                    :ccid, :obs, :usr, :diff_cuit, 'Activa', NOW()
                 )
             """), {
-                'cid': comp_id, 'fecha': fecha_val, 'cli': cli_nombre, 'cuit_c': cuit_cli or None,
-                'id_prov': id_prov_comp, 'prov': prov_nombre, 'cuit_p': cuit_prov or None,
+                'cid': comp_id, 'fecha': fecha_val, 'id_cli': id_cli_comp or None, 'cli': cli_nombre,
+                'cuit_c': cuit_cli or None, 'id_prov': id_prov_comp or None, 'prov': prov_nombre, 'cuit_p': cuit_prov or None,
                 'iid': id_ingreso, 'tdeuda': tipo_deuda, 'ideuda': id_deuda, 'monto': monto_eff,
                 'pca': pend_cli, 'pcd': new_pend_cli, 'ppa': pend_prov, 'ppd': new_pend_prov,
-                'ccid': cc_id, 'obs': obs_in
+                'ccid': cc_id, 'obs': obs_in, 'usr': usuario_resp, 'diff_cuit': is_distinto_cuit
             })
 
             return {
                 "status": "success",
                 "id": comp_id,
                 "id_movimiento_cc": cc_id,
-                "monto_compensado": monto_eff,
+                "fecha": fecha_val,
+                "monto_compensado": float(monto_eff),
+                "id_cliente": id_cli_comp,
                 "cliente": cli_nombre,
+                "cuit_cliente": cuit_cli,
+                "id_proveedor": id_prov_comp or '',
                 "proveedor": prov_nombre,
+                "cuit_proveedor": cuit_prov,
+                "distinto_cuit": is_distinto_cuit,
+                "usuario": usuario_resp,
+                "observaciones": obs_in,
                 "id_ingreso": id_ingreso,
+                "tipo_deuda_proveedor": tipo_deuda,
                 "id_deuda_proveedor": id_deuda,
-                "pendiente_cliente_antes": pend_cli,
-                "pendiente_cliente_despues": new_pend_cli,
-                "pendiente_proveedor_antes": pend_prov,
-                "pendiente_proveedor_despues": new_pend_prov,
-                "message": f"Compensación {comp_id} registrada por ${monto_eff:,.2f} sin movimiento en Tesorería."
+                "pendiente_cliente_antes": float(pend_cli),
+                "pendiente_cliente_despues": float(new_pend_cli),
+                "pendiente_proveedor_antes": float(pend_prov),
+                "pendiente_proveedor_despues": float(new_pend_prov),
+                "message": f"Compensación {comp_id} registrada por ${float(monto_eff):,.2f} sin movimiento en Tesorería."
             }
 
         return self._run_tx("registrar_compensacion_cc", _tx)
+
+    def get_compensaciones_cc(self, cliente=None, proveedor=None, fecha_desde=None, fecha_hasta=None, estado=None, solo_distinto_cuit=None):
+        """Returns full audit history of CC compensations with counterpart details and annulment trace."""
+        from sqlalchemy import text
+        where = ["1=1"]
+        params = {}
+        if cliente and str(cliente).strip():
+            where.append("LOWER(TRIM(c.cliente)) LIKE :cli")
+            params['cli'] = f"%{str(cliente).strip().lower()}%"
+        if proveedor and str(proveedor).strip():
+            where.append("LOWER(TRIM(c.proveedor)) LIKE :prov")
+            params['prov'] = f"%{str(proveedor).strip().lower()}%"
+        if fecha_desde and str(fecha_desde).strip():
+            where.append("c.fecha >= CAST(:fd AS date)")
+            params['fd'] = str(fecha_desde).strip()[:10]
+        if fecha_hasta and str(fecha_hasta).strip():
+            where.append("c.fecha <= CAST(:fh AS date)")
+            params['fh'] = str(fecha_hasta).strip()[:10]
+        if estado and str(estado).strip().lower() not in ('', 'todos', 'todas'):
+            where.append("LOWER(COALESCE(c.estado, 'Activa')) = :est")
+            params['est'] = str(estado).strip().lower()
+        if str(solo_distinto_cuit or '').strip().lower() in ('1', 'true', 'si', 'sí'):
+            where.append("COALESCE(c.distinto_cuit, FALSE) = TRUE")
+
+        sql = f"""
+            SELECT c.id_compensacion, c.fecha, c.id_cliente, c.cliente, c.cuit_cliente,
+                   c.id_proveedor, c.proveedor, c.cuit_proveedor,
+                   c.id_ingreso, i.nro_factura_arca, c.tipo_deuda_proveedor, c.id_deuda_proveedor,
+                   c.monto, c.pendiente_cliente_antes, c.pendiente_cliente_despues,
+                   c.pendiente_proveedor_antes, c.pendiente_proveedor_despues,
+                   c.id_movimiento_cc, c.observaciones, c.usuario,
+                   COALESCE(c.distinto_cuit, FALSE) AS distinto_cuit,
+                   COALESCE(c.estado, 'Activa') AS estado,
+                   c.fecha_anulacion, c.usuario_anulacion, c.motivo_anulacion,
+                   c.id_movimiento_cc_anulacion, c.created_at
+            FROM compensaciones_cc c
+            LEFT JOIN ingresos i ON i.id_ingreso = c.id_ingreso
+            WHERE {' AND '.join(where)}
+            ORDER BY c.fecha DESC, c.id_compensacion DESC
+        """
+        items = []
+        tot_activo = 0.0
+        with self._read_conn() as conn:
+            rows = conn.execute(text(sql), params).mappings().fetchall()
+            for r in rows:
+                amt = round(float(r['monto'] or 0.0), 2)
+                est = str(r['estado'] or 'Activa')
+                if est.lower() == 'activa':
+                    tot_activo = round(tot_activo + amt, 2)
+                items.append({
+                    'id_compensacion': r['id_compensacion'],
+                    'fecha': str(r['fecha'] or '')[:10],
+                    'id_cliente': r['id_cliente'] or '',
+                    'cliente': r['cliente'] or '',
+                    'cuit_cliente': r['cuit_cliente'] or '',
+                    'id_proveedor': r['id_proveedor'] or '',
+                    'proveedor': r['proveedor'] or '',
+                    'cuit_proveedor': r['cuit_proveedor'] or '',
+                    'id_ingreso': r['id_ingreso'] or '',
+                    'nro_factura': r['nro_factura_arca'] or r['id_ingreso'] or '',
+                    'tipo_deuda_proveedor': r['tipo_deuda_proveedor'] or '',
+                    'id_deuda_proveedor': r['id_deuda_proveedor'] or '',
+                    'monto': amt,
+                    'pendiente_cliente_antes': round(float(r['pendiente_cliente_antes'] or 0.0), 2),
+                    'pendiente_cliente_despues': round(float(r['pendiente_cliente_despues'] or 0.0), 2),
+                    'pendiente_proveedor_antes': round(float(r['pendiente_proveedor_antes'] or 0.0), 2),
+                    'pendiente_proveedor_despues': round(float(r['pendiente_proveedor_despues'] or 0.0), 2),
+                    'id_movimiento_cc': r['id_movimiento_cc'] or '',
+                    'observaciones': r['observaciones'] or '',
+                    'usuario': r['usuario'] or '',
+                    'distinto_cuit': bool(r['distinto_cuit']),
+                    'estado': est,
+                    'fecha_anulacion': str(r['fecha_anulacion'])[:10] if r['fecha_anulacion'] else None,
+                    'usuario_anulacion': r['usuario_anulacion'] or '',
+                    'motivo_anulacion': r['motivo_anulacion'] or '',
+                    'id_movimiento_cc_anulacion': r['id_movimiento_cc_anulacion'] or ''
+                })
+        return {
+            'status': 'success',
+            'compensaciones': items,
+            'count': len(items),
+            'total_activo': tot_activo
+        }
+
+    def anular_compensacion_cc(self, comp_id, payload=None):
+        """
+        Safely annuls an active compensation atomically in PostgreSQL:
+        - Locks compensation, client invoice, and supplier debt (FOR UPDATE).
+        - Prevents double reversal and validates document integrity/balances.
+        - Restores exact compensated amount to both documents WITHOUT generating Tesorería cash movement.
+        - Preserves historical trail by inserting a dated counter-entry on `fecha_anulacion` (preserving prior monthly closings).
+        """
+        from decimal import Decimal
+        from sqlalchemy import text
+        payload = payload or {}
+        cid_clean = str(comp_id or '').strip()
+        motivo = str(payload.get('motivo') or payload.get('observaciones') or '').strip()
+        usuario_anul = str(payload.get('usuario') or 'Sistema').strip() or 'Sistema'
+        f_anul_raw = str(payload.get('fecha_anulacion') or datetime.now().strftime('%Y-%m-%d')).strip()
+
+        if not cid_clean:
+            return {"status": "error", "http_status": 400, "message": "ID de compensación requerido."}
+        if len(motivo) < 4:
+            return {"status": "error", "http_status": 400, "message": "Debe ingresar un motivo de anulación."}
+        try:
+            f_anul_dt = datetime.strptime(f_anul_raw[:10], '%Y-%m-%d').date()
+        except ValueError:
+            return {"status": "error", "http_status": 400, "message": "Fecha de anulación inválida (AAAA-MM-DD)."}
+
+        def _tx(conn):
+            comp = conn.execute(
+                text("SELECT * FROM compensaciones_cc WHERE id_compensacion = :cid FOR UPDATE"),
+                {'cid': cid_clean}
+            ).mappings().fetchone()
+            if not comp:
+                return {"status": "error", "http_status": 404, "message": f"Compensación {cid_clean} no encontrada."}
+
+            if str(comp.get('estado') or 'Activa').strip().lower() == 'anulada':
+                return {"status": "error", "http_status": 409, "message": f"La compensación {cid_clean} ya fue anulada previamente (el {comp.get('fecha_anulacion')})."}
+
+            comp_fecha = comp.get('fecha')
+            if comp_fecha and f_anul_dt < comp_fecha:
+                return {
+                    "status": "error",
+                    "http_status": 400,
+                    "message": f"La fecha de anulación ({f_anul_dt.isoformat()}) no puede ser anterior a la fecha de la compensación ({comp_fecha.isoformat()})."
+                }
+
+            monto = self._to_dec(comp.get('monto'))
+            id_ingreso = str(comp.get('id_ingreso') or '').strip()
+            tipo_deuda = str(comp.get('tipo_deuda_proveedor') or 'ORDEN_COMPRA').strip().upper()
+            id_deuda = str(comp.get('id_deuda_proveedor') or '').strip()
+
+            ing = conn.execute(
+                text("SELECT * FROM ingresos WHERE id_ingreso = :iid FOR UPDATE"),
+                {'iid': id_ingreso}
+            ).mappings().fetchone()
+            if not ing:
+                return {"status": "error", "http_status": 409, "message": f"No se puede anular: la factura vinculada {id_ingreso} ya no existe."}
+            if str(ing.get('estado_cobro') or '').strip().upper() in ('ANULADO', 'ANULADA'):
+                return {"status": "error", "http_status": 409, "message": f"No se puede anular: la factura vinculada {id_ingreso} está anulada."}
+
+            tot_cli = self._to_dec(ing.get('total'))
+            cob_cli = self._to_dec(ing.get('importe_cobrado'))
+            comp_cli = self._to_dec(ing.get('monto_compensado'))
+            if comp_cli + Decimal('0.01') < monto:
+                return {"status": "error", "http_status": 409, "message": f"Inconsistencia detectada: la factura {id_ingreso} registra monto compensado (${float(comp_cli):,.2f}) menor al importe a revertir (${float(monto):,.2f})."}
+
+            new_comp_cli = max(Decimal('0.00'), comp_cli - monto)
+            new_sal_cli = min(tot_cli, max(Decimal('0.00'), tot_cli - cob_cli - new_comp_cli))
+            new_est_cli = 'COBRADO' if new_sal_cli <= Decimal('0.00') else ('Cobrado Parcial' if (cob_cli + new_comp_cli) > Decimal('0.00') else 'Pendiente de Cobro')
+
+            if tipo_deuda == 'ORDEN_COMPRA':
+                deb = conn.execute(
+                    text("SELECT * FROM ordenes_compra WHERE id_orden = :oid FOR UPDATE"),
+                    {'oid': id_deuda}
+                ).mappings().fetchone()
+                if not deb:
+                    return {"status": "error", "http_status": 409, "message": f"No se puede anular: la Orden de Compra vinculada {id_deuda} ya no existe."}
+                tot_prov = self._to_dec(deb.get('total'))
+                pag_prov = self._to_dec(deb.get('importe_pagado'))
+                if pag_prov + Decimal('0.01') < monto:
+                    return {"status": "error", "http_status": 409, "message": f"Inconsistencia detectada: la Orden {id_deuda} registra importe pagado (${float(pag_prov):,.2f}) menor al monto a revertir (${float(monto):,.2f})."}
+                new_pag_prov = max(Decimal('0.00'), pag_prov - monto)
+                new_sal_prov = min(tot_prov, max(Decimal('0.00'), tot_prov - new_pag_prov))
+                new_est_prov = 'Pagado' if new_sal_prov <= Decimal('0.00') else ('Pagado Parcial' if new_pag_prov > Decimal('0.00') else 'Pendiente')
+            else:
+                deb = conn.execute(
+                    text("SELECT * FROM egresos WHERE id_egreso = :eid FOR UPDATE"),
+                    {'eid': id_deuda}
+                ).mappings().fetchone()
+                if not deb:
+                    return {"status": "error", "http_status": 409, "message": f"No se puede anular: el egreso vinculado {id_deuda} ya no existe."}
+                tot_prov = self._to_dec(deb.get('total'))
+                pag_prov = self._to_dec(deb.get('importe_pagado'))
+                sal_prov_curr = self._to_dec(deb.get('saldo'))
+                new_sal_prov = min(tot_prov, sal_prov_curr + monto)
+                new_est_prov = 'Pagado' if new_sal_prov <= Decimal('0.00') else ('Pagado Parcial' if pag_prov > Decimal('0.00') else 'Pendiente')
+
+            # 1. Restore client invoice
+            obs_ing_new = f"{str(ing.get('observaciones') or '').strip()} | [Anulación {cid_clean}: +${float(monto):,.2f} | Fecha: {f_anul_dt.isoformat()} | Motivo: {motivo}]".strip(' |')
+            conn.execute(text("""
+                UPDATE ingresos SET
+                    monto_compensado = :mcomp,
+                    saldo = :sal,
+                    estado_cobro = :est,
+                    observaciones = :obs,
+                    updated_at = NOW()
+                WHERE id_ingreso = :iid
+            """), {'mcomp': new_comp_cli, 'sal': new_sal_cli, 'est': new_est_cli, 'obs': obs_ing_new, 'iid': id_ingreso})
+
+            # 2. Restore supplier debt
+            if tipo_deuda == 'ORDEN_COMPRA':
+                obs_oc_new = f"{str(deb.get('observaciones') or '').strip()} | [Anulación {cid_clean}: +${float(monto):,.2f} | Fecha: {f_anul_dt.isoformat()} | Motivo: {motivo}]".strip(' |')
+                conn.execute(text("""
+                    UPDATE ordenes_compra SET
+                        importe_pagado = :pag,
+                        saldo = :sal,
+                        estado = :est,
+                        observaciones = :obs,
+                        updated_at = NOW()
+                    WHERE id_orden = :oid
+                """), {'pag': new_pag_prov, 'sal': new_sal_prov, 'est': new_est_prov, 'obs': obs_oc_new, 'oid': id_deuda})
+            else:
+                obs_e_new = f"{str(deb.get('observaciones') or '').strip()} | [Anulación {cid_clean}: +${float(monto):,.2f} | Fecha: {f_anul_dt.isoformat()} | Motivo: {motivo}]".strip(' |')
+                conn.execute(text("""
+                    UPDATE egresos SET
+                        saldo = :sal,
+                        estado_pago = :est,
+                        observaciones = :obs,
+                        updated_at = NOW()
+                    WHERE id_egreso = :eid
+                """), {'sal': new_sal_prov, 'est': new_est_prov, 'obs': obs_e_new, 'eid': id_deuda})
+
+            # 3. Insert dated counter-entry in Client CC (preserves original movement & prior monthly closings!)
+            cc_anul_id = self._db().next_id_in_tx(conn, 'cuentas_corrientes', 'CC', 'id_movimiento')
+            nro_fact = str(ing.get('nro_factura_arca') or id_ingreso).strip()
+            conn.execute(text("""
+                INSERT INTO cuentas_corrientes (
+                    id_movimiento, fecha, fecha_vencimiento, cliente, cuit,
+                    tipo_comprobante, referencia_id, concepto, debe, haber, observaciones, created_at
+                ) VALUES (
+                    :ccid, CAST(:fecha AS date), CAST(:fecha AS date), :cli, :cuit,
+                    'Anulación Compensación C/C', :ref_id, :concepto, :debe, 0, :obs, NOW()
+                )
+            """), {
+                'ccid': cc_anul_id,
+                'fecha': f_anul_dt.isoformat(),
+                'cli': comp.get('cliente'),
+                'cuit': comp.get('cuit_cliente'),
+                'ref_id': f"ANUL-{cid_clean}",
+                'concepto': f"Anulación {cid_clean} · Restitución Factura {nro_fact} ({id_ingreso}) / {comp.get('proveedor')} ({id_deuda})",
+                'debe': monto,
+                'obs': f"Motivo: {motivo} (Usuario: {usuario_anul})"
+            })
+
+            # 4. Mark compensation row as Anulada (preserving full historical record)
+            conn.execute(text("""
+                UPDATE compensaciones_cc SET
+                    estado = 'Anulada',
+                    fecha_anulacion = CAST(:fanul AS date),
+                    usuario_anulacion = :uanul,
+                    motivo_anulacion = :mot,
+                    id_movimiento_cc_anulacion = :ccanul
+                WHERE id_compensacion = :cid
+            """), {
+                'fanul': f_anul_dt.isoformat(),
+                'uanul': usuario_anul,
+                'mot': motivo,
+                'ccanul': cc_anul_id,
+                'cid': cid_clean
+            })
+
+            return {
+                "status": "success",
+                "id": cid_clean,
+                "estado": "Anulada",
+                "fecha_anulacion": f_anul_dt.isoformat(),
+                "id_movimiento_cc_anulacion": cc_anul_id,
+                "monto_restituido": float(monto),
+                "saldo_cliente_restituido": float(new_sal_cli),
+                "saldo_proveedor_restituido": float(new_sal_prov),
+                "message": f"Compensación {cid_clean} anulada correctamente. Se restituyeron ${float(monto):,.2f} en ambos comprobantes sin mover Tesorería."
+            }
+
+        return self._run_tx("anular_compensacion_cc", _tx)
 
     def get_estado_general_cuentas_corrientes(self):
         """
@@ -10389,7 +10961,8 @@ class DataManager:
         with self._read_conn() as conn:
             comp_rows = conn.execute(text("""
                 SELECT id_compensacion, fecha, cliente, id_proveedor, proveedor, cuit_proveedor,
-                       id_ingreso, tipo_deuda_proveedor, id_deuda_proveedor, monto, observaciones
+                       id_ingreso, tipo_deuda_proveedor, id_deuda_proveedor, monto, observaciones,
+                       COALESCE(estado, 'Activa') AS estado, fecha_anulacion, motivo_anulacion
                 FROM compensaciones_cc
                 ORDER BY fecha ASC, id_compensacion ASC
             """)).mappings().fetchall()

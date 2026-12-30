@@ -1560,9 +1560,40 @@ def api_compensacion_candidatos():
 @app.route('/api/cuentas_corrientes/compensar', methods=['POST'])
 def api_registrar_compensacion_cc():
     try:
-        payload = request.json or {}
+        payload = dict(request.json or {})
+        payload['usuario'] = session.get('user_name') or session.get('user_id') or 'Sistema'
         res = db.registrar_compensacion_cc(payload)
-        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        code = res.get('http_status', 400) if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/cuentas_corrientes/compensaciones', methods=['GET'])
+def api_listar_compensaciones_cc():
+    try:
+        res = db.get_compensaciones_cc(
+            cliente=request.args.get('cliente'),
+            proveedor=request.args.get('proveedor'),
+            fecha_desde=request.args.get('fecha_desde'),
+            fecha_hasta=request.args.get('fecha_hasta'),
+            estado=request.args.get('estado'),
+            solo_distinto_cuit=request.args.get('solo_distinto_cuit')
+        )
+        return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/cuentas_corrientes/compensaciones/<cid>/anular', methods=['POST'])
+def api_anular_compensacion_cc(cid):
+    try:
+        payload = dict(request.json or {})
+        payload['usuario'] = session.get('user_name') or session.get('user_id') or 'Sistema'
+        res = db.anular_compensacion_cc(cid, payload)
+        code = res.get('http_status', 400) if isinstance(res, dict) and res.get('status') == 'error' else 200
         return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise

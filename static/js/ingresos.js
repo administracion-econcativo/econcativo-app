@@ -132,9 +132,24 @@ function renderIngresosTable(rows) {
         const medioCobro = getRowProp(r, ['Medio cobro', 'Medio de cobro']) || 'Por registrar';
         
         const total = parseFloat(getRowProp(r, ['Total']) || 0);
-        const cobradoAmt = parseFloat(getRowProp(r, ['Importe cobrado']) || total);
-        const saldoRem = parseFloat(getRowProp(r, ['Saldo', 'Saldo pendiente']) || (total - cobradoAmt));
+        const directCob = (r['Importe cobrado'] !== undefined && r['Importe cobrado'] !== null && r['Importe cobrado'] !== '')
+            ? r['Importe cobrado']
+            : ((r['importe_cobrado'] !== undefined && r['importe_cobrado'] !== null && r['importe_cobrado'] !== '') ? r['importe_cobrado'] : null);
+        const cobradoAmt = directCob !== null ? (parseFloat(directCob) || 0) : 0;
+        const directComp = (r['Monto compensado'] !== undefined && r['Monto compensado'] !== null && r['Monto compensado'] !== '')
+            ? r['Monto compensado']
+            : ((r['monto_compensado'] !== undefined && r['monto_compensado'] !== null && r['monto_compensado'] !== '') ? r['monto_compensado'] : 0);
+        const montoComp = parseFloat(directComp) || 0;
+        const directSaldo = (r['Saldo'] !== undefined && r['Saldo'] !== null && r['Saldo'] !== '')
+            ? r['Saldo']
+            : ((r['saldo'] !== undefined && r['saldo'] !== null && r['saldo'] !== '') ? r['saldo'] : null);
+        const saldoRem = directSaldo !== null
+            ? Math.max(0, parseFloat(directSaldo) || 0)
+            : Math.max(0, total - cobradoAmt - montoComp);
         const st = str(getRowProp(r, ['Estado cobro'])).trim().toUpperCase();
+        const displayMedio = (medioCobro === 'Por registrar' && montoComp > 0.01 && cobradoAmt <= 0.01)
+            ? 'Compensación C/C (Sin mov. Tesorería)'
+            : medioCobro;
 
         const isCobrado = st === 'COBRADO';
         const isParcial = st.includes('PARCIAL');
@@ -206,8 +221,11 @@ function renderIngresosTable(rows) {
                 <td class="px-3 py-2.5 whitespace-nowrap text-slate-600">${(isCobrado || isParcial) ? formatDateAR(fechaCobro) : '-'}</td>
                 <td class="px-3 py-2.5 font-bold text-slate-800 whitespace-nowrap">${nroFactura}</td>
                 <td class="px-3 py-2.5 font-semibold text-slate-800">${cliente}</td>
-                <td class="px-3 py-2.5 text-slate-600 text-[11px] font-medium max-w-xs truncate" title="${medioCobro}">${medioCobro}</td>
-                <td class="px-3 py-2.5 font-bold text-emerald-700 whitespace-nowrap">${formatARS(cobradoAmt)}</td>
+                <td class="px-3 py-2.5 text-slate-600 text-[11px] font-medium max-w-xs truncate" title="${displayMedio}">${displayMedio}</td>
+                <td class="px-3 py-2.5 font-bold text-emerald-700 whitespace-nowrap">
+                    ${formatARS(cobradoAmt)}
+                    ${montoComp > 0.01 ? `<span class="block text-[10px] font-bold text-indigo-700">Comp. C/C: ${formatARS(montoComp)}</span>` : ''}
+                </td>
                 <td class="px-3 py-2.5 whitespace-nowrap">${statusBadge}</td>
                 <td class="px-3 py-2.5 text-right whitespace-nowrap">${actionBtn}</td>
             </tr>
@@ -837,10 +855,22 @@ async function marcarComoCobrado(iid) {
         } catch (e) {}
     }
 
-    const rawSaldo = parseFloat(getRowProp(target, ['Saldo']));
-    let saldoACobrar = !isNaN(rawSaldo) && rawSaldo > 0 ? rawSaldo : Math.max(0, totalVal - totAdelantos);
+    const directSaldoM = (target['Saldo'] !== undefined && target['Saldo'] !== null && target['Saldo'] !== '')
+        ? target['Saldo']
+        : ((target['saldo'] !== undefined && target['saldo'] !== null && target['saldo'] !== '') ? target['saldo'] : null);
+    const rawSaldo = directSaldoM !== null ? parseFloat(directSaldoM) : NaN;
+    const directCobM = (target['Importe cobrado'] !== undefined && target['Importe cobrado'] !== null && target['Importe cobrado'] !== '')
+        ? target['Importe cobrado']
+        : (target['importe_cobrado'] ?? 0);
+    const directCompM = (target['Monto compensado'] !== undefined && target['Monto compensado'] !== null && target['Monto compensado'] !== '')
+        ? target['Monto compensado']
+        : (target['monto_compensado'] ?? 0);
+    const cobPrev = parseFloat(directCobM) || 0;
+    const compPrev = parseFloat(directCompM) || 0;
+    const calcSaldo = Math.max(0, Math.round((totalVal - cobPrev - compPrev - totAdelantos) * 100) / 100);
+    let saldoACobrar = (!isNaN(rawSaldo) && rawSaldo >= 0) ? Math.min(rawSaldo, calcSaldo) : calcSaldo;
     if (totAdelantos > 0 && (isNaN(rawSaldo) || Math.abs(rawSaldo - totalVal) < 0.01)) {
-        saldoACobrar = Math.max(0, totalVal - totAdelantos);
+        saldoACobrar = calcSaldo;
     }
 
     document.getElementById('modal-ic-title').innerHTML = `<i class="fa-solid fa-money-bill-wave text-emerald-600"></i> Registrar Medios de Pago (${getRowProp(target, ['N° factura ARCA']) || iid})`;
@@ -900,6 +930,8 @@ async function marcarComoCobrado(iid) {
     let dispTotalHtml = `
         <div class="text-right">
             <div class="text-xs text-slate-500">Total Factura ARCA: <span class="font-bold text-slate-700">${formatARS(totalVal)}</span></div>
+            ${cobPrev > 0.01 ? `<div class="text-xs text-emerald-700 font-semibold">(-) Cobrado Monetario: <span class="font-bold">-${formatARS(cobPrev)}</span></div>` : ''}
+            ${compPrev > 0.01 ? `<div class="text-xs text-indigo-700 font-semibold">(-) Compensado C/C: <span class="font-bold">-${formatARS(compPrev)}</span></div>` : ''}
             ${totAdelantos > 0 ? `<div class="text-xs text-amber-700 font-semibold">(-) Adelantos Cobrados: <span class="font-bold">-${formatARS(totAdelantos)}</span></div>` : ''}
             <div class="text-sm font-black text-emerald-700">Saldo a Cobrar Hoy: ${formatARS(saldoACobrar)}</div>
         </div>

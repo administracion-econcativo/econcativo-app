@@ -106,12 +106,16 @@ function updateOrdenesCompraKPIs(data) {
 
     data.forEach(r => {
         const tot = parseFloat(r['Total'] || 0);
-        sumTotal += tot;
         const est = (r['Estado'] || '').toLowerCase();
+        const isSinMonto = Boolean(r['Importe pendiente'] || r['importe_pendiente']) || tot <= 0;
+        const pag = parseFloat(r['Importe pagado'] || r['importe_pagado'] || 0);
+        const sal = isSinMonto ? 0 : ((r['Saldo'] !== undefined && r['Saldo'] !== '' && r['Saldo'] !== null) ? Math.max(0, parseFloat(r['Saldo']) || 0) : Math.max(0, tot - pag));
+        sumTotal += tot;
         if (est === 'pagado') {
             sumPagado += tot;
-        } else {
-            sumPendiente += tot;
+        } else if (!isSinMonto) {
+            sumPagado += Math.min(tot, Math.max(0, pag));
+            sumPendiente += sal;
         }
     });
 
@@ -240,6 +244,8 @@ function renderOrdenesCompraTable(data) {
         const detalle = item['Detalle'] || '-';
         const total = parseFloat(item['Total'] || 0);
         const impPagado = parseFloat(item['Importe pagado'] || item['importe_pagado'] || 0);
+        const montoCompOc = parseFloat(item['Monto compensado'] || item['monto_compensado'] || 0);
+        const pagMonOc = Math.max(0, Math.round((impPagado - montoCompOc) * 100) / 100);
         const saldoOc = (item['Saldo'] !== undefined && item['Saldo'] !== '' && item['Saldo'] !== null)
             ? parseFloat(item['Saldo'])
             : Math.max(0, total - impPagado);
@@ -294,7 +300,7 @@ function renderOrdenesCompraTable(data) {
 
         const totalDisplay = isSinMonto
             ? `<span class="text-indigo-700 font-bold text-xs italic">Pendiente</span>`
-            : `${formatARS(total)}${isParcial ? `<span class="block text-[10px] text-rose-600 font-semibold">Saldo: ${formatARS(saldoOc)}</span>` : ''}`;
+            : `${formatARS(total)}${pagMonOc > 0.01 && montoCompOc > 0.01 ? `<span class="block text-[9.5px] text-emerald-700 font-semibold">Monet.: ${formatARS(pagMonOc)}</span>` : ''}${montoCompOc > 0.01 ? `<span class="block text-[9.5px] text-indigo-700 font-semibold">Comp. C/C: ${formatARS(montoCompOc)}</span>` : ''}${isParcial ? `<span class="block text-[10px] text-rose-600 font-semibold">Saldo: ${formatARS(saldoOc)}</span>` : ''}`;
 
         return `
             <tr class="hover:bg-slate-50 border-b border-slate-100 transition-all text-xs">

@@ -454,6 +454,7 @@ CREATE TABLE IF NOT EXISTS egreso_ordenes_compra (
 CREATE TABLE IF NOT EXISTS compensaciones_cc (
     id_compensacion TEXT PRIMARY KEY,
     fecha DATE NOT NULL,
+    id_cliente TEXT,
     cliente TEXT NOT NULL,
     cuit_cliente TEXT,
     id_proveedor TEXT,
@@ -469,6 +470,13 @@ CREATE TABLE IF NOT EXISTS compensaciones_cc (
     pendiente_proveedor_despues NUMERIC(24, 2) DEFAULT 0,
     id_movimiento_cc TEXT,
     observaciones TEXT,
+    usuario TEXT,
+    distinto_cuit BOOLEAN DEFAULT FALSE,
+    estado TEXT DEFAULT 'Activa',
+    fecha_anulacion DATE,
+    usuario_anulacion TEXT,
+    motivo_anulacion TEXT,
+    id_movimiento_cc_anulacion TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
