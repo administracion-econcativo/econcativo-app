@@ -81,6 +81,32 @@ async function loadDashboardData() {
         }
         document.getElementById('kpi-resultado').innerText = formatARS(kpis.resultado_caja);
 
+        // Indicadores No Monetarios y Devengados (separados estrictamente de Caja)
+        const elTotComp = document.getElementById('kpi-total-compensado');
+        if (elTotComp) elTotComp.innerText = formatARS(kpis.total_compensado || 0);
+        const elCompCnt = document.getElementById('kpi-compensaciones-count');
+        if (elCompCnt) elCompCnt.innerText = String(kpis.compensaciones_activas_count || 0);
+
+        const elGastosDev = document.getElementById('kpi-gastos-devengados');
+        if (elGastosDev) elGastosDev.innerText = formatARS(kpis.gastos_devengados_total || 0);
+        const elDevCaja = document.getElementById('kpi-dev-pagado-caja');
+        if (elDevCaja) elDevCaja.innerText = formatARS(kpis.egresos_pagados || 0);
+        const elDevComp = document.getElementById('kpi-dev-compensado');
+        if (elDevComp) elDevComp.innerText = formatARS(kpis.total_compensado || 0);
+        const elDevPend = document.getElementById('kpi-dev-pendiente');
+        if (elDevPend) elDevPend.innerText = formatARS(kpis.gastos_devengados_pendientes || 0);
+        const elOrdNoDev = document.getElementById('kpi-ord-no-devengadas');
+        if (elOrdNoDev) {
+            const cntNd = Number(kpis.ordenes_no_devengadas_count || 0);
+            const totNd = Number(kpis.ordenes_no_devengadas_total || 0);
+            if (cntNd > 0) {
+                elOrdNoDev.innerText = `OC emitidas aún no devengadas (sin factura/pago): ${cntNd}${totNd > 0 ? ' · ' + formatARS(totNd) : ''}`;
+                elOrdNoDev.classList.remove('hidden');
+            } else {
+                elOrdNoDev.classList.add('hidden');
+            }
+        }
+
         const elSaldo = document.getElementById('kpi-saldo-cobrar');
         if (elSaldo) elSaldo.innerText = formatARS(kpis.saldo_por_cobrar);
         const elRemu = document.getElementById('kpi-remuneracion');

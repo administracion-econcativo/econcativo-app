@@ -217,6 +217,40 @@
                 </div>
             </div>
 
+            <!-- Indicadores No Monetarios y Devengados (separados estrictamente de los KPIs de Caja) -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition-all relative overflow-hidden">
+                    <div class="absolute right-3 top-3 bg-indigo-50 text-indigo-600 p-3 rounded-xl">
+                        <i class="fa-solid fa-arrows-left-right text-lg"></i>
+                    </div>
+                    <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Total Compensado C/C</p>
+                    <h3 id="kpi-total-compensado" class="text-xl font-black text-indigo-700 mt-2">$0.00</h3>
+                    <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 mt-2.5">
+                        <span class="font-semibold text-indigo-700"><span id="kpi-compensaciones-count">0</span> compensaciones activas</span>
+                        <span class="text-slate-300">•</span>
+                        <span>Cancelaciones no monetarias (sin movimiento en Tesorería)</span>
+                    </div>
+                    <div class="h-1 w-full bg-indigo-600 mt-4 rounded-full"></div>
+                </div>
+
+                <div class="bg-white p-5 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md transition-all relative overflow-hidden">
+                    <div class="absolute right-3 top-3 bg-slate-100 text-slate-700 p-3 rounded-xl">
+                        <i class="fa-solid fa-file-invoice-dollar text-lg"></i>
+                    </div>
+                    <p class="text-xs font-semibold uppercase tracking-wider text-slate-400">Gastos Devengados (Criterio Devengado)</p>
+                    <h3 id="kpi-gastos-devengados" class="text-xl font-black text-slate-800 mt-2">$0.00</h3>
+                    <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-600 mt-2.5">
+                        <span>Caja: <strong id="kpi-dev-pagado-caja" class="text-rose-700">$0.00</strong></span>
+                        <span class="text-slate-300">•</span>
+                        <span>Compensado: <strong id="kpi-dev-compensado" class="text-indigo-700">$0.00</strong></span>
+                        <span class="text-slate-300">•</span>
+                        <span>Pendiente pago: <strong id="kpi-dev-pendiente" class="text-amber-700">$0.00</strong></span>
+                    </div>
+                    <div id="kpi-ord-no-devengadas" class="hidden text-[10px] text-slate-400 mt-1 font-medium"></div>
+                    <div class="h-1 w-full bg-slate-700 mt-3 rounded-full"></div>
+                </div>
+            </div>
+
             <!-- Charts Grid (4 Executive Charts) -->
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
                 <!-- Chart 1: Evolución Mensual -->
@@ -5462,7 +5496,7 @@
 
     <!-- ECONCATIVO Modular Application Scripts -->
     <script src="/static/js/core.js?v=supabase_v47"></script>
-    <script src="/static/js/dashboard.js?v=supabase_v50"></script>
+    <script src="/static/js/dashboard.js?v=supabase_v52"></script>
     <script src="/static/js/maestros.js?v=supabase_v49"></script>
     <script src="/static/js/presupuestos.js?v=supabase_v43"></script>
     <script src="/static/js/viajes.js?v=supabase_v48"></script>
@@ -5472,7 +5506,7 @@
     <script src="/static/js/ordenes_compra.js?v=supabase_v51"></script>
     <script src="/static/js/cheques.js?v=supabase_v43"></script>
     <script src="/static/js/liquidaciones.js?v=supabase_v47"></script>
-    <script src="/static/js/cuentas_corrientes.js?v=supabase_v51"></script>
+    <script src="/static/js/cuentas_corrientes.js?v=supabase_v52"></script>
     <script src="/static/js/tesoreria.js?v=supabase_v47"></script>
     <script src="/static/js/init.js?v=supabase_v35"></script>
     <script>

@@ -5275,8 +5275,13 @@ class DataManager:
         for m in months:
             monthly_data[m]["caja"] = monthly_data[m]["cobrado"] - monthly_data[m]["egresos"]
 
+        egresos_validos = [
+            r for r in egresos
+            if str(r.get('Estado pago', '') or '').strip().lower() not in ('anulado', 'anulada', 'revertido', 'rechazado')
+            and str(r.get('Categoría', '') or '').strip().lower() != 'entrega a cuenta c/c'
+        ]
         egresos_cat = {}
-        for r in egresos:
+        for r in egresos_validos:
             cat = str(r.get('Categoría', 'Otros')).strip() or 'Otros'
             tot = max(0.0, self._to_float(r.get('Total', 0)))
             egresos_cat[cat] = egresos_cat.get(cat, 0.0) + tot
@@ -5407,47 +5412,137 @@ class DataManager:
                 chq_status["Cobrados / Regularizados"] += monto
         estado_cheques = {k: round(v, 2) for k, v in chq_status.items() if v > 0}
 
-        total_gastos_comprados = sum(self._to_float(r.get('Total', 0)) for r in egresos)
+        total_gastos_comprados = sum(self._to_float(r.get('Total', 0)) for r in egresos_validos)
         saldo_favor_compensado = max(0.0, total_gastos_comprados - egresos_pagados)
 
-        # Compensaciones C/C no monetarias (separadas estrictamente de los KPIs de caja)
+        # Compensaciones C/C no monetarias y Gastos Devengados (separados estrictamente de Caja)
+        # Criterio contable de devengado (sin duplicar OC <-> Egreso):
+        # - Todos los `egresos` válidos (pagados, parciales o pendientes; excluyendo anulados y Entrega a Cuenta C/C).
+        # - Más la porción aún no cubierta por `egresos` de las `ordenes_compra` efectivamente devengadas
+        #   (importe confirmado > 0, no anuladas, y con factura proveedor, estado Recibida/Facturada/Pagado/Parcial,
+        #   o pagos/compensaciones activas). Las OC sin monto o solo solicitadas/pendientes sin factura/pago/comp.
+        #   se informan por separado como `ordenes_no_devengadas` y NO se suman al devengado.
         total_compensado_periodo = 0.0
-        gastos_oc_compensados_sin_egreso = 0.0
+        compensaciones_activas_count = 0
+        gastos_devengados_oc_uncovered = 0.0
+        gastos_devengados_pendientes = round(
+            sum(max(0.0, self._to_float(r.get('Saldo', 0))) for r in egresos_validos
+                if str(r.get('Estado pago', '') or '').strip().lower() in ('pendiente', 'pagado parcial')),
+            2
+        )
+        ordenes_no_devengadas_total = 0.0
+        ordenes_no_devengadas_count = 0
         for m in months:
             monthly_data[m]["compensado"] = 0.0
         try:
             with self._read_conn() as conn:
                 comp_dash_rows = conn.execute(text("""
-                    SELECT c.fecha, c.monto, c.tipo_deuda_proveedor, c.id_deuda_proveedor,
-                           COALESCE(c.estado, 'Activa') AS estado, c.fecha_anulacion
-                    FROM compensaciones_cc c
+                    SELECT id_compensacion, fecha, monto, tipo_deuda_proveedor, id_deuda_proveedor,
+                           COALESCE(estado, 'Activa') AS estado, fecha_anulacion
+                    FROM compensaciones_cc
                 """)).mappings().fetchall()
+                active_comp_oc_ids = set()
                 for cr in comp_dash_rows:
                     c_amt = round(self._to_float(cr.get('monto')), 2)
                     if c_amt <= 0:
                         continue
+                    est_c = str(cr.get('estado') or 'Activa').strip().lower()
+                    if est_c == 'activa' and str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA' and cr.get('id_deuda_proveedor'):
+                        active_comp_oc_ids.add(str(cr.get('id_deuda_proveedor')).strip().upper())
                     c_dt = parse_dt(cr.get('fecha'))
                     if not target_year or (c_dt and c_dt.year == target_year):
                         total_compensado_periodo = round(total_compensado_periodo + c_amt, 2)
+                        compensaciones_activas_count += 1
                         if c_dt and 1 <= c_dt.month <= 12:
                             monthly_data[months[c_dt.month - 1]]["compensado"] = round(
                                 monthly_data[months[c_dt.month - 1]]["compensado"] + c_amt, 2
                             )
-                        if str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA':
-                            gastos_oc_compensados_sin_egreso = round(gastos_oc_compensados_sin_egreso + c_amt, 2)
-                    if str(cr.get('estado') or 'Activa').strip().lower() == 'anulada' and cr.get('fecha_anulacion'):
+                    if est_c == 'anulada' and cr.get('fecha_anulacion'):
                         a_dt = parse_dt(cr.get('fecha_anulacion'))
                         if not target_year or (a_dt and a_dt.year == target_year):
                             total_compensado_periodo = round(total_compensado_periodo - c_amt, 2)
+                            compensaciones_activas_count = max(0, compensaciones_activas_count - 1)
                             if a_dt and 1 <= a_dt.month <= 12:
                                 monthly_data[months[a_dt.month - 1]]["compensado"] = round(
                                     monthly_data[months[a_dt.month - 1]]["compensado"] - c_amt, 2
                                 )
-                            if str(cr.get('tipo_deuda_proveedor') or '').upper() == 'ORDEN_COMPRA':
-                                gastos_oc_compensados_sin_egreso = round(gastos_oc_compensados_sin_egreso - c_amt, 2)
-        except Exception:
-            pass
-        gastos_devengados_total = round(total_gastos_comprados + max(0.0, gastos_oc_compensados_sin_egreso), 2)
+
+                # Mapear cobertura de egresos válidos por OC (evita doble conteo OC <-> Egreso)
+                egr_by_oc_join = {}
+                for er_oc in conn.execute(text("""
+                    SELECT eo.id_orden, COALESCE(SUM(eo.monto_aplicado), 0) AS cov
+                    FROM egreso_ordenes_compra eo
+                    JOIN egresos e ON e.id_egreso = eo.id_egreso
+                    WHERE LOWER(TRIM(COALESCE(e.estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                    GROUP BY eo.id_orden
+                """)).fetchall():
+                    if er_oc[0]:
+                        egr_by_oc_join[str(er_oc[0]).strip().upper()] = round(float(er_oc[1] or 0.0), 2)
+
+                egr_valid_totals = {}
+                for er_t in conn.execute(text("""
+                    SELECT id_egreso, COALESCE(total, 0) AS tot
+                    FROM egresos
+                    WHERE LOWER(TRIM(COALESCE(estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                """)).fetchall():
+                    if er_t[0]:
+                        egr_valid_totals[str(er_t[0]).strip().upper()] = round(float(er_t[1] or 0.0), 2)
+
+                oc_dash_rows = conn.execute(text("""
+                    SELECT id_orden, fecha, tipo_insumo, total, COALESCE(importe_pagado, 0) AS importe_pagado,
+                           saldo, COALESCE(importe_pendiente, FALSE) AS importe_pendiente,
+                           nro_factura_proveedor, estado, id_egreso
+                    FROM ordenes_compra
+                """)).mappings().fetchall()
+                for oc in oc_dash_rows:
+                    est_oc = str(oc.get('estado') or 'Pendiente').strip().lower()
+                    if est_oc in ('anulado', 'anulada', 'cancelado', 'cancelada'):
+                        continue
+                    oc_dt = parse_dt(oc.get('fecha'))
+                    if target_year and oc_dt and oc_dt.year != target_year:
+                        continue
+                    oid_u = str(oc.get('id_orden') or '').strip().upper()
+                    oc_tot = round(self._to_float(oc.get('total')), 2)
+                    oc_pag = round(self._to_float(oc.get('importe_pagado')), 2)
+                    oc_imp_pend = bool(oc.get('importe_pendiente')) or oc_tot <= 0.01
+                    has_fact_prov = bool(str(oc.get('nro_factura_proveedor') or '').strip())
+                    linked_cov = egr_by_oc_join.get(oid_u, 0.0)
+                    if linked_cov <= 0.01 and oc.get('id_egreso'):
+                        linked_cov = min(oc_tot, egr_valid_totals.get(str(oc.get('id_egreso')).strip().upper(), 0.0))
+                    has_active_comp = oid_u in active_comp_oc_ids
+
+                    is_devengada = (
+                        not oc_imp_pend
+                        and oc_tot > 0.01
+                        and (
+                            has_fact_prov
+                            or est_oc in ('recibida', 'facturada', 'pagado', 'pagada', 'pagado parcial')
+                            or oc_pag > 0.01
+                            or linked_cov > 0.01
+                            or has_active_comp
+                        )
+                    )
+                    if not is_devengada:
+                        ordenes_no_devengadas_count += 1
+                        if not oc_imp_pend and oc_tot > 0.01:
+                            ordenes_no_devengadas_total = round(ordenes_no_devengadas_total + oc_tot, 2)
+                        continue
+
+                    uncovered = round(max(0.0, oc_tot - linked_cov), 2)
+                    if uncovered > 0.01:
+                        gastos_devengados_oc_uncovered = round(gastos_devengados_oc_uncovered + uncovered, 2)
+                        cat_oc = str(oc.get('tipo_insumo') or 'Otros').strip() or 'Otros'
+                        egresos_cat[cat_oc] = round(egresos_cat.get(cat_oc, 0.0) + uncovered, 2)
+
+                    sal_oc_calc = round(max(0.0, oc_tot - oc_pag), 2)
+                    sal_oc_col = oc.get('saldo')
+                    sal_oc_eff = round(min(sal_oc_calc, max(0.0, self._to_float(sal_oc_col))), 2) if sal_oc_col is not None else sal_oc_calc
+                    if est_oc not in ('pagado', 'pagada') and sal_oc_eff > 0.01:
+                        gastos_devengados_pendientes = round(gastos_devengados_pendientes + sal_oc_eff, 2)
+        except Exception as _dev_err:
+            print(f"[get_dashboard_data devengado calc error] {_dev_err}")
+
+        gastos_devengados_total = round(total_gastos_comprados + gastos_devengados_oc_uncovered, 2)
 
         # Retenciones fiscales acumuladas (Ganancias vs IVA), agrupadas por REC-... para no duplicar lotes
         ret_ganancias = 0.0
@@ -5499,7 +5594,11 @@ class DataManager:
                 "egresos_pagados": round(egresos_pagados, 2),
                 "total_gastos_comprados": round(total_gastos_comprados, 2),
                 "gastos_devengados_total": round(gastos_devengados_total, 2),
+                "gastos_devengados_pendientes": round(gastos_devengados_pendientes, 2),
+                "ordenes_no_devengadas_total": round(ordenes_no_devengadas_total, 2),
+                "ordenes_no_devengadas_count": int(ordenes_no_devengadas_count),
                 "total_compensado": round(total_compensado_periodo, 2),
+                "compensaciones_activas_count": int(compensaciones_activas_count),
                 "saldo_favor_compensado": round(saldo_favor_compensado, 2),
                 "resultado_caja": round(resultado_caja, 2),
                 "saldo_por_cobrar": round(saldo_por_cobrar, 2),
@@ -5568,36 +5667,109 @@ class DataManager:
                 except (ValueError, TypeError):
                     target_year = None
 
-        where_clauses = [
+        where_egr = [
             "(LOWER(TRIM(COALESCE(categoria, ''))) LIKE '%combustible%' OR COALESCE(cantidad_litros, 0) > 0)",
-            "LOWER(TRIM(COALESCE(estado_pago, ''))) NOT IN ('anulado', 'anulada')",
+            "LOWER(TRIM(COALESCE(estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')",
             "LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('entrega a cuenta c/c')"
+        ]
+        where_oc = [
+            "COALESCE(oc.importe_pendiente, FALSE) = FALSE",
+            "COALESCE(oc.total, 0) > 0",
+            "(LOWER(TRIM(COALESCE(oc.tipo_insumo, ''))) LIKE '%combustible%' OR COALESCE(oc.cantidad_litros, 0) > 0)",
+            "LOWER(TRIM(COALESCE(oc.estado, ''))) NOT IN ('anulado', 'anulada', 'cancelado', 'cancelada')",
+            """(
+                TRIM(COALESCE(oc.nro_factura_proveedor, '')) <> ''
+                OR LOWER(TRIM(COALESCE(oc.estado, ''))) IN ('recibida', 'facturada', 'pagado', 'pagada', 'pagado parcial')
+                OR COALESCE(oc.importe_pagado, 0) > 0.01
+                OR EXISTS (
+                    SELECT 1 FROM compensaciones_cc c
+                    WHERE c.tipo_deuda_proveedor = 'ORDEN_COMPRA'
+                      AND c.id_deuda_proveedor = oc.id_orden
+                      AND COALESCE(c.estado, 'Activa') = 'Activa'
+                )
+            )"""
         ]
         params = {}
         if dt_desde:
-            where_clauses.append("fecha_comprobante >= CAST(:fecha_desde AS date)")
+            where_egr.append("fecha_comprobante >= CAST(:fecha_desde AS date)")
+            where_oc.append("oc.fecha >= CAST(:fecha_desde AS date)")
             params['fecha_desde'] = dt_desde.isoformat()
         if dt_hasta:
-            where_clauses.append("fecha_comprobante <= CAST(:fecha_hasta AS date)")
+            where_egr.append("fecha_comprobante <= CAST(:fecha_hasta AS date)")
+            where_oc.append("oc.fecha <= CAST(:fecha_hasta AS date)")
             params['fecha_hasta'] = dt_hasta.isoformat()
         if target_year is not None:
-            where_clauses.append("EXTRACT(YEAR FROM fecha_comprobante)::int = :anio")
+            where_egr.append("EXTRACT(YEAR FROM fecha_comprobante)::int = :anio")
+            where_oc.append("EXTRACT(YEAR FROM oc.fecha)::int = :anio")
             params['anio'] = target_year
 
         sql = f"""
+            WITH fuel_sources AS (
+                SELECT
+                    CASE
+                        WHEN TRIM(COALESCE(unidad, '')) IN ('', '-') THEN 'Sin unidad asignada'
+                        ELSE TRIM(unidad)
+                    END AS unidad_label,
+                    CASE WHEN COALESCE(total, 0) > 0 THEN total ELSE 0 END AS importe_eff,
+                    CASE WHEN COALESCE(cantidad_litros, 0) > 0 THEN cantidad_litros ELSE 0 END AS litros_eff
+                FROM egresos
+                WHERE {' AND '.join(where_egr)}
+
+                UNION ALL
+
+                SELECT
+                    CASE
+                        WHEN TRIM(COALESCE(oc.unidad, '')) IN ('', '-') THEN 'Sin unidad asignada'
+                        ELSE TRIM(oc.unidad)
+                    END AS unidad_label,
+                    GREATEST(0, COALESCE(oc.total, 0) - COALESCE(cov.covered_total, 0)) AS importe_eff,
+                    CASE
+                        WHEN COALESCE(cov.covered_total, 0) <= 0.01 THEN COALESCE(oc.cantidad_litros, 0)
+                        WHEN COALESCE(cov.covered_litros, 0) > 0 THEN GREATEST(0, COALESCE(oc.cantidad_litros, 0) - cov.covered_litros)
+                        WHEN COALESCE(oc.total, 0) > 0 THEN ROUND(COALESCE(oc.cantidad_litros, 0) * GREATEST(0, COALESCE(oc.total, 0) - COALESCE(cov.covered_total, 0)) / COALESCE(oc.total, 1), 1)
+                        ELSE 0
+                    END AS litros_eff
+                FROM ordenes_compra oc
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COALESCE((
+                            SELECT SUM(eo.monto_aplicado)
+                            FROM egreso_ordenes_compra eo
+                            JOIN egresos e ON e.id_egreso = eo.id_egreso
+                            WHERE eo.id_orden = oc.id_orden
+                              AND LOWER(TRIM(COALESCE(e.estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                        ), (
+                            SELECT e2.total
+                            FROM egresos e2
+                            WHERE e2.id_egreso = oc.id_egreso
+                              AND LOWER(TRIM(COALESCE(e2.estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                            LIMIT 1
+                        ), 0) AS covered_total,
+                        COALESCE((
+                            SELECT SUM(COALESCE(e.cantidad_litros, 0))
+                            FROM egreso_ordenes_compra eo
+                            JOIN egresos e ON e.id_egreso = eo.id_egreso
+                            WHERE eo.id_orden = oc.id_orden
+                              AND LOWER(TRIM(COALESCE(e.estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                        ), (
+                            SELECT COALESCE(e2.cantidad_litros, 0)
+                            FROM egresos e2
+                            WHERE e2.id_egreso = oc.id_egreso
+                              AND LOWER(TRIM(COALESCE(e2.estado_pago, ''))) NOT IN ('anulado', 'anulada', 'revertido', 'rechazado')
+                            LIMIT 1
+                        ), 0) AS covered_litros
+                ) cov ON TRUE
+                WHERE {' AND '.join(where_oc)}
+                  AND GREATEST(0, COALESCE(oc.total, 0) - COALESCE(cov.covered_total, 0)) > 0.01
+            )
             SELECT
-                CASE
-                    WHEN TRIM(COALESCE(unidad, '')) IN ('', '-') THEN 'Sin unidad asignada'
-                    ELSE TRIM(unidad)
-                END AS unidad_label,
+                unidad_label,
                 COUNT(*) AS cantidad_registros,
-                COALESCE(SUM(CASE WHEN COALESCE(total, 0) > 0 THEN total ELSE 0 END), 0) AS total_importe,
-                COALESCE(SUM(CASE WHEN COALESCE(cantidad_litros, 0) > 0 THEN cantidad_litros ELSE 0 END), 0) AS total_litros
-            FROM egresos
-            WHERE {' AND '.join(where_clauses)}
-            GROUP BY 1
-            HAVING COALESCE(SUM(CASE WHEN COALESCE(total, 0) > 0 THEN total ELSE 0 END), 0) > 0
-                OR COALESCE(SUM(CASE WHEN COALESCE(cantidad_litros, 0) > 0 THEN cantidad_litros ELSE 0 END), 0) > 0
+                COALESCE(SUM(importe_eff), 0) AS total_importe,
+                COALESCE(SUM(litros_eff), 0) AS total_litros
+            FROM fuel_sources
+            GROUP BY unidad_label
+            HAVING COALESCE(SUM(importe_eff), 0) > 0 OR COALESCE(SUM(litros_eff), 0) > 0
             ORDER BY total_importe DESC, total_litros DESC, unidad_label ASC
         """
 

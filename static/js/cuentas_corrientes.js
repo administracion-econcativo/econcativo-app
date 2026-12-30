@@ -619,6 +619,7 @@ async function loadHistorialCompensaciones() {
             return;
         }
         if (tbody) {
+            const isAdminUser = (String(window.CURRENT_USER_ROLE || '').trim() === 'Administrador');
             tbody.innerHTML = rows.map(c => {
                 const isAnul = String(c.estado || '').toLowerCase() === 'anulada';
                 const badgeEst = isAnul
@@ -629,7 +630,9 @@ async function loadHistorialCompensaciones() {
                     : '';
                 const btnAnul = isAnul
                     ? `<span class="text-[10px] text-slate-400 italic">${c.motivo_anulacion || 'Anulada'}</span>`
-                    : `<button type="button" onclick="anularCompensacionPrompt('${c.id_compensacion}')" class="bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer"><i class="fa-solid fa-ban mr-1"></i>Anular</button>`;
+                    : (isAdminUser
+                        ? `<button type="button" onclick="anularCompensacionPrompt('${c.id_compensacion}')" class="bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer"><i class="fa-solid fa-ban mr-1"></i>Anular</button>`
+                        : `<span class="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded" title="Solo usuarios con rol Administrador pueden anular compensaciones"><i class="fa-solid fa-lock text-[9px]"></i>Solo Admin</span>`);
                 return `
                     <tr class="${isAnul ? 'bg-slate-50/80 opacity-75' : 'hover:bg-slate-50'}">
                         <td class="px-2.5 py-2 whitespace-nowrap">
@@ -661,6 +664,10 @@ async function loadHistorialCompensaciones() {
 }
 
 async function anularCompensacionPrompt(cid) {
+    if (String(window.CURRENT_USER_ROLE || '').trim() !== 'Administrador') {
+        showToast('Acceso denegado: solo usuarios con rol Administrador pueden anular compensaciones.', 'error');
+        return;
+    }
     const motivo = prompt(`Ingresá el motivo de anulación para la compensación ${cid}:`);
     if (!motivo || motivo.trim().length < 4) {
         if (motivo !== null) showToast('Debés ingresar un motivo válido (mínimo 4 caracteres).', 'warning');

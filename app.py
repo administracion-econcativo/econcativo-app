@@ -1589,6 +1589,11 @@ def api_listar_compensaciones_cc():
 
 @app.route('/api/cuentas_corrientes/compensaciones/<cid>/anular', methods=['POST'])
 def api_anular_compensacion_cc(cid):
+    if session.get('user_role') != 'Administrador':
+        return jsonify({
+            "status": "error",
+            "message": "Acceso denegado: solo usuarios con rol Administrador pueden anular compensaciones de cuentas corrientes."
+        }), 403
     try:
         payload = dict(request.json or {})
         payload['usuario'] = session.get('user_name') or session.get('user_id') or 'Sistema'
