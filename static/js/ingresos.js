@@ -1173,6 +1173,8 @@ async function submitCobro(e) {
 }
 
 // EMAIL FACTURACION & SMTP CONFIGURATION HANDLERS
+let _facturaEmailPreviewReqSeq = 0;
+
 async function openSendFacturaEmailModal(iid) {
     const target = (currentFacturacion || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim());
     if (!target) {
@@ -1180,30 +1182,43 @@ async function openSendFacturaEmailModal(iid) {
         return;
     }
 
+    const reqSeq = ++_facturaEmailPreviewReqSeq;
     const nroFactura = str(getRowProp(target, ['N° factura ARCA', 'Factura'])).trim();
     const clienteNombre = str(getRowProp(target, ['Cliente'])).trim();
 
-    if (document.getElementById('mfe-id')) document.getElementById('mfe-id').value = iid;
-    if (document.getElementById('mfe-subject')) document.getElementById('mfe-subject').value = `Factura de Venta / Comprobante - ECONCATIVO S.A.S. (${nroFactura || iid})`;
-    if (document.getElementById('mfe-pdf')) document.getElementById('mfe-pdf').value = '';
-
+    const idEl = document.getElementById('mfe-id');
+    const subjectEl = document.getElementById('mfe-subject');
+    const messageEl = document.getElementById('mfe-message');
+    const pdfEl = document.getElementById('mfe-pdf');
     const statusEl = document.getElementById('mfe-email-status');
     const emailEl = document.getElementById('mfe-email');
+
+    // Reiniciar siempre el formulario para garantizar que cada nuevo envío parta de la plantilla predeterminada
+    if (idEl) idEl.value = iid;
+    if (subjectEl) subjectEl.value = `Factura de Venta / Comprobante - ECONCATIVO S.A.S. (${nroFactura || iid})`;
+    if (pdfEl) pdfEl.value = '';
+    if (emailEl) emailEl.value = '';
+    if (messageEl) {
+        messageEl.value = '';
+        messageEl.placeholder = 'Cargando plantilla predeterminada...';
+    }
     if (statusEl) {
         statusEl.classList.add('hidden');
         statusEl.innerHTML = '';
     }
 
-    // Fetch dynamic preview with client email lookup from backend
+    // Fetch dynamic preview with client email lookup and fresh default template from backend
     try {
-        const res = await fetch(`/api/facturacion/${iid}/email_preview`);
+        const res = await fetch(`/api/facturacion/${encodeURIComponent(iid)}/email_preview?_t=${Date.now()}`);
         const json = await res.json();
+        if (reqSeq !== _facturaEmailPreviewReqSeq) return;
         if (json.status === 'success') {
-            if (json.subject) {
-                if (document.getElementById('mfe-subject')) document.getElementById('mfe-subject').value = json.subject;
+            if (json.subject && subjectEl) {
+                subjectEl.value = json.subject;
             }
-            if (json.message) {
-                if (document.getElementById('mfe-message')) document.getElementById('mfe-message').value = json.message;
+            if (messageEl) {
+                messageEl.value = json.message || '';
+                messageEl.placeholder = '';
             }
 
             if (json.to_email) {
@@ -1222,6 +1237,7 @@ async function openSendFacturaEmailModal(iid) {
         }
     } catch (e) {
         console.error("Error al cargar vista previa del email:", e);
+        if (messageEl) messageEl.placeholder = 'Escribí el mensaje para el cliente...';
     }
 
     openModal('modal-send-factura-email');
@@ -1230,6 +1246,21 @@ async function openSendFacturaEmailModal(iid) {
 async function submitSendFacturaEmail(e) {
     e.preventDefault();
     const btnSubmit = document.getElementById('mfe-btn-submit');
+    if (btnSubmit && btnSubmit.disabled) return;
+
+    const toEmailVal = (document.getElementById('mfe-email')?.value || '').trim();
+    const subjectVal = (document.getElementById('mfe-subject')?.value || '').trim();
+    const messageVal = document.getElementById('mfe-message')?.value ?? '';
+
+    if (!toEmailVal) {
+        showToast("Debe ingresar el correo electrónico del destinatario.", "error");
+        return;
+    }
+    if (!messageVal.trim()) {
+        showToast("El cuerpo del correo electrónico no puede estar vacío.", "error");
+        return;
+    }
+
     if (btnSubmit) {
         btnSubmit.disabled = true;
         btnSubmit.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> Enviando Correo...`;
@@ -1238,9 +1269,9 @@ async function submitSendFacturaEmail(e) {
     try {
         const formData = new FormData();
         formData.append('ingreso_id', document.getElementById('mfe-id') ? document.getElementById('mfe-id').value : '');
-        formData.append('to_email', document.getElementById('mfe-email').value);
-        formData.append('subject', document.getElementById('mfe-subject').value);
-        formData.append('message', document.getElementById('mfe-message').value);
+        formData.append('to_email', toEmailVal);
+        formData.append('subject', subjectVal);
+        formData.append('message', messageVal);
 
         const pdfFileInput = document.getElementById('mfe-pdf');
         if (pdfFileInput && pdfFileInput.files && pdfFileInput.files[0]) {
@@ -1253,7 +1284,7 @@ async function submitSendFacturaEmail(e) {
         });
 
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
             showToast(json.message || "¡Email enviado exitosamente!", "success");
             closeModal('modal-send-factura-email');
         } else {

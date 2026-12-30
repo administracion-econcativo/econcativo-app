@@ -163,8 +163,17 @@ class EmailManager:
 
         return "\n\n".join(accounts_text), "".join(accounts_html_list)
 
-    def build_factura_email_template(self, cliente_nombre, nro_factura, total_factura, message_override=None):
-        """Builds standardized corporate HTML & plain text email body with live bank accounts & contact phone."""
+    def _normalize_text(self, text_value):
+        """Normalizes CRLF/CR line breaks to LF without altering user characters."""
+        if text_value is None:
+            return ''
+        return str(text_value).replace('\r\n', '\n').replace('\r', '\n')
+
+    def build_factura_email_template(self, cliente_nombre, nro_factura, total_factura, message_override=None, return_html=False):
+        """Builds standardized corporate HTML & plain text email body with live bank accounts & contact phone.
+        If `message_override` differs from the default template, renders the customized text faithfully in HTML
+        without overwriting user edits with the hardcoded template.
+        """
         cfg = self.get_smtp_config()
         bank_accounts_text, bank_accounts_html = self.get_active_bank_accounts_formatted()
         admin_phone = cfg.get('admin_phone') or '3572-15400000'
@@ -173,10 +182,7 @@ class EmailManager:
         nro_str = f"N° {nro_factura}" if nro_factura else "correspondiente"
         total_str = f"${total_factura:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') if isinstance(total_factura, (int, float)) else str(total_factura)
 
-        if message_override and str(message_override).strip():
-            body_text = str(message_override).strip()
-        else:
-            body_text = f"""Estimado/a {cliente_nombre},
+        default_body_text = f"""Estimado/a {cliente_nombre},
 
 Se remite adjunta su factura oficial {nro_str} por un importe total de {total_str}.
 
@@ -192,8 +198,14 @@ Atentamente,
 Administración ECONCATIVO S.A.S.
 """
 
-        # Generate Corporate HTML Body with logo CID header
-        self.last_html_body = f"""<!DOCTYPE html>
+        # Generate Corporate HTML Body for the unedited default template
+        import html as _html
+        cli_html = _html.escape(str(cliente_nombre or ''), quote=True)
+        nro_html = _html.escape(str(nro_str or ''), quote=True)
+        tot_html = _html.escape(str(total_str or ''), quote=True)
+        phone_html = _html.escape(str(admin_phone or ''), quote=True)
+        mail_html = _html.escape(str(company_email or ''), quote=True)
+        default_html_body = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="utf-8">
@@ -206,19 +218,19 @@ Administración ECONCATIVO S.A.S.
         <div style="background: #0f172a; padding: 25px 30px; text-align: center; border-bottom: 4px solid #f59e0b;">
             <img src="cid:logo_econcativo" alt="ECONCATIVO S.A.S." style="height: 52px; width: auto; max-width: 220px; display: block; margin: 0 auto 10px auto;">
             <h1 style="color: #ffffff; font-size: 20px; margin: 0; font-weight: 700; letter-spacing: 1px;">ECONCATIVO S.A.S.</h1>
-            <div style="color: #94a3b8; font-size: 12px; margin-top: 4px;">Servicios de Transporte & Logística</div>
+            <div style="color: #94a3b8; font-size: 12px; margin-top: 4px;">Servicios de Transporte &amp; Logística</div>
         </div>
 
         <!-- Content -->
         <div style="padding: 30px;">
             <div style="font-size: 16px; font-weight: bold; color: #0f172a; margin-bottom: 16px;">
-                Estimado/a {cliente_nombre},
+                Estimado/a {cli_html},
             </div>
 
             <div style="background: #f8fafc; border-left: 4px solid #0284c7; padding: 16px 20px; border-radius: 8px; font-size: 14px; line-height: 1.6; color: #334155; margin-bottom: 24px;">
-                Se remite adjunta su factura oficial <strong>{nro_str}</strong> por un importe total de:<br>
+                Se remite adjunta su factura oficial <strong>{nro_html}</strong> por un importe total de:<br>
                 <div style="font-size: 19px; font-weight: bold; color: #059669; background: #ecfdf5; border: 1px solid #a7f3d0; padding: 8px 16px; border-radius: 8px; display: inline-block; margin-top: 10px;">
-                    {total_str}
+                    {tot_html}
                 </div>
             </div>
 
@@ -234,8 +246,8 @@ Administración ECONCATIVO S.A.S.
             
             <div style="background: #fffbeb; border: 1px solid #fde68a; padding: 16px; border-radius: 10px; font-size: 13px; color: #78350f; line-height: 1.7;">
                 Por cualquier duda, aclaración o envío de comprobantes de pago, podés contactarte con nuestra Administración:<br>
-                <strong>• Teléfono / WhatsApp:</strong> {admin_phone}<br>
-                <strong>• Correo Electrónico:</strong> <a href="mailto:{company_email}" style="color: #d97706; text-decoration: none; font-weight: bold;">{company_email}</a>
+                <strong>• Teléfono / WhatsApp:</strong> {phone_html}<br>
+                <strong>• Correo Electrónico:</strong> <a href="mailto:{mail_html}" style="color: #d97706; text-decoration: none; font-weight: bold;">{mail_html}</a>
             </div>
         </div>
 
@@ -243,40 +255,55 @@ Administración ECONCATIVO S.A.S.
         <div style="background: #f8fafc; padding: 20px 30px; text-align: center; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; line-height: 1.5;">
             Atentamente,<br>
             <strong style="color: #0f172a; font-size: 13px;">Administración ECONCATIVO S.A.S.</strong><br>
-            <span style="font-size: 11px; color: #94a3b8;">Sistema Integral de Gestión Comercial & Logística</span>
+            <span style="font-size: 11px; color: #94a3b8;">Sistema Integral de Gestión Comercial &amp; Logística</span>
         </div>
     </div>
 </body>
 </html>"""
 
+        override_norm = self._normalize_text(message_override)
+        default_norm = self._normalize_text(default_body_text)
+
+        if override_norm.strip():
+            body_text = override_norm.strip()
+            if body_text == default_norm.strip():
+                html_body = default_html_body
+            else:
+                html_body = self._text_to_html_body(body_text)
+        else:
+            body_text = default_norm
+            html_body = default_html_body
+
+        if return_html:
+            return body_text, html_body
         return body_text
 
     def _text_to_html_body(self, body_text):
-        """Converts plain text body into corporate branded HTML layout with logo and styled sections."""
+        """Converts plain text body into corporate branded HTML layout preserving exact user content,
+        paragraphs, line breaks, accents, special characters, and spacing."""
         import html
-        
-        escaped_text = html.escape(body_text or '')
-        lines = escaped_text.split('\n')
+
+        normalized = self._normalize_text(body_text)
+        lines = normalized.split('\n')
         html_lines = []
         for line in lines:
-            line_str = line.strip()
-            if not line_str:
-                html_lines.append('<div style="height: 10px;"></div>')
-            elif line_str.startswith('💳') or 'DATOS BANCARIOS' in line_str:
-                html_lines.append(f'<div style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 22px; margin-bottom: 12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px;">{line}</div>')
-            elif line_str.startswith('📞') or 'CONTACTO DE ADMINISTRACIÓN' in line_str:
-                html_lines.append(f'<div style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 22px; margin-bottom: 12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px;">{line}</div>')
-            elif line_str.startswith('🏦'):
-                html_lines.append(f'<div style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 8px; margin-bottom: 4px;">{line}</div>')
-            elif line_str.startswith('•') or line_str.startswith('&bull;'):
-                html_lines.append(f'<div style="margin-left: 12px; font-size: 13px; color: #334155; margin-bottom: 4px; font-weight: 500;">{line}</div>')
-            elif line_str.startswith('Estimado'):
-                html_lines.append(f'<div style="font-size: 16px; font-weight: bold; color: #0f172a; margin-bottom: 14px;">{line}</div>')
+            escaped_line = html.escape(line, quote=True)
+            stripped = line.strip()
+            if not stripped:
+                html_lines.append('<div style="height: 12px; line-height: 12px;">&nbsp;</div>')
+            elif stripped.startswith('💳') or 'DATOS BANCARIOS' in stripped:
+                html_lines.append(f'<div style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 18px; margin-bottom: 10px; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; white-space: pre-wrap;">{escaped_line}</div>')
+            elif stripped.startswith('📞') or 'CONTACTO DE ADMINISTRACIÓN' in stripped:
+                html_lines.append(f'<div style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 18px; margin-bottom: 10px; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px; white-space: pre-wrap;">{escaped_line}</div>')
+            elif stripped.startswith('🏦'):
+                html_lines.append(f'<div style="font-size: 14px; font-weight: bold; color: #0f172a; margin-top: 8px; margin-bottom: 4px; white-space: pre-wrap;">{escaped_line}</div>')
+            elif stripped.startswith('•'):
+                html_lines.append(f'<div style="margin-left: 12px; font-size: 13px; color: #334155; margin-bottom: 4px; font-weight: 500; white-space: pre-wrap;">{escaped_line}</div>')
             else:
-                html_lines.append(f'<div style="font-size: 13px; line-height: 1.6; color: #334155; margin-bottom: 6px;">{line}</div>')
-                
+                html_lines.append(f'<div style="font-size: 14px; line-height: 1.6; color: #1e293b; margin-bottom: 4px; white-space: pre-wrap; word-wrap: break-word;">{escaped_line}</div>')
+
         content_html = "\n".join(html_lines)
-        
+
         return f"""<!DOCTYPE html>
 <html>
 <head>
@@ -289,17 +316,16 @@ Administración ECONCATIVO S.A.S.
         <div style="background: #0f172a; padding: 25px 30px; text-align: center; border-bottom: 4px solid #f59e0b;">
             <img src="cid:logo_econcativo" alt="ECONCATIVO S.A.S." style="height: 52px; width: auto; max-width: 220px; display: block; margin: 0 auto 10px auto;">
             <h1 style="color: #ffffff; font-size: 20px; margin: 0; font-weight: 700; letter-spacing: 1px;">ECONCATIVO S.A.S.</h1>
-            <div style="color: #94a3b8; font-size: 12px; margin-top: 4px;">Servicios de Transporte & Logística</div>
+            <div style="color: #94a3b8; font-size: 12px; margin-top: 4px;">Servicios de Transporte &amp; Logística</div>
         </div>
         <!-- Content -->
         <div style="padding: 26px 30px;">
             {content_html}
         </div>
         <!-- Footer -->
-        <div style="background: #f8fafc; padding: 18px 30px; text-align: center; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; line-height: 1.5;">
-            Atentamente,<br>
-            <strong style="color: #0f172a; font-size: 13px;">Administración ECONCATIVO S.A.S.</strong><br>
-            <span style="font-size: 11px; color: #94a3b8;">Sistema Integral de Gestión Comercial & Logística</span>
+        <div style="background: #f8fafc; padding: 16px 30px; text-align: center; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; line-height: 1.5;">
+            <strong style="color: #0f172a; font-size: 13px;">ECONCATIVO S.A.S.</strong><br>
+            <span style="font-size: 11px; color: #94a3b8;">Sistema Integral de Gestión Comercial &amp; Logística</span>
         </div>
     </div>
 </body>
@@ -397,8 +423,9 @@ Administración ECONCATIVO S.A.S.
                 "message": "El correo electrónico del destinatario no es válido o no está registrado."
             }
 
-        # Prioritize rich corporate HTML body (self.last_html_body) or fallback to text parser
-        final_html_body = html_body or self.last_html_body or self._text_to_html_body(body_text)
+        # Normalize plain text and build explicit HTML body (never reuse stale instance state)
+        normalized_body_text = self._normalize_text(body_text)
+        final_html_body = html_body if html_body else self._text_to_html_body(normalized_body_text)
 
         # 1. Prioritize HTTP REST API (Brevo) which operates over HTTPS port 443 (never blocked by Render Free)
         if brevo_api_key and str(brevo_api_key).strip():
@@ -409,7 +436,7 @@ Administración ECONCATIVO S.A.S.
                 to_email=to_email,
                 subject=subject,
                 html_body=final_html_body,
-                body_text=body_text,
+                body_text=normalized_body_text,
                 pdf_bytes=pdf_bytes,
                 pdf_filename=pdf_filename
             )
@@ -422,12 +449,13 @@ Administración ECONCATIVO S.A.S.
             }
 
         try:
+            from email.header import Header
             # Main mixed container
             msg = MIMEMultipart('mixed')
             msg['From'] = sender_email
             msg['Reply-To'] = sender_email
             msg['To'] = str(to_email).strip()
-            msg['Subject'] = str(subject).strip()
+            msg['Subject'] = Header(str(subject).strip(), 'utf-8')
             msg['Date'] = email.utils.formatdate(localtime=True)
             msg['Message-ID'] = email.utils.make_msgid(domain='gmail.com')
 
@@ -436,7 +464,7 @@ Administración ECONCATIVO S.A.S.
             
             # Alternative container for plain text and HTML
             msg_alternative = MIMEMultipart('alternative')
-            msg_alternative.attach(MIMEText(body_text, 'plain', 'utf-8'))
+            msg_alternative.attach(MIMEText(normalized_body_text, 'plain', 'utf-8'))
             msg_alternative.attach(MIMEText(final_html_body, 'html', 'utf-8'))
 
             msg_related.attach(msg_alternative)

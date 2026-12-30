@@ -263,16 +263,96 @@
                     </div>
                 </div>
 
-                <!-- Chart 4: Consumo de Combustible por Flota (Aprovechando espacio de 2 columnas) -->
-                <div class="lg:col-span-2 bg-white p-6 rounded-2xl shadow-sm border border-slate-100 flex flex-col justify-between">
+                <!-- Chart 4: Gastos de Combustible por Unidad (con filtros de fecha) -->
+                <div class="lg:col-span-2 bg-white p-6 rounded-2xl shadow-sm border border-slate-100 flex flex-col justify-between gap-4">
                     <div>
-                        <h3 class="font-bold text-slate-800 text-lg mb-1 flex items-center gap-2">
-                            <i class="fa-solid fa-gas-pump text-rose-600"></i> Consumo de Combustible por Flota
-                        </h3>
-                        <p class="text-xs text-slate-400 mb-4">Litros totales acumulados por vehículo / máquina de la empresa</p>
+                        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-3">
+                            <div>
+                                <h3 class="font-bold text-slate-800 text-lg mb-0.5 flex items-center gap-2">
+                                    <i class="fa-solid fa-gas-pump text-rose-600"></i> Gastos de Combustible por Unidad
+                                </h3>
+                                <p class="text-xs text-slate-400">Gasto ($) y litros acumulados por vehículo / máquina según fecha efectiva del gasto</p>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <div class="bg-rose-50 border border-rose-200/80 rounded-xl px-3 py-1.5 text-right">
+                                    <div class="text-[10px] uppercase font-bold text-rose-500 tracking-wider leading-tight">Gasto Total Período</div>
+                                    <div id="fuel-total-importe" class="text-sm sm:text-base font-black text-rose-700 font-mono leading-tight">$ 0,00</div>
+                                    <div class="text-[10px] font-semibold text-slate-500 flex items-center justify-end gap-1.5 mt-0.5">
+                                        <span id="fuel-total-litros">0 L</span>
+                                        <span class="text-slate-300">•</span>
+                                        <span id="fuel-total-count">0 cargas</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Barra de filtros de fecha + accesos rápidos -->
+                        <div class="bg-slate-50/90 border border-slate-200/80 rounded-xl p-3 mb-3 space-y-2.5">
+                            <div class="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                                <!-- Fechas desde / hasta -->
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 flex-1">
+                                    <label class="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
+                                        <span class="font-bold text-slate-500 whitespace-nowrap">Desde:</span>
+                                        <input type="date" id="fuel-fecha-desde" onchange="onFuelDateFilterChange()" class="w-full bg-transparent text-slate-700 font-semibold outline-none text-xs cursor-pointer">
+                                    </label>
+                                    <label class="flex items-center gap-1.5 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs">
+                                        <span class="font-bold text-slate-500 whitespace-nowrap">Hasta:</span>
+                                        <input type="date" id="fuel-fecha-hasta" onchange="onFuelDateFilterChange()" class="w-full bg-transparent text-slate-700 font-semibold outline-none text-xs cursor-pointer">
+                                    </label>
+                                </div>
+
+                                <!-- Selector de métrica visual -->
+                                <div class="inline-flex rounded-lg bg-white border border-slate-200 p-0.5 self-start md:self-auto shrink-0">
+                                    <button type="button" id="btn-fuel-metric-importe" onclick="setFuelChartMetric('importe')" class="px-2.5 py-1 rounded-md text-[11px] font-bold bg-rose-600 text-white transition-all cursor-pointer">Importe ($)</button>
+                                    <button type="button" id="btn-fuel-metric-litros" onclick="setFuelChartMetric('litros')" class="px-2.5 py-1 rounded-md text-[11px] font-bold text-slate-600 hover:text-slate-900 transition-all cursor-pointer">Litros (L)</button>
+                                </div>
+                            </div>
+
+                            <!-- Accesos rápidos y estado del período -->
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex flex-wrap items-center gap-1.5">
+                                    <button type="button" id="btn-fuel-quick-mes" onclick="applyFuelQuickFilter('mes')" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-slate-700 text-[11px] font-bold transition-all cursor-pointer">
+                                        <i class="fa-regular fa-calendar-days mr-1"></i>Mes actual
+                                    </button>
+                                    <button type="button" id="btn-fuel-quick-anio" onclick="applyFuelQuickFilter('anio')" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700 text-slate-700 text-[11px] font-bold transition-all cursor-pointer">
+                                        <i class="fa-regular fa-calendar mr-1"></i>Año actual
+                                    </button>
+                                    <button type="button" id="btn-fuel-quick-todos" onclick="applyFuelQuickFilter('todos')" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-navy hover:border-navy hover:text-white text-slate-700 text-[11px] font-bold transition-all cursor-pointer">
+                                        <i class="fa-solid fa-layer-group mr-1"></i>Todos
+                                    </button>
+                                    <button type="button" id="btn-fuel-reset" onclick="resetFuelFilters()" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-bold transition-all cursor-pointer" title="Restablecer filtros del gráfico">
+                                        <i class="fa-solid fa-arrow-rotate-left mr-1"></i>Restablecer
+                                    </button>
+                                </div>
+                                <span id="fuel-active-period-label" class="text-[11px] font-semibold text-slate-500">Período: Año actual</span>
+                            </div>
+
+                            <!-- Mensaje de validación de rango -->
+                            <div id="fuel-filter-error" class="hidden bg-rose-50 border border-rose-200 text-rose-700 rounded-lg px-3 py-2 text-xs font-semibold flex items-center gap-2">
+                                <i class="fa-solid fa-triangle-exclamation text-rose-600"></i>
+                                <span id="fuel-filter-error-text">La fecha desde no puede ser posterior a la fecha hasta.</span>
+                            </div>
+                        </div>
+
+                        <!-- Contenedor del Gráfico + Loader + Estado Vacío -->
                         <div class="relative h-56 w-full flex items-center justify-center">
+                            <div id="fuel-chart-loader" class="hidden absolute inset-0 z-10 bg-white/80 backdrop-blur-[1px] rounded-xl items-center justify-center">
+                                <div class="flex items-center gap-2 text-xs font-bold text-navy bg-white px-3 py-2 rounded-lg shadow-sm border border-slate-200">
+                                    <i class="fa-solid fa-spinner fa-spin text-rose-600"></i> Actualizando...
+                                </div>
+                            </div>
+                            <div id="fuel-chart-empty" class="hidden w-full h-full rounded-xl bg-slate-50/80 border border-dashed border-slate-200 flex-col items-center justify-center text-center px-4">
+                                <div class="w-11 h-11 rounded-full bg-rose-50 text-rose-400 flex items-center justify-center text-lg mb-2">
+                                    <i class="fa-solid fa-gas-pump"></i>
+                                </div>
+                                <p class="text-xs font-bold text-slate-700">Sin gastos de combustible en el período seleccionado</p>
+                                <p id="fuel-chart-empty-sub" class="text-[11px] text-slate-400 mt-1">No se encontraron cargas registradas dentro del rango de fechas indicado.</p>
+                            </div>
                             <canvas id="chart-unit-fuel"></canvas>
                         </div>
+
+                        <!-- Detalle individual por unidad -->
+                        <div id="fuel-units-breakdown" class="mt-3 pt-3 border-t border-slate-100 max-h-36 overflow-y-auto no-scrollbar"></div>
                     </div>
                 </div>
             </div>
@@ -5310,12 +5390,12 @@
 
     <!-- ECONCATIVO Modular Application Scripts -->
     <script src="/static/js/core.js?v=supabase_v47"></script>
-    <script src="/static/js/dashboard.js?v=supabase_v35"></script>
+    <script src="/static/js/dashboard.js?v=supabase_v50"></script>
     <script src="/static/js/maestros.js?v=supabase_v49"></script>
     <script src="/static/js/presupuestos.js?v=supabase_v43"></script>
     <script src="/static/js/viajes.js?v=supabase_v48"></script>
     <script src="/static/js/facturacion.js?v=supabase_v47"></script>
-    <script src="/static/js/ingresos.js?v=supabase_v47"></script>
+    <script src="/static/js/ingresos.js?v=supabase_v50"></script>
     <script src="/static/js/egresos.js?v=supabase_v48"></script>
     <script src="/static/js/ordenes_compra.js?v=supabase_v49"></script>
     <script src="/static/js/cheques.js?v=supabase_v43"></script>

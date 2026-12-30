@@ -5357,15 +5357,13 @@ class DataManager:
         sorted_clients = sorted(client_totals.items(), key=lambda x: x[1], reverse=True)[:6]
         top_clientes = {k: round(v, 2) for k, v in sorted_clients}
 
-        # 2. Consumo de Combustible por Unidad (Litros)
-        unit_liters = {}
-        for r in egresos:
-            u = str(self._get_row_prop(r, ['Unidad', 'Dominio/Patente']) or '').strip()
-            lit = self._to_float(r.get('Cantidad/Litros', 0))
-            if u and u != '-' and lit > 0:
-                unit_liters[u] = unit_liters.get(u, 0.0) + lit
-        sorted_units = sorted(unit_liters.items(), key=lambda x: x[1], reverse=True)[:8]
-        consumo_unidades = {k: round(v, 1) for k, v in sorted_units}
+        # 2. Consumo y Gasto de Combustible por Unidad (desde Supabase)
+        combustible_por_unidad = self.get_combustible_por_unidad(anio=anio)
+        consumo_unidades = {
+            item['unidad']: item['total_litros']
+            for item in (combustible_por_unidad.get('unidades') or [])
+            if item.get('total_litros', 0) > 0
+        }
 
         # 3. Estado y Distribución de Cartera de Cheques ($) — 100% Supabase
         chq_status = {
@@ -5456,9 +5454,126 @@ class DataManager:
             "actividades": actividades,
             "top_clientes": top_clientes,
             "consumo_unidades": consumo_unidades,
+            "combustible_por_unidad": combustible_por_unidad,
             "estado_cheques": estado_cheques,
             "retenciones_fiscales": retenciones_fiscales,
             "ambiguous_recibos": dash_ambiguous
+        }
+
+    def get_combustible_por_unidad(self, fecha_desde=None, fecha_hasta=None, anio=None):
+        """
+        Calcula gastos de combustible (importe $ y litros) por unidad consultando
+        directamente la tabla `egresos` en Supabase sobre la fecha efectiva del gasto
+        (`fecha_comprobante`, nunca `created_at` ni `updated_at`), con rango inclusivo.
+        """
+        from sqlalchemy import text
+
+        f_desde_raw = str(fecha_desde or '').strip()
+        f_hasta_raw = str(fecha_hasta or '').strip()
+        dt_desde = None
+        dt_hasta = None
+
+        if f_desde_raw:
+            try:
+                dt_desde = datetime.strptime(f_desde_raw[:10], '%Y-%m-%d').date()
+            except ValueError:
+                return {
+                    "status": "error",
+                    "http_status": 400,
+                    "message": "El formato de 'Fecha desde' no es válido (se espera AAAA-MM-DD)."
+                }
+
+        if f_hasta_raw:
+            try:
+                dt_hasta = datetime.strptime(f_hasta_raw[:10], '%Y-%m-%d').date()
+            except ValueError:
+                return {
+                    "status": "error",
+                    "http_status": 400,
+                    "message": "El formato de 'Fecha hasta' no es válido (se espera AAAA-MM-DD)."
+                }
+
+        if dt_desde and dt_hasta and dt_desde > dt_hasta:
+            return {
+                "status": "error",
+                "http_status": 400,
+                "message": "La fecha desde no puede ser posterior a la fecha hasta."
+            }
+
+        target_year = None
+        if not dt_desde and not dt_hasta:
+            if anio and str(anio).strip().lower() not in ('todos', 'todas', 'all', ''):
+                try:
+                    target_year = int(anio)
+                except (ValueError, TypeError):
+                    target_year = None
+
+        where_clauses = [
+            "(LOWER(TRIM(COALESCE(categoria, ''))) LIKE '%combustible%' OR COALESCE(cantidad_litros, 0) > 0)",
+            "LOWER(TRIM(COALESCE(estado_pago, ''))) NOT IN ('anulado', 'anulada')",
+            "LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('entrega a cuenta c/c')"
+        ]
+        params = {}
+        if dt_desde:
+            where_clauses.append("fecha_comprobante >= CAST(:fecha_desde AS date)")
+            params['fecha_desde'] = dt_desde.isoformat()
+        if dt_hasta:
+            where_clauses.append("fecha_comprobante <= CAST(:fecha_hasta AS date)")
+            params['fecha_hasta'] = dt_hasta.isoformat()
+        if target_year is not None:
+            where_clauses.append("EXTRACT(YEAR FROM fecha_comprobante)::int = :anio")
+            params['anio'] = target_year
+
+        sql = f"""
+            SELECT
+                CASE
+                    WHEN TRIM(COALESCE(unidad, '')) IN ('', '-') THEN 'Sin unidad asignada'
+                    ELSE TRIM(unidad)
+                END AS unidad_label,
+                COUNT(*) AS cantidad_registros,
+                COALESCE(SUM(CASE WHEN COALESCE(total, 0) > 0 THEN total ELSE 0 END), 0) AS total_importe,
+                COALESCE(SUM(CASE WHEN COALESCE(cantidad_litros, 0) > 0 THEN cantidad_litros ELSE 0 END), 0) AS total_litros
+            FROM egresos
+            WHERE {' AND '.join(where_clauses)}
+            GROUP BY 1
+            HAVING COALESCE(SUM(CASE WHEN COALESCE(total, 0) > 0 THEN total ELSE 0 END), 0) > 0
+                OR COALESCE(SUM(CASE WHEN COALESCE(cantidad_litros, 0) > 0 THEN cantidad_litros ELSE 0 END), 0) > 0
+            ORDER BY total_importe DESC, total_litros DESC, unidad_label ASC
+        """
+
+        unidades = []
+        total_importe = 0.0
+        total_litros = 0.0
+        total_registros = 0
+
+        with self._read_conn() as conn:
+            rows = conn.execute(text(sql), params).fetchall()
+            for r in rows:
+                imp = round(float(r[2] or 0.0), 2)
+                lit = round(float(r[3] or 0.0), 1)
+                cnt = int(r[1] or 0)
+                unidades.append({
+                    "unidad": str(r[0]),
+                    "total_importe": imp,
+                    "total_litros": lit,
+                    "cantidad_registros": cnt
+                })
+                total_importe += imp
+                total_litros += lit
+                total_registros += cnt
+
+        modo = 'rango' if (dt_desde or dt_hasta) else ('anio' if target_year is not None else 'todos')
+
+        return {
+            "status": "success",
+            "unidades": unidades,
+            "total_importe": round(total_importe, 2),
+            "total_litros": round(total_litros, 1),
+            "cantidad_registros": total_registros,
+            "fecha_desde": dt_desde.isoformat() if dt_desde else None,
+            "fecha_hasta": dt_hasta.isoformat() if dt_hasta else None,
+            "anio": target_year,
+            "modo": modo
         }
 
     def get_sheet_data(self, sheet_name):

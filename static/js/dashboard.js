@@ -93,7 +93,11 @@ async function loadDashboardData() {
         renderPaymentsChart(medios_pago);
         renderActivitiesChart(actividades);
         renderTopClientsChart(json.data.top_clientes);
-        renderUnitFuelChart(json.data.consumo_unidades);
+        if (fuelFilterState.mode === 'default') {
+            renderUnitFuelChart(json.data.combustible_por_unidad || json.data.consumo_unidades);
+        } else {
+            loadUnitFuelChartData();
+        }
         renderChequesStatusChart(json.data.estado_cheques);
         renderRetencionesChart(json.data.retenciones_fiscales);
 
@@ -432,24 +436,313 @@ function renderTopClientsChart(topClientsData) {
     });
 }
 
-function renderUnitFuelChart(fuelData) {
+// ==================== GASTOS DE COMBUSTIBLE POR UNIDAD (FILTROS DE FECHA) ====================
+const fuelFilterState = {
+    mode: 'default',       // 'default' | 'mes' | 'anio' | 'todos' | 'custom'
+    fecha_desde: '',
+    fecha_hasta: '',
+    metric: 'importe',     // 'importe' | 'litros'
+    lastData: null,
+    reqSeq: 0
+};
+
+function _pad2(n) {
+    return String(n).padStart(2, '0');
+}
+
+function _formatISODateAR(isoStr) {
+    if (!isoStr || typeof isoStr !== 'string') return '';
+    const parts = isoStr.slice(0, 10).split('-');
+    if (parts.length !== 3) return isoStr;
+    return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+function _escapeHtmlFuel(strVal) {
+    return String(strVal || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function _setFuelValidationError(msg) {
+    const box = document.getElementById('fuel-filter-error');
+    const txt = document.getElementById('fuel-filter-error-text');
+    if (!box) return;
+    if (msg) {
+        if (txt) txt.innerText = msg;
+        box.classList.remove('hidden');
+    } else {
+        box.classList.add('hidden');
+    }
+}
+
+function _updateFuelQuickButtonsUI() {
+    const map = [
+        { id: 'btn-fuel-quick-mes', active: fuelFilterState.mode === 'mes', activeCls: 'bg-rose-600 text-white border-rose-600', inactiveCls: 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700' },
+        { id: 'btn-fuel-quick-anio', active: fuelFilterState.mode === 'anio', activeCls: 'bg-rose-600 text-white border-rose-600', inactiveCls: 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50 hover:border-rose-300 hover:text-rose-700' },
+        { id: 'btn-fuel-quick-todos', active: fuelFilterState.mode === 'todos', activeCls: 'bg-navy text-white border-navy', inactiveCls: 'bg-white text-slate-700 border-slate-200 hover:bg-navy hover:border-navy hover:text-white' }
+    ];
+    map.forEach(item => {
+        const el = document.getElementById(item.id);
+        if (!el) return;
+        const base = 'px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ';
+        el.className = base + (item.active ? item.activeCls : item.inactiveCls);
+    });
+
+    const btnImp = document.getElementById('btn-fuel-metric-importe');
+    const btnLit = document.getElementById('btn-fuel-metric-litros');
+    if (btnImp && btnLit) {
+        const activeM = 'px-2.5 py-1 rounded-md text-[11px] font-bold bg-rose-600 text-white transition-all cursor-pointer';
+        const inactiveM = 'px-2.5 py-1 rounded-md text-[11px] font-bold text-slate-600 hover:text-slate-900 transition-all cursor-pointer';
+        btnImp.className = fuelFilterState.metric === 'importe' ? activeM : inactiveM;
+        btnLit.className = fuelFilterState.metric === 'litros' ? activeM : inactiveM;
+    }
+}
+
+function _buildFuelPeriodLabel(data) {
+    const fDesde = data?.fecha_desde || fuelFilterState.fecha_desde;
+    const fHasta = data?.fecha_hasta || fuelFilterState.fecha_hasta;
+    if (fDesde && fHasta) {
+        if (fDesde === fHasta) return `Día: ${_formatISODateAR(fDesde)}`;
+        return `Del ${_formatISODateAR(fDesde)} al ${_formatISODateAR(fHasta)}`;
+    }
+    if (fDesde) return `Desde ${_formatISODateAR(fDesde)}`;
+    if (fHasta) return `Hasta ${_formatISODateAR(fHasta)}`;
+    if (fuelFilterState.mode === 'todos' || data?.modo === 'todos') {
+        return 'Todos los registros (histórico)';
+    }
+    const anio = data?.anio || document.getElementById('filter-year')?.value;
+    if (anio && String(anio).toLowerCase() !== 'todos') {
+        return `Año ${anio} (sin filtro personalizado)`;
+    }
+    return 'Todos los registros (histórico)';
+}
+
+function setFuelChartMetric(metric) {
+    fuelFilterState.metric = metric === 'litros' ? 'litros' : 'importe';
+    _updateFuelQuickButtonsUI();
+    if (fuelFilterState.lastData) {
+        renderUnitFuelChart(fuelFilterState.lastData);
+    }
+}
+
+function applyFuelQuickFilter(preset) {
+    const dEl = document.getElementById('fuel-fecha-desde');
+    const hEl = document.getElementById('fuel-fecha-hasta');
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth() + 1;
+
+    _setFuelValidationError('');
+
+    if (preset === 'mes') {
+        const lastDay = new Date(y, m, 0).getDate();
+        const desde = `${y}-${_pad2(m)}-01`;
+        const hasta = `${y}-${_pad2(m)}-${_pad2(lastDay)}`;
+        fuelFilterState.mode = 'mes';
+        fuelFilterState.fecha_desde = desde;
+        fuelFilterState.fecha_hasta = hasta;
+        if (dEl) dEl.value = desde;
+        if (hEl) hEl.value = hasta;
+    } else if (preset === 'anio') {
+        const desde = `${y}-01-01`;
+        const hasta = `${y}-12-31`;
+        fuelFilterState.mode = 'anio';
+        fuelFilterState.fecha_desde = desde;
+        fuelFilterState.fecha_hasta = hasta;
+        if (dEl) dEl.value = desde;
+        if (hEl) hEl.value = hasta;
+    } else if (preset === 'todos') {
+        fuelFilterState.mode = 'todos';
+        fuelFilterState.fecha_desde = '';
+        fuelFilterState.fecha_hasta = '';
+        if (dEl) dEl.value = '';
+        if (hEl) hEl.value = '';
+    }
+
+    _updateFuelQuickButtonsUI();
+    loadUnitFuelChartData();
+}
+
+function onFuelDateFilterChange() {
+    const dVal = (document.getElementById('fuel-fecha-desde')?.value || '').trim();
+    const hVal = (document.getElementById('fuel-fecha-hasta')?.value || '').trim();
+
+    if (dVal && hVal && dVal > hVal) {
+        _setFuelValidationError('La fecha desde no puede ser posterior a la fecha hasta.');
+        return;
+    }
+
+    _setFuelValidationError('');
+    fuelFilterState.fecha_desde = dVal;
+    fuelFilterState.fecha_hasta = hVal;
+    fuelFilterState.mode = (dVal || hVal) ? 'custom' : 'default';
+    _updateFuelQuickButtonsUI();
+    loadUnitFuelChartData();
+}
+
+function resetFuelFilters() {
+    const dEl = document.getElementById('fuel-fecha-desde');
+    const hEl = document.getElementById('fuel-fecha-hasta');
+    if (dEl) dEl.value = '';
+    if (hEl) hEl.value = '';
+    _setFuelValidationError('');
+    fuelFilterState.mode = 'default';
+    fuelFilterState.fecha_desde = '';
+    fuelFilterState.fecha_hasta = '';
+    _updateFuelQuickButtonsUI();
+    loadUnitFuelChartData();
+}
+
+async function loadUnitFuelChartData() {
+    const loader = document.getElementById('fuel-chart-loader');
+    const seq = ++fuelFilterState.reqSeq;
+
+    const params = new URLSearchParams();
+    if (fuelFilterState.fecha_desde) params.set('fecha_desde', fuelFilterState.fecha_desde);
+    if (fuelFilterState.fecha_hasta) params.set('fecha_hasta', fuelFilterState.fecha_hasta);
+
+    if (!fuelFilterState.fecha_desde && !fuelFilterState.fecha_hasta) {
+        if (fuelFilterState.mode === 'todos') {
+            params.set('anio', 'todos');
+        } else {
+            const dashAnio = document.getElementById('filter-year')?.value || 'todos';
+            params.set('anio', dashAnio);
+        }
+    }
+    params.set('_t', String(Date.now()));
+
+    if (loader) {
+        loader.classList.remove('hidden');
+        loader.classList.add('flex');
+    }
+
+    try {
+        const res = await fetch(`/api/dashboard/combustible_por_unidad?${params.toString()}`);
+        const json = await res.json();
+        if (seq !== fuelFilterState.reqSeq) return; // Respuesta obsoleta
+
+        if (!res.ok || json.status !== 'success') {
+            _setFuelValidationError(json.message || 'No se pudieron consultar los gastos de combustible.');
+            return;
+        }
+        _setFuelValidationError('');
+        renderUnitFuelChart(json.data);
+    } catch (err) {
+        if (seq !== fuelFilterState.reqSeq) return;
+        console.error('Error al consultar gastos de combustible por unidad:', err);
+        _setFuelValidationError('Error de conexión al consultar los gastos de combustible.');
+    } finally {
+        if (seq === fuelFilterState.reqSeq && loader) {
+            loader.classList.add('hidden');
+            loader.classList.remove('flex');
+        }
+    }
+}
+
+function _normalizeFuelPayload(fuelInput) {
+    if (fuelInput && Array.isArray(fuelInput.unidades)) {
+        return fuelInput;
+    }
+    // Compatibilidad con formato legacy { unidad: litros }
+    const entries = Object.entries(fuelInput || {});
+    const unidades = entries.map(([u, lit]) => ({
+        unidad: u,
+        total_importe: 0,
+        total_litros: Number(lit) || 0,
+        cantidad_registros: 0
+    }));
+    const totalLitros = unidades.reduce((acc, x) => acc + x.total_litros, 0);
+    return {
+        unidades,
+        total_importe: 0,
+        total_litros: Math.round(totalLitros * 10) / 10,
+        cantidad_registros: 0,
+        fecha_desde: fuelFilterState.fecha_desde || null,
+        fecha_hasta: fuelFilterState.fecha_hasta || null,
+        anio: null,
+        modo: fuelFilterState.mode
+    };
+}
+
+function renderUnitFuelChart(fuelInput) {
     const ctxElement = document.getElementById('chart-unit-fuel');
     if (!ctxElement) return;
+
+    const data = _normalizeFuelPayload(fuelInput);
+    fuelFilterState.lastData = data;
+    _updateFuelQuickButtonsUI();
+
+    const unidades = Array.isArray(data.unidades) ? data.unidades : [];
+    const totalImporte = Number(data.total_importe) || 0;
+    const totalLitros = Number(data.total_litros) || 0;
+    const totalRegistros = Number(data.cantidad_registros) || 0;
+
+    // Actualizar totales y etiqueta de período
+    const elTotImp = document.getElementById('fuel-total-importe');
+    const elTotLit = document.getElementById('fuel-total-litros');
+    const elTotCnt = document.getElementById('fuel-total-count');
+    const elPeriodLbl = document.getElementById('fuel-active-period-label');
+    if (elTotImp) elTotImp.innerText = formatARS(totalImporte);
+    if (elTotLit) elTotLit.innerText = `${totalLitros.toLocaleString('es-AR', { maximumFractionDigits: 1 })} L`;
+    if (elTotCnt) elTotCnt.innerText = `${totalRegistros} ${totalRegistros === 1 ? 'carga' : 'cargas'}`;
+    const periodText = _buildFuelPeriodLabel(data);
+    if (elPeriodLbl) elPeriodLbl.innerText = `Período: ${periodText}`;
+
+    const emptyEl = document.getElementById('fuel-chart-empty');
+    const emptySubEl = document.getElementById('fuel-chart-empty-sub');
+    const breakdownEl = document.getElementById('fuel-units-breakdown');
+
+    if (chartUnitFuel) {
+        chartUnitFuel.destroy();
+        chartUnitFuel = null;
+    }
+
+    if (unidades.length === 0) {
+        ctxElement.classList.add('hidden');
+        if (emptyEl) {
+            emptyEl.classList.remove('hidden');
+            emptyEl.classList.add('flex');
+        }
+        if (emptySubEl) {
+            emptySubEl.innerText = `No se encontraron gastos de combustible registrados para: ${periodText}.`;
+        }
+        if (breakdownEl) {
+            breakdownEl.innerHTML = '<p class="text-xs text-slate-400 text-center py-1 font-medium">Sin unidades con gastos en este período</p>';
+        }
+        return;
+    }
+
+    ctxElement.classList.remove('hidden');
+    if (emptyEl) {
+        emptyEl.classList.add('hidden');
+        emptyEl.classList.remove('flex');
+    }
+
+    const isLitros = fuelFilterState.metric === 'litros';
+    const sorted = [...unidades].sort((a, b) =>
+        isLitros
+            ? (b.total_litros - a.total_litros) || (b.total_importe - a.total_importe)
+            : (b.total_importe - a.total_importe) || (b.total_litros - a.total_litros)
+    );
+
+    const labels = sorted.map(u => u.unidad);
+    const values = sorted.map(u => isLitros ? Number(u.total_litros || 0) : Number(u.total_importe || 0));
+
     const ctx = ctxElement.getContext('2d');
-    const labels = Object.keys(fuelData || {});
-    const values = Object.values(fuelData || {});
-
-    if (chartUnitFuel) chartUnitFuel.destroy();
-
     chartUnitFuel = new Chart(ctx, {
         type: 'bar',
         data: {
-            labels: labels.length ? labels : ['Sin datos'],
+            labels,
             datasets: [{
-                label: 'Combustible (Litros)',
-                data: values.length ? values : [0],
+                label: isLitros ? 'Combustible (Litros)' : 'Gasto Combustible ($)',
+                data: values,
                 backgroundColor: '#E11D48',
-                borderRadius: 6
+                hoverBackgroundColor: '#BE123C',
+                borderRadius: 6,
+                maxBarThickness: 54
             }]
         },
         options: {
@@ -459,18 +752,70 @@ function renderUnitFuelChart(fuelData) {
                 legend: { display: false },
                 tooltip: {
                     callbacks: {
-                        label: (ctx) => `Consumo: ${ctx.parsed.y.toLocaleString('es-AR')} Litros`
+                        label: (context) => {
+                            const item = sorted[context.dataIndex];
+                            if (!item) return '';
+                            const lines = [
+                                ` Gasto: ${formatARS(item.total_importe)}`,
+                                ` Consumo: ${Number(item.total_litros || 0).toLocaleString('es-AR', { maximumFractionDigits: 1 })} L`
+                            ];
+                            if (item.cantidad_registros) {
+                                lines.push(` Registros: ${item.cantidad_registros} ${item.cantidad_registros === 1 ? 'carga' : 'cargas'}`);
+                            }
+                            return lines;
+                        }
                     }
                 }
             },
             scales: {
+                x: {
+                    ticks: {
+                        autoSkip: false,
+                        maxRotation: 25,
+                        minRotation: 0,
+                        font: { size: 10 },
+                        callback: function(value) {
+                            const lbl = this.getLabelForValue(value) || '';
+                            return lbl.length > 22 ? lbl.slice(0, 20) + '…' : lbl;
+                        }
+                    }
+                },
                 y: {
                     beginAtZero: true,
-                    ticks: { callback: v => v.toLocaleString('es-AR') + ' L' }
+                    ticks: {
+                        callback: v => isLitros
+                            ? v.toLocaleString('es-AR') + ' L'
+                            : '$' + (v >= 1000000 ? (v / 1000000).toFixed(1) + 'M' : v.toLocaleString('es-AR'))
+                    }
                 }
             }
         }
     });
+
+    if (breakdownEl) {
+        const denom = isLitros ? totalLitros : totalImporte;
+        let html = '<div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">';
+        sorted.forEach(item => {
+            const baseVal = isLitros ? item.total_litros : item.total_importe;
+            const pct = denom > 0 ? ((baseVal / denom) * 100).toFixed(1) : '0.0';
+            const uSafe = _escapeHtmlFuel(item.unidad);
+            html += `
+                <div class="flex items-center justify-between text-xs py-1.5 px-2.5 rounded-lg bg-slate-50/90 hover:bg-rose-50/60 border border-slate-100 transition-colors">
+                    <div class="flex items-center gap-2 min-w-0 pr-2">
+                        <span class="w-2.5 h-2.5 rounded-full bg-rose-600 flex-shrink-0"></span>
+                        <span class="text-slate-700 font-semibold truncate" title="${uSafe}">${uSafe}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5 flex-shrink-0 text-right">
+                        <span class="font-bold text-navy text-[11px] font-mono">${formatARS(item.total_importe)}</span>
+                        <span class="text-[10px] font-semibold text-slate-500">${Number(item.total_litros || 0).toLocaleString('es-AR', { maximumFractionDigits: 1 })} L</span>
+                        <span class="text-[10px] font-semibold text-slate-400">(${pct}%)</span>
+                    </div>
+                </div>
+            `;
+        });
+        html += '</div>';
+        breakdownEl.innerHTML = html;
+    }
 }
 
 function renderChequesStatusChart(chequesData) {

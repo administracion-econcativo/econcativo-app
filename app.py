@@ -328,6 +328,25 @@ def api_dashboard():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+@app.route('/api/dashboard/combustible_por_unidad', methods=['GET'])
+def api_dashboard_combustible_por_unidad():
+    try:
+        fecha_desde = request.args.get('fecha_desde', '').strip() or None
+        fecha_hasta = request.args.get('fecha_hasta', '').strip() or None
+        anio = request.args.get('anio', '').strip() or None
+        res = db.get_combustible_por_unidad(
+            fecha_desde=fecha_desde,
+            fecha_hasta=fecha_hasta,
+            anio=anio
+        )
+        if res.get('status') == 'error':
+            return jsonify(res), res.get('http_status', 400)
+        return jsonify({"status": "success", "data": res})
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 @app.route('/api/masters')
 def api_masters():
     try:
@@ -2162,7 +2181,11 @@ def api_send_factura_email():
         if not to_email:
             return jsonify({"status": "error", "message": "Debe especificar el correo electrónico destinatario."}), 400
 
-        # Build fresh branded HTML body with live bank accounts
+        # Build request-scoped text & HTML body respecting user edits (never overwrite with hardcoded template)
+        message_clean = email_mgr._normalize_text(message) if message is not None else ''
+        final_body_text = message_clean.strip() or "Se remite comprobante de facturación de ECONCATIVO S.A.S."
+        final_html_body = None
+
         if ingreso_id:
             try:
                 _, facturacion_rows = db.get_sheet_data('INGRESOS')
@@ -2175,19 +2198,30 @@ def api_send_factura_email():
                         total_val = float(total_val)
                     except (ValueError, TypeError):
                         pass
-                    email_mgr.build_factura_email_template(cliente_nombre, nro_factura, total_val, message_override=message)
+                    final_body_text, final_html_body = email_mgr.build_factura_email_template(
+                        cliente_nombre,
+                        nro_factura,
+                        total_val,
+                        message_override=message_clean,
+                        return_html=True
+                    )
             except (DatabaseUnavailableError, WriteUnconfirmedError):
                 raise
             except Exception as bld_err:
                 print(f"[api_send_factura_email build template error] {bld_err}")
 
+        if not final_html_body:
+            final_html_body = email_mgr._text_to_html_body(final_body_text)
+
+        final_subject = str(subject).strip() if subject and str(subject).strip() else "Factura de Venta / Comprobante - ECONCATIVO S.A.S."
+
         res = email_mgr.send_email_with_pdf(
-            to_email=to_email,
-            subject=subject or "Factura de Venta / Comprobante - ECONCATIVO S.A.S.",
-            body_text=message or "Se remite comprobante de facturación de ECONCATIVO S.A.S.",
+            to_email=str(to_email).strip(),
+            subject=final_subject,
+            body_text=final_body_text,
             pdf_bytes=pdf_bytes,
             pdf_filename=pdf_filename,
-            html_body=email_mgr.last_html_body
+            html_body=final_html_body
         )
         return jsonify(res)
     except (DatabaseUnavailableError, WriteUnconfirmedError):
