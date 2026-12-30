@@ -238,11 +238,18 @@ function renderOrdenesCompraTable(data) {
         const unidad = item['Unidad'] || 'General';
         const detalle = item['Detalle'] || '-';
         const total = parseFloat(item['Total'] || 0);
+        const impPagado = parseFloat(item['Importe pagado'] || item['importe_pagado'] || 0);
+        const saldoOc = (item['Saldo'] !== undefined && item['Saldo'] !== '' && item['Saldo'] !== null)
+            ? parseFloat(item['Saldo'])
+            : Math.max(0, total - impPagado);
+        const isSinMonto = Boolean(item['Importe pendiente'] || item['importe_pendiente']) || total <= 0;
+        const nroFactProv = String(item['Nº factura proveedor'] || item['nro_factura_proveedor'] || '').trim();
         const litros = parseFloat(item['Cantidad/Litros'] || item['litros'] || 0);
         const chqId = item['ID cheque'] || item['id_cheque'] || '';
         const nroChq = item['N° cheque'] || item['nro_cheque'] || '';
         const estado = (item['Estado'] || 'Pendiente').toLowerCase();
         const isPagado = estado === 'pagado';
+        const isParcial = !isSinMonto && !isPagado && (estado === 'pagado parcial' || (impPagado > 0.01 && saldoOc > 0.01));
 
         const badgeLitros = litros > 0 
             ? `<span class="bg-emerald-50 text-emerald-700 font-bold px-1.5 py-0.5 rounded text-[10px] border border-emerald-200 block mt-0.5"><i class="fa-solid fa-gas-pump text-[9px] mr-1"></i>${litros} Litros</span>`
@@ -252,19 +259,41 @@ function renderOrdenesCompraTable(data) {
             ? `<span class="bg-purple-50 text-purple-900 border border-purple-200 text-[10px] font-bold px-1.5 py-0.5 rounded block mt-0.5" title="Cheque asignado ${chqId}"><i class="fa-solid fa-money-check-dollar text-[9px] text-purple-600 mr-1"></i>Chq ${nroChq || chqId}</span>`
             : '';
 
-        const badgeEstado = isPagado 
-            ? `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-circle-check text-emerald-600"></i> PAGADO</span>`
-            : `<span class="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-clock text-amber-600"></i> PENDIENTE</span>`;
+        const badgeFactProv = nroFactProv
+            ? `<span class="bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded block mt-0.5">Fact. ${nroFactProv}</span>`
+            : '';
 
-        const btnPagar = isPagado
-            ? `<span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-1 rounded border border-emerald-200" title="Cobrado/Pagado e ingresado en Egresos"><i class="fa-solid fa-check-double"></i> En Egresos</span>`
-            : `<button onclick="confirmarPagoOrdenCompra('${oid}')" class="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-[11px] transition-all cursor-pointer shadow-sm" title="Confirmar pago y registrar en Egresos">
+        let badgeEstado = '';
+        if (isSinMonto) {
+            badgeEstado = `<span class="bg-indigo-100 text-indigo-800 border border-indigo-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-hourglass-half text-indigo-600"></i> SIN IMPORTE</span>`;
+        } else if (isPagado) {
+            badgeEstado = `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-circle-check text-emerald-600"></i> PAGADO</span>`;
+        } else if (isParcial) {
+            badgeEstado = `<span class="bg-sky-100 text-sky-900 border border-sky-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-circle-half-stroke text-sky-600"></i> PARCIAL (Resta ${formatARS(saldoOc)})</span>`;
+        } else {
+            badgeEstado = `<span class="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold px-2.5 py-1 rounded-full inline-flex items-center gap-1"><i class="fa-solid fa-clock text-amber-600"></i> PENDIENTE</span>`;
+        }
+
+        let btnPagar = '';
+        if (isSinMonto) {
+            btnPagar = `<button onclick="editOrdenCompra('${oid}', true)" class="inline-flex items-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-2.5 py-1 rounded text-[11px] transition-all cursor-pointer shadow-sm" title="Completar importe al recibir factura del proveedor">
+                <i class="fa-solid fa-dollar-sign"></i> Completar Monto
+               </button>`;
+        } else if (isPagado) {
+            btnPagar = `<span class="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-1 rounded border border-emerald-200" title="Pagado e ingresado en Egresos"><i class="fa-solid fa-check-double"></i> En Egresos</span>`;
+        } else {
+            btnPagar = `<button onclick="confirmarPagoOrdenCompra('${oid}')" class="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-[11px] transition-all cursor-pointer shadow-sm" title="Confirmar pago y registrar en Egresos">
                 <i class="fa-solid fa-money-bill-transfer"></i> Pagar & Registrar 💸
                </button>`;
+        }
+
+        const totalDisplay = isSinMonto
+            ? `<span class="text-indigo-700 font-bold text-xs italic">Pendiente</span>`
+            : `${formatARS(total)}${isParcial ? `<span class="block text-[10px] text-rose-600 font-semibold">Saldo: ${formatARS(saldoOc)}</span>` : ''}`;
 
         return `
             <tr class="hover:bg-slate-50 border-b border-slate-100 transition-all text-xs">
-                <td class="px-4 py-3 font-bold text-navy whitespace-nowrap">${oid}</td>
+                <td class="px-4 py-3 font-bold text-navy whitespace-nowrap">${oid}${badgeFactProv}</td>
                 <td class="px-4 py-3 whitespace-nowrap text-slate-600">${formatDateAR(fecha)}</td>
                 <td class="px-4 py-3 font-bold text-slate-800 whitespace-nowrap">
                     ${proveedor} <span class="text-[10px] text-slate-400 font-normal block">${cuit}</span>
@@ -276,13 +305,19 @@ function renderOrdenesCompraTable(data) {
                     ${badgeCheque}
                 </td>
                 <td class="px-4 py-3 max-w-xs truncate text-slate-600" title="${detalle}">${detalle}</td>
-                <td class="px-4 py-3 font-black text-navy text-sm whitespace-nowrap">${formatARS(total)}</td>
+                <td class="px-4 py-3 font-black text-navy text-sm whitespace-nowrap">${totalDisplay}</td>
                 <td class="px-4 py-3 whitespace-nowrap">${badgeEstado}</td>
                 <td class="px-4 py-3 text-right whitespace-nowrap">
                     <div class="inline-flex items-center justify-end gap-1.5">
-                        <a href="/api/ordenes_compra/${oid}/pdf" target="_blank" class="inline-flex items-center gap-1 bg-amber/10 hover:bg-amber/20 text-amber-dark font-bold px-2.5 py-1 rounded text-[11px] transition-all border border-amber/30 cursor-pointer" title="Descargar PDF Orden de Compra">
+                        <a href="/api/ordenes_compra/${oid}/pdf" target="_blank" class="inline-flex items-center gap-1 bg-amber/10 hover:bg-amber/20 text-amber-dark font-bold px-2 py-1 rounded text-[11px] transition-all border border-amber/30 cursor-pointer" title="Descargar PDF Orden de Compra">
                             <i class="fa-solid fa-file-pdf text-amber"></i> PDF
                         </a>
+                        <button onclick="openSendOcEmailModal('${oid}')" class="inline-flex items-center gap-1 bg-sky-600 hover:bg-sky-700 text-white font-bold px-2 py-1 rounded text-[11px] transition-all cursor-pointer" title="Enviar Orden PDF por Email al proveedor">
+                            <i class="fa-solid fa-envelope"></i>
+                        </button>
+                        <button onclick="enviarOcWhatsApp('${oid}')" class="inline-flex items-center gap-1 bg-emerald-500 hover:bg-emerald-600 text-white font-bold px-2 py-1 rounded text-[11px] transition-all cursor-pointer" title="Enviar resumen por WhatsApp al proveedor">
+                            <i class="fa-brands fa-whatsapp"></i>
+                        </button>
                         ${btnPagar}
                         <button onclick="editOrdenCompra('${oid}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-1 rounded text-[11px] transition-all cursor-pointer" title="Editar orden">
                             <i class="fa-solid fa-pen-to-square"></i>
@@ -361,7 +396,38 @@ function applyOrdenesCompraFilter() {
     renderOrdenesCompraTable(filtered);
 }
 
+function toggleOrdenCompraSinMonto() {
+    const chk = document.getElementById('o-importe-pendiente');
+    const netoEl = document.getElementById('o-neto');
+    const ivaEl = document.getElementById('o-iva-pct');
+    const totalDiv = document.getElementById('o-total-calc');
+    const isPend = !!(chk && chk.checked);
+    if (netoEl) {
+        netoEl.disabled = isPend;
+        netoEl.required = !isPend;
+        if (isPend) netoEl.value = '';
+        netoEl.classList.toggle('bg-slate-100', isPend);
+    }
+    if (ivaEl) ivaEl.disabled = isPend;
+    if (totalDiv) {
+        if (isPend) {
+            totalDiv.innerText = 'IMPORTE PENDIENTE';
+            totalDiv.classList.add('text-amber-700', 'bg-amber-100/80', 'border-amber-300');
+            totalDiv.classList.remove('text-navy', 'bg-emerald-100/80', 'border-emerald-300');
+        } else {
+            totalDiv.classList.remove('text-amber-700', 'bg-amber-100/80', 'border-amber-300');
+            totalDiv.classList.add('text-navy', 'bg-emerald-100/80', 'border-emerald-300');
+            calcOrdenCompraTotal();
+        }
+    }
+}
+
 function calcOrdenCompraTotal() {
+    if (document.getElementById('o-importe-pendiente')?.checked) {
+        const totalDiv = document.getElementById('o-total-calc');
+        if (totalDiv) totalDiv.innerText = 'IMPORTE PENDIENTE';
+        return;
+    }
     let neto = parseFloat(document.getElementById('o-neto')?.value || 0);
     if (isNaN(neto) || neto < 0) {
         neto = 0;
@@ -378,10 +444,12 @@ function calcOrdenCompraTotal() {
 
 async function submitOrdenCompra(e) {
     e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const editId = document.getElementById('o-id-edit').value;
+    const isPend = !!document.getElementById('o-importe-pendiente')?.checked;
     const rawNeto = parseFloat(document.getElementById('o-neto')?.value || 0);
-    if (isNaN(rawNeto) || rawNeto <= 0) {
-        showToast("El Subtotal Neto debe ser un monto positivo mayor a $0.", "warning");
+    if (!isPend && (isNaN(rawNeto) || rawNeto <= 0)) {
+        showToast("El Subtotal Neto debe ser mayor a $0 (o marcá 'Emitir sin monto').", "warning");
         return;
     }
     const rawLitros = parseFloat(document.getElementById('o-litros')?.value || 0);
@@ -389,10 +457,11 @@ async function submitOrdenCompra(e) {
         showToast("La cantidad de litros no puede ser un valor negativo.", "warning");
         return;
     }
-    const neto = rawNeto;
+    const neto = isPend ? 0 : rawNeto;
     const ivaPct = parseFloat(document.getElementById('o-iva-pct').value || 21);
-    const total = Math.max(0, neto + (neto * (ivaPct / 100.0)));
+    const total = isPend ? 0 : Math.max(0, neto + (neto * (ivaPct / 100.0)));
     const chequeId = document.getElementById('o-cheque-id') ? document.getElementById('o-cheque-id').value : '';
+    const nroFactProv = (document.getElementById('o-nro-factura-prov')?.value || '').trim();
 
     const payload = {
         id: editId || undefined,
@@ -402,9 +471,11 @@ async function submitOrdenCompra(e) {
         unidad: document.getElementById('o-unidad').value,
         litros: Math.max(0, rawLitros),
         detalle: document.getElementById('o-detalle').value,
+        importe_pendiente: isPend,
         neto: neto,
         iva_pct: ivaPct,
         total: total,
+        nro_factura_proveedor: nroFactProv,
         forma_pago: document.getElementById('o-forma-pago').value,
         cheque_id: chequeId,
         cuenta_tesoreria: document.getElementById('o-cuenta-tesoreria')?.value || '',
@@ -412,15 +483,18 @@ async function submitOrdenCompra(e) {
     };
 
     const url = editId ? '/api/ordenes_compra/update' : '/api/ordenes_compra/add';
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Guardando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
 
     try {
         const res = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const json = await res.json();
-        if (json.status === 'success') {
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
             closeModal('modal-orden-compra');
             document.getElementById('form-orden-compra').reset();
             document.getElementById('o-id-edit').value = '';
@@ -431,10 +505,85 @@ async function submitOrdenCompra(e) {
             if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
             showToast(editId ? `Órden ${editId} actualizada con éxito.` : `Órden de Compra ${json.id} generada con éxito.`);
         } else {
-            showToast("Error: " + json.message, "error");
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            showToast("Error: " + (json.message || 'No se pudo guardar'), "error");
         }
     } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
         showToast("Error al guardar la orden de compra.", "error");
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
+    }
+}
+
+async function openSendOcEmailModal(oid) {
+    try {
+        const res = await fetch(`/api/ordenes_compra/${encodeURIComponent(oid)}/email_preview?_t=${Date.now()}`);
+        const json = await res.json();
+        if (!res.ok || json.status !== 'success') {
+            showToast(json.message || 'No se pudo preparar el correo.', 'error');
+            return;
+        }
+        document.getElementById('oc-email-oid').value = oid;
+        document.getElementById('oc-email-to').value = json.to_email || '';
+        document.getElementById('oc-email-subject').value = json.subject || '';
+        document.getElementById('oc-email-message').value = json.message || '';
+        openModal('modal-send-oc-email');
+    } catch (err) {
+        showToast('Error al preparar envío de correo.', 'error');
+    }
+}
+
+async function submitSendOcEmail(e) {
+    e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
+    const oid = document.getElementById('oc-email-oid').value;
+    const payload = {
+        to_email: (document.getElementById('oc-email-to').value || '').trim(),
+        subject: (document.getElementById('oc-email-subject').value || '').trim(),
+        message: (document.getElementById('oc-email-message').value || '').trim()
+    };
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Enviando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+    try {
+        const res = await fetch(`/api/ordenes_compra/${encodeURIComponent(oid)}/send_email`, {
+            method: 'POST',
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const json = await res.json();
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
+            closeModal('modal-send-oc-email');
+            showToast(`Orden de Compra ${oid} enviada por correo a ${payload.to_email}.`);
+        } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            showToast('Error al enviar correo: ' + (json.message || ''), 'error');
+        }
+    } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+        showToast('Error de conexión al enviar correo.', 'error');
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
+    }
+}
+
+async function enviarOcWhatsApp(oid) {
+    try {
+        const res = await fetch(`/api/ordenes_compra/${encodeURIComponent(oid)}/email_preview?_t=${Date.now()}`);
+        const json = await res.json();
+        if (!res.ok || json.status !== 'success') {
+            showToast('No se pudo preparar el mensaje de WhatsApp.', 'error');
+            return;
+        }
+        const rawPhone = String(json.telefono || '').replace(/[^\d]/g, '');
+        const msg = encodeURIComponent(json.message || `Orden de Compra ${oid} - ECONCATIVO S.A.S.`);
+        const waUrl = rawPhone ? `https://wa.me/${rawPhone}?text=${msg}` : `https://wa.me/?text=${msg}`;
+        window.open(`/api/ordenes_compra/${encodeURIComponent(oid)}/pdf`, '_blank');
+        window.open(waUrl, '_blank');
+        showToast(`Se abrió el PDF de ${oid} y WhatsApp para enviarlo al proveedor.`, 'info');
+    } catch (err) {
+        showToast('Error al abrir WhatsApp.', 'error');
     }
 }
 
@@ -498,15 +647,26 @@ async function confirmarPagoOrdenCompra(oid) {
 
     const prov = item['Proveedor'] || '-';
     const totalOrden = parseFloat(item['Total'] || item.total || 0);
+    const isSinMonto = Boolean(item['Importe pendiente'] || item['importe_pendiente']) || totalOrden <= 0;
+    if (isSinMonto) {
+        showToast("Esta orden tiene importe pendiente. Completá el monto primero antes de pagarla.", "warning");
+        editOrdenCompra(oid, true);
+        return;
+    }
+    const impPagado = parseFloat(item['Importe pagado'] || item['importe_pagado'] || 0);
+    const saldoPendiente = Math.max(0, totalOrden - impPagado);
     const medioPago = item['Forma pago'] || item['Medio de Pago'] || 'Efectivo / Transferencia';
     const chqId = item['ID cheque'] || item['id_cheque'] || '';
+    const nroFactProv = String(item['Nº factura proveedor'] || item['nro_factura_proveedor'] || '').trim();
+    const nroCompInput = document.getElementById('pago-nro-comprobante');
+    if (nroCompInput) nroCompInput.value = nroFactProv;
 
     // Populate Modal Labels
     document.getElementById('pago-oid').value = oid;
     document.getElementById('pago-oid-lbl').innerText = `#${oid}`;
     document.getElementById('pago-proveedor-lbl').innerText = prov;
-    document.getElementById('pago-monto-orden-lbl').innerText = formatARS(totalOrden);
-    document.getElementById('pago-monto-orden-lbl2').innerText = formatARS(totalOrden);
+    document.getElementById('pago-monto-orden-lbl').innerText = formatARS(saldoPendiente > 0 ? saldoPendiente : totalOrden);
+    document.getElementById('pago-monto-orden-lbl2').innerText = formatARS(saldoPendiente > 0 ? saldoPendiente : totalOrden);
     document.getElementById('pago-medio-lbl').innerText = chqId ? `Cheque ID: ${chqId}` : medioPago;
 
     // Find CBU / ALIAS of Provider
@@ -691,6 +851,7 @@ async function submitConfirmarPagoOrden(e) {
 
     const payload = {
         id: oid,
+        nro_comprobante: (document.getElementById('pago-nro-comprobante')?.value || '').trim(),
         vuelto_opcion: vueltoOpcion,
         vuelto_monto: vueltoMonto,
         vuelto_cuenta: vueltoCuenta,
@@ -762,17 +923,25 @@ function openNuevaOrdenCompraModal() {
     if (document.getElementById('o-unidad')) document.getElementById('o-unidad').value = 'General';
     if (document.getElementById('o-forma-pago')) document.getElementById('o-forma-pago').value = 'Cuenta Corriente 30 días';
     if (document.getElementById('o-iva-pct')) document.getElementById('o-iva-pct').value = '21';
+    if (document.getElementById('o-importe-pendiente')) document.getElementById('o-importe-pendiente').checked = false;
+    if (document.getElementById('o-nro-factura-prov')) document.getElementById('o-nro-factura-prov').value = '';
+    toggleOrdenCompraSinMonto();
     toggleMedioPagoOrdenCompra();
     calcOrdenCompraTotal();
     openModal('modal-orden-compra');
 }
 
-async function editOrdenCompra(oid) {
+async function editOrdenCompra(oid, focusCompletarMonto = false) {
     const item = currentOrdenesCompraData.find(r => r['ID orden'] === oid);
     if (!item) return;
 
+    const total = parseFloat(item['Total'] || 0);
+    const isSinMonto = Boolean(item['Importe pendiente'] || item['importe_pendiente']) || total <= 0;
+
     document.getElementById('o-id-edit').value = oid;
-    document.getElementById('modal-o-title').innerHTML = `<i class="fa-solid fa-pen-to-square text-amber"></i> Editar Órden de Compra ${oid}`;
+    document.getElementById('modal-o-title').innerHTML = focusCompletarMonto
+        ? `<i class="fa-solid fa-dollar-sign text-indigo-600"></i> Completar Monto de Orden ${oid}`
+        : `<i class="fa-solid fa-pen-to-square text-amber"></i> Editar Órden de Compra ${oid}`;
     document.getElementById('o-proveedor').value = item['Proveedor'] || '';
     document.getElementById('o-fecha').value = item['Fecha'] || '';
     document.getElementById('o-tipo-insumo').value = item['Tipo insumo'] || 'Combustible';
@@ -794,10 +963,17 @@ async function editOrdenCompra(oid) {
     }
     document.getElementById('o-litros').value = item['Cantidad/Litros'] || item['litros'] || '';
     document.getElementById('o-detalle').value = item['Detalle'] || '';
-    document.getElementById('o-neto').value = item['Neto'] || '';
-    document.getElementById('o-iva-pct').value = item['IVA %'] || '21';
+    document.getElementById('o-neto').value = (!isSinMonto && item['Neto']) ? item['Neto'] : '';
+    document.getElementById('o-iva-pct').value = item['IVA %'] !== undefined && item['IVA %'] !== '' ? item['IVA %'] : '21';
     document.getElementById('o-forma-pago').value = item['Forma pago'] || 'Cuenta Corriente 30 días';
     document.getElementById('o-observaciones').value = item['Observaciones'] || '';
+    if (document.getElementById('o-nro-factura-prov')) {
+        document.getElementById('o-nro-factura-prov').value = item['Nº factura proveedor'] || item['nro_factura_proveedor'] || '';
+    }
+    const chkPend = document.getElementById('o-importe-pendiente');
+    if (chkPend) {
+        chkPend.checked = focusCompletarMonto ? false : isSinMonto;
+    }
 
     await toggleMedioPagoOrdenCompra();
     const chqId = item['ID cheque'] || item['id_cheque'] || '';
@@ -805,8 +981,12 @@ async function editOrdenCompra(oid) {
         document.getElementById('o-cheque-id').value = chqId;
     }
 
+    toggleOrdenCompraSinMonto();
     calcOrdenCompraTotal();
     openModal('modal-orden-compra');
+    if (focusCompletarMonto) {
+        setTimeout(() => document.getElementById('o-neto')?.focus(), 80);
+    }
 }
 
 async function deleteOrdenCompra(oid) {

@@ -2027,30 +2027,32 @@ function downloadResumenProveedorPDF(e) {
     window.open(`/api/maestros/proveedor/resumen_pdf?proveedor=${prov}&mes=${mes}&anio=${anio}`, '_blank');
 }
 
-function verDesgloseLiquidacion(eid) {
-    let item = currentTabLiquidacionesData.find(l => l.id_empleado === eid);
-    if (!item) item = currentHistorialLiquidacionesData.find(l => l.id_empleado === eid);
-    if (!item) item = currentLiquidacionesData.find(l => l.id_empleado === eid);
+function verDesgloseLiquidacion(idOrEid) {
+    let item = (currentHistorialLiquidacionesData || []).find(l => l.id_liquidacion === idOrEid);
+    if (!item) item = (currentTabLiquidacionesData || []).find(l => l.id_empleado === idOrEid);
+    if (!item) item = (currentHistorialLiquidacionesData || []).find(l => l.id_empleado === idOrEid);
+    if (!item) item = (currentLiquidacionesData || []).find(l => l.id_empleado === idOrEid);
     if (!item) return;
 
-    document.getElementById('modal-dl-title').innerHTML = `<i class="fa-solid fa-calculator text-emerald-600"></i> Desglose de Liquidación (${item.periodo_label}): ${item.nombre} (${item.id_empleado})`;
+    const tipoSuffix = item.tipo_label ? ` — ${item.tipo_label}` : '';
+    document.getElementById('modal-dl-title').innerHTML = `<i class="fa-solid fa-calculator text-emerald-600"></i> Desglose de Sueldo (${item.periodo_label}${tipoSuffix}): ${item.nombre} (${item.id_empleado})`;
     document.getElementById('dl-sueldo-fijo').innerText = formatARS(item.sueldo_fijo_base);
     document.getElementById('dl-total-comisiones').innerText = formatARS(item.total_comisiones);
     document.getElementById('dl-sueldo-final').innerText = formatARS(item.sueldo_final);
 
     const tbody = document.getElementById('dl-tbody-viajes');
-    const viajesList = item.desglose_viajes || item.viajes || [];
+    const viajesList = item.desglose_viajes_todos || item.desglose_viajes || item.viajes || [];
     if (!viajesList.length) {
         tbody.innerHTML = `
             <tr>
                 <td colspan="7" class="p-6 text-center text-slate-500 bg-slate-50 rounded-xl border border-slate-200 text-xs">
                     <p class="font-semibold text-slate-700">El empleado no posee operaciones asignadas en <strong>${item.periodo_label}</strong>.</p>
-                    <p class="text-slate-400 mt-1">Si el viaje se realizó después del día 15 (o en otro período), puedes cambiar la quincena:</p>
+                    <p class="text-slate-400 mt-1">Si el viaje se realizó después del día 15 (o en otro período), podés cambiar el período:</p>
                     <div class="flex justify-center gap-2 pt-3">
-                        <button type="button" onclick="switchQuincenaTab('q2', '${eid}')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs transition-all shadow-sm cursor-pointer">
+                        <button type="button" onclick="switchQuincenaTab('q2', '${item.id_empleado}')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1.5 rounded-lg text-xs transition-all shadow-sm cursor-pointer">
                             <i class="fa-solid fa-calendar-days mr-1"></i> Ver 2ª Quincena (Días 16-31)
                         </button>
-                        <button type="button" onclick="switchQuincenaTab('todas', '${eid}')" class="bg-amber hover:bg-amber-dark text-white font-bold px-3 py-1.5 rounded-lg text-xs transition-all shadow-sm cursor-pointer">
+                        <button type="button" onclick="switchQuincenaTab('todas', '${item.id_empleado}')" class="bg-amber hover:bg-amber-dark text-white font-bold px-3 py-1.5 rounded-lg text-xs transition-all shadow-sm cursor-pointer">
                             <i class="fa-solid fa-calendar-check mr-1"></i> Ver Mes Completo
                         </button>
                     </div>
@@ -2059,16 +2061,19 @@ function verDesgloseLiquidacion(eid) {
         `;
     } else {
         tbody.innerHTML = viajesList.map(v => {
-            const aplicaCom = v.aplica_comision !== undefined ? v.aplica_comision : true;
+            const yaLiqBadge = v.ya_liquidado
+                ? `<span class="ml-1 bg-slate-200 text-slate-700 font-bold px-1.5 py-0.5 rounded text-[9px]" title="Ya liquidado en ${v.id_liquidacion_previa || 'período anterior'}">Ya liquidado</span>`
+                : '';
+            const rowClass = v.ya_liquidado ? 'bg-slate-50/70 text-slate-400 border-b border-slate-100 text-xs' : 'hover:bg-slate-50 border-b border-slate-100 text-xs';
             return `
-                <tr class="hover:bg-slate-50 border-b border-slate-100 text-xs">
-                    <td class="px-3 py-2 font-bold text-navy">${v.id || getRowProp(v, ['ID viaje', 'ID']) || '-'}</td>
-                    <td class="px-3 py-2 text-slate-700 font-medium">${v.nro_factura || getRowProp(v, ['N° remito', 'remito']) || '-'}</td>
-                    <td class="px-3 py-2 text-slate-600 whitespace-nowrap">${formatDateAR(v.fecha || getRowProp(v, ['Fecha salida', 'Fecha']))}</td>
-                    <td class="px-3 py-2 text-slate-800 font-medium">${v.cliente || getRowProp(v, ['Cliente']) || '-'}</td>
-                    <td class="px-3 py-2 text-right font-medium text-slate-700">${formatARS(v.monto_neto !== undefined ? v.monto_neto : parseFloat(getRowProp(v, ['Valor viaje neto', 'Monto']) || 0))}</td>
-                    <td class="px-3 py-2 text-right font-bold text-emerald-700">${v.comision_pct || item.comision_pct || 0}%</td>
-                    <td class="px-3 py-2 text-right font-bold text-emerald-600">${formatARS(v.comision_ganada !== undefined ? v.comision_ganada : (v.comision_monto || 0))}</td>
+                <tr class="${rowClass}">
+                    <td class="px-3 py-2 font-bold ${v.ya_liquidado ? 'text-slate-500' : 'text-navy'}">${v.id || getRowProp(v, ['ID viaje', 'ID']) || '-'}${yaLiqBadge}</td>
+                    <td class="px-3 py-2 font-medium">${v.nro_factura || getRowProp(v, ['N° remito', 'remito']) || '-'}</td>
+                    <td class="px-3 py-2 whitespace-nowrap">${formatDateAR(v.fecha || getRowProp(v, ['Fecha salida', 'Fecha']))}</td>
+                    <td class="px-3 py-2 font-medium">${v.cliente || getRowProp(v, ['Cliente']) || '-'}</td>
+                    <td class="px-3 py-2 text-right font-medium">${formatARS(v.monto_neto !== undefined ? v.monto_neto : parseFloat(getRowProp(v, ['Valor viaje neto', 'Monto']) || 0))}</td>
+                    <td class="px-3 py-2 text-right font-bold ${v.ya_liquidado ? 'text-slate-400' : 'text-emerald-700'}">${v.comision_pct || item.comision_pct || 0}%</td>
+                    <td class="px-3 py-2 text-right font-bold ${v.ya_liquidado ? 'text-slate-400 line-through' : 'text-emerald-600'}">${formatARS(v.comision_ganada !== undefined ? v.comision_ganada : (v.comision_monto || 0))}</td>
                 </tr>
             `;
         }).join('');

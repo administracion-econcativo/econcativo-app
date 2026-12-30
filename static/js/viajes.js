@@ -100,9 +100,15 @@ function renderViajesTable(rows) {
         let rowBgClass = 'hover:bg-slate-50 border-slate-100';
         let pendingBadge = '';
 
+        const isFacturado = estFact === 'facturado' || (estFact.includes('facturado') && !estFact.includes('no facturado'));
+        const factBadgeLabel = isFacturado ? 'Facturado' : 'En Facturación';
+        const factBadgeTitle = isFacturado
+            ? (idIngreso ? `Facturado (${idIngreso})` : 'Ya facturado')
+            : 'Enviado a Facturación';
+
         if (isFinalizado) {
             rowBgClass = 'bg-emerald-50/50 text-emerald-950 border-emerald-200';
-            pendingBadge = `<span class="bg-emerald-600 text-white text-[9px] px-2 py-0.5 rounded font-bold ml-1.5 shadow-sm uppercase"><i class="fa-solid fa-circle-check mr-1"></i>En Facturación</span>`;
+            pendingBadge = `<span class="bg-emerald-600 text-white text-[9px] px-2 py-0.5 rounded font-bold ml-1.5 shadow-sm uppercase" title="${factBadgeTitle}"><i class="fa-solid fa-circle-check mr-1"></i>${factBadgeLabel}</span>`;
         } else if (isPendingData) {
             rowBgClass = 'bg-amber-100/90 text-amber-900 border-amber-300 font-semibold';
             pendingBadge = `<span class="bg-amber-500 text-white text-[9px] px-2 py-0.5 rounded font-bold ml-1.5 shadow-sm uppercase"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Completar datos</span>`;
@@ -147,8 +153,8 @@ function renderViajesTable(rows) {
                             <a href="/api/viajes/${vid}/pdf" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-2 py-1 rounded text-[10px] border border-red-200 transition-all whitespace-nowrap" title="Descargar Orden de Trabajo / Hoja de Ruta PDF">
                                 <i class="fa-solid fa-file-pdf"></i> Hoja Ruta 📄
                             </a>
-                            <span class="inline-flex items-center gap-1 bg-emerald-100 text-emerald-800 font-bold px-2 py-1 rounded text-[10px] border border-emerald-200 whitespace-nowrap" title="Enviado a Facturación">
-                                <i class="fa-solid fa-receipt"></i> En Facturación
+                            <span class="inline-flex items-center gap-1 bg-emerald-100 text-emerald-800 font-bold px-2 py-1 rounded text-[10px] border border-emerald-200 whitespace-nowrap" title="${factBadgeTitle}">
+                                <i class="fa-solid fa-receipt"></i> ${factBadgeLabel}
                             </span>
                         ` : (isPendingData ? `
                             <button onclick="completarViajeData('${vid}')" class="inline-flex items-center gap-1 bg-amber hover:bg-amber-dark text-white font-bold px-2 py-1 rounded text-[10px] shadow transition-all cursor-pointer whitespace-nowrap" title="Completar Chofer, Unidad, Remito según tarea">

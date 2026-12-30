@@ -195,7 +195,7 @@ CREATE TABLE IF NOT EXISTS ingresos (
     nro_factura_arca VARCHAR(100),
     cliente VARCHAR(255) NOT NULL,
     cuit_cuil VARCHAR(50),
-    actividad VARCHAR(100),
+    actividad TEXT,
     chofer VARCHAR(255),
     unidad VARCHAR(255),
     km NUMERIC(24, 2),
@@ -216,6 +216,8 @@ CREATE TABLE IF NOT EXISTS ingresos (
     estado_remuneracion VARCHAR(50),
     enlace_factura TEXT,
     observaciones TEXT,
+    items_json JSONB DEFAULT '[]'::jsonb,
+    monto_compensado NUMERIC(24, 2) DEFAULT 0,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -227,6 +229,7 @@ CREATE TABLE IF NOT EXISTS egresos (
     fecha_vencimiento DATE,
     categoria VARCHAR(100),
     subcategoria VARCHAR(100),
+    id_proveedor TEXT,
     proveedor VARCHAR(255),
     cuit VARCHAR(50),
     tipo_comprobante VARCHAR(100),
@@ -241,11 +244,13 @@ CREATE TABLE IF NOT EXISTS egresos (
     estado_pago VARCHAR(50) DEFAULT 'Pendiente',
     importe_pagado NUMERIC(24, 2) DEFAULT 0,
     fecha_pago DATE,
-    medio_pago VARCHAR(100),
+    medio_pago TEXT,
     saldo NUMERIC(24, 2) DEFAULT 0,
     enlace_comprobante TEXT,
     id_liquidacion VARCHAR(50),
     observaciones TEXT,
+    pagos_json JSONB DEFAULT '[]'::jsonb,
+    ordenes_imputadas_json JSONB DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -276,6 +281,7 @@ CREATE TABLE IF NOT EXISTS cheques (
 CREATE TABLE IF NOT EXISTS ordenes_compra (
     id_orden VARCHAR(50) PRIMARY KEY,
     fecha DATE NOT NULL,
+    id_proveedor TEXT,
     proveedor VARCHAR(255) NOT NULL,
     cuit_proveedor VARCHAR(50),
     tipo_insumo VARCHAR(100),
@@ -292,6 +298,10 @@ CREATE TABLE IF NOT EXISTS ordenes_compra (
     cantidad_litros NUMERIC(24, 2),
     id_cheque VARCHAR(50),
     nro_cheque VARCHAR(100),
+    importe_pagado NUMERIC(24, 2) DEFAULT 0,
+    saldo NUMERIC(24, 2) DEFAULT 0,
+    importe_pendiente BOOLEAN DEFAULT FALSE,
+    nro_factura_proveedor TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -316,6 +326,10 @@ CREATE TABLE IF NOT EXISTS liquidaciones (
     sueldo_final NUMERIC(24, 2) DEFAULT 0,
     estado VARCHAR(50) DEFAULT 'PENDIENTE',
     desglose_json JSONB,
+    tipo_liquidacion TEXT DEFAULT 'ambos',
+    periodo_clave TEXT,
+    fecha_desde DATE,
+    fecha_hasta DATE,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -426,6 +440,37 @@ CREATE TABLE IF NOT EXISTS operaciones_idempotencia (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 22. TABLA: EGRESO_ORDENES_COMPRA (Imputación N:M de egresos a órdenes de compra)
+CREATE TABLE IF NOT EXISTS egreso_ordenes_compra (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id_egreso TEXT NOT NULL,
+    id_orden TEXT NOT NULL,
+    monto_aplicado NUMERIC(24, 2) NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 23. TABLA: COMPENSACIONES_CC (Compensaciones Cliente <-> Proveedor sin movimiento en Tesorería)
+CREATE TABLE IF NOT EXISTS compensaciones_cc (
+    id_compensacion TEXT PRIMARY KEY,
+    fecha DATE NOT NULL,
+    cliente TEXT NOT NULL,
+    cuit_cliente TEXT,
+    id_proveedor TEXT,
+    proveedor TEXT NOT NULL,
+    cuit_proveedor TEXT,
+    id_ingreso TEXT NOT NULL,
+    tipo_deuda_proveedor TEXT NOT NULL,
+    id_deuda_proveedor TEXT NOT NULL,
+    monto NUMERIC(24, 2) NOT NULL,
+    pendiente_cliente_antes NUMERIC(24, 2) DEFAULT 0,
+    pendiente_cliente_despues NUMERIC(24, 2) DEFAULT 0,
+    pendiente_proveedor_antes NUMERIC(24, 2) DEFAULT 0,
+    pendiente_proveedor_despues NUMERIC(24, 2) DEFAULT 0,
+    id_movimiento_cc TEXT,
+    observaciones TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- =============================================================================
 -- ÍNDICES PARA ALTO RENDIMIENTO
 -- =============================================================================
@@ -442,3 +487,15 @@ CREATE INDEX IF NOT EXISTS idx_cheques_fecha_cobro ON cheques(fecha_cobro);
 CREATE INDEX IF NOT EXISTS idx_cc_cliente ON cuentas_corrientes(cliente);
 CREATE INDEX IF NOT EXISTS idx_ordenes_proveedor ON ordenes_compra(proveedor);
 CREATE INDEX IF NOT EXISTS idx_idempotencia_created ON operaciones_idempotencia(created_at);
+CREATE INDEX IF NOT EXISTS idx_egreso_oc_egreso ON egreso_ordenes_compra(id_egreso);
+CREATE INDEX IF NOT EXISTS idx_egreso_oc_orden ON egreso_ordenes_compra(id_orden);
+CREATE INDEX IF NOT EXISTS idx_comp_cc_cliente ON compensaciones_cc(cliente);
+CREATE INDEX IF NOT EXISTS idx_comp_cc_proveedor ON compensaciones_cc(proveedor);
+CREATE INDEX IF NOT EXISTS idx_comp_cc_ingreso ON compensaciones_cc(id_ingreso);
+CREATE INDEX IF NOT EXISTS idx_comp_cc_deuda_prov ON compensaciones_cc(id_deuda_proveedor);
+CREATE INDEX IF NOT EXISTS idx_comp_cc_fecha ON compensaciones_cc(fecha);
+CREATE INDEX IF NOT EXISTS idx_liquidaciones_emp_periodo ON liquidaciones(id_empleado, periodo_clave);
+CREATE INDEX IF NOT EXISTS idx_liquidaciones_emp_fechas ON liquidaciones(id_empleado, fecha_desde, fecha_hasta);
+CREATE INDEX IF NOT EXISTS idx_viajes_id_ingreso ON viajes(id_ingreso_factura);
+CREATE INDEX IF NOT EXISTS idx_cheques_id_egreso ON cheques(id_egreso);
+CREATE INDEX IF NOT EXISTS idx_cheques_id_ingreso ON cheques(id_ingreso_origen);

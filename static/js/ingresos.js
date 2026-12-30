@@ -375,50 +375,166 @@ function openNuevoIngresoModal() {
     if (document.getElementById('i-tipo')) document.getElementById('i-tipo').value = 'Factura A';
     if (document.getElementById('i-ivapct')) document.getElementById('i-ivapct').value = '21';
     if (document.getElementById('i-neto')) document.getElementById('i-neto').value = '';
+    if (document.getElementById('i-obs')) document.getElementById('i-obs').value = '';
+    ingresoEditItems = [{ tipo: 'General', actividad: '', descripcion: '', neto: '' }];
+    renderIngresoEditItems();
     onTipoComprobanteIngresoChanged();
     calcIngresoTotal();
     openModal('modal-ingreso');
 }
 
-function completarFacturacionData(iid) {
-    const target = currentFacturacion.find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim());
+let ingresoEditItems = [];
+
+function renderIngresoEditItems() {
+    const container = document.getElementById('i-items-container');
+    if (!container) return;
+    container.innerHTML = ingresoEditItems.map((it, idx) => `
+        <div class="grid grid-cols-12 gap-2 items-center bg-white p-2 rounded-lg border border-slate-200">
+            <div class="col-span-7">
+                <input type="text" value="${(it.descripcion || it.actividad || '').replace(/"/g, '&quot;')}"
+                    oninput="updateIngresoEditItem(${idx}, 'descripcion', this.value)"
+                    placeholder="Descripción / Actividad del renglón #${idx + 1}"
+                    required
+                    class="w-full p-1.5 bg-slate-50 border border-slate-200 rounded text-xs font-medium outline-none focus:ring-2 focus:ring-navy">
+            </div>
+            <div class="col-span-4">
+                <input type="number" step="0.01" min="0.01" value="${it.neto !== '' && it.neto !== undefined ? it.neto : ''}"
+                    oninput="updateIngresoEditItem(${idx}, 'neto', this.value)"
+                    placeholder="Importe neto"
+                    required
+                    class="w-full p-1.5 bg-slate-50 border border-slate-200 rounded text-xs font-bold text-navy text-right outline-none focus:ring-2 focus:ring-navy">
+            </div>
+            <div class="col-span-1 text-right">
+                ${ingresoEditItems.length > 1 ? `<button type="button" onclick="removeIngresoEditItem(${idx})" class="text-rose-500 hover:text-rose-700 cursor-pointer"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+            </div>
+        </div>
+    `).join('');
+
+    const netoEl = document.getElementById('i-neto');
+    if (netoEl) {
+        const sumNeto = Math.round(ingresoEditItems.reduce((acc, it) => acc + (parseFloat(it.neto) || 0), 0) * 100) / 100;
+        netoEl.value = sumNeto > 0 ? sumNeto.toFixed(2) : '';
+        netoEl.readOnly = ingresoEditItems.length > 1;
+        netoEl.classList.toggle('bg-slate-100', ingresoEditItems.length > 1);
+    }
+    calcIngresoTotal();
+}
+
+function addIngresoEditItemRow() {
+    ingresoEditItems.push({ tipo: 'General', actividad: '', descripcion: '', neto: '' });
+    renderIngresoEditItems();
+}
+
+function removeIngresoEditItem(idx) {
+    if (ingresoEditItems.length <= 1) return;
+    ingresoEditItems.splice(idx, 1);
+    renderIngresoEditItems();
+}
+
+function updateIngresoEditItem(idx, field, val) {
+    if (!ingresoEditItems[idx]) return;
+    ingresoEditItems[idx][field] = val;
+    if (field === 'descripcion') ingresoEditItems[idx].actividad = val;
+    if (field === 'neto') {
+        const sumNeto = Math.round(ingresoEditItems.reduce((acc, it) => acc + (parseFloat(it.neto) || 0), 0) * 100) / 100;
+        const netoEl = document.getElementById('i-neto');
+        if (netoEl) netoEl.value = sumNeto > 0 ? sumNeto.toFixed(2) : '';
+        calcIngresoTotal();
+    }
+}
+
+function onIngresoEditNetoManual() {
+    const val = document.getElementById('i-neto')?.value || '';
+    if (ingresoEditItems.length === 1) {
+        ingresoEditItems[0].neto = val;
+        const inp = document.querySelector('#i-items-container input[type="number"]');
+        if (inp) inp.value = val;
+    }
+    calcIngresoTotal();
+}
+
+function editarFactura(iid) {
+    const target = (currentFacturacion || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim())
+        || (currentIngresos || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim());
     if (!target) return;
 
-    document.getElementById('modal-i-title').innerHTML = `<i class="fa-solid fa-file-invoice-dollar text-amber"></i> Datos de Facturación / Modalidad (${iid})`;
+    const st = str(getRowProp(target, ['Estado cobro'])).trim().toUpperCase();
+    const impCob = parseFloat(getRowProp(target, ['Importe cobrado', 'importe_cobrado']) || 0);
+    const effCob = parseFloat(target['Cobrado efectivo'] || 0);
+    const mComp = parseFloat(getRowProp(target, ['Monto compensado', 'monto_compensado']) || 0);
+    const idAc = str(getRowProp(target, ['ID acuerdo', 'id_acuerdo'])).trim().toUpperCase();
+    if (target.tiene_cobros === true || impCob > 0.01 || effCob > 0.01 || mComp > 0.01 || st.includes('COBRADO') || st.includes('PARCIAL') || idAc.startsWith('REC-')) {
+        showToast("No se puede editar esta factura porque ya registra cobros o imputaciones.", "warning");
+        return;
+    }
+    completarFacturacionData(iid, true);
+}
+
+function completarFacturacionData(iid, isFullEdit = false) {
+    const target = (currentFacturacion || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim())
+        || (currentIngresos || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim());
+    if (!target) return;
+
+    document.getElementById('modal-i-title').innerHTML = isFullEdit
+        ? `<i class="fa-solid fa-pen-to-square text-indigo-600"></i> Editar Factura (${iid})`
+        : `<i class="fa-solid fa-file-invoice-dollar text-amber"></i> Datos de Facturación / Modalidad (${iid})`;
     document.getElementById('i-id-edit').value = iid;
-    
+
     const clienteVal = getRowProp(target, ['Cliente']) || 'Cliente';
     const clienteSel = document.getElementById('i-cliente');
     if (clienteSel) {
+        if (window.masterLists && window.masterLists.clientes && typeof populateSelect === 'function') {
+            populateSelect('i-cliente', window.masterLists.clientes, 'Seleccionar Cliente...');
+        }
         if (!Array.from(clienteSel.options).some(o => o.value === clienteVal)) {
             clienteSel.appendChild(new Option(clienteVal, clienteVal));
         }
         clienteSel.value = clienteVal;
-        clienteSel.disabled = true;
-        clienteSel.classList.remove('bg-slate-50');
-        clienteSel.classList.add('bg-slate-100', 'cursor-not-allowed');
+        clienteSel.disabled = !isFullEdit;
+        clienteSel.classList.toggle('bg-slate-100', !isFullEdit);
+        clienteSel.classList.toggle('cursor-not-allowed', !isFullEdit);
+        clienteSel.classList.toggle('bg-slate-50', isFullEdit);
     }
     const tag = document.getElementById('label-i-cliente-tag');
-    if (tag) tag.classList.remove('hidden');
+    if (tag) tag.classList.toggle('hidden', isFullEdit);
     const btnNewCli = document.getElementById('btn-nuevo-cliente-ingreso');
-    if (btnNewCli) btnNewCli.classList.add('hidden');
+    if (btnNewCli) btnNewCli.classList.toggle('hidden', !isFullEdit);
 
     const nroVal = getRowProp(target, ['N° factura ARCA', 'Factura']);
     document.getElementById('i-nro').value = (nroVal && !nroVal.includes('PENDIENTE')) ? nroVal : '';
-    
+
     const fechaVal = getRowProp(target, ['Fecha emisión', 'Fecha']);
     document.getElementById('i-fecha').value = fechaVal || new Date().toISOString().split('T')[0];
     document.getElementById('i-tipo').value = getRowProp(target, ['Tipo comprobante']) || 'Factura A';
 
-    document.getElementById('i-neto').value = getRowProp(target, ['Neto']) || 0;
-    
+    const obsEl = document.getElementById('i-obs');
+    if (obsEl) obsEl.value = getRowProp(target, ['Observaciones']) || '';
+
+    const netoVal = parseFloat(getRowProp(target, ['Neto']) || 0);
+    const actVal = getRowProp(target, ['Actividad']) || 'Facturación Directa';
+    let parsedItems = target.items_json || target['Items JSON'] || [];
+    if (typeof parsedItems === 'string') {
+        try { parsedItems = JSON.parse(parsedItems); } catch (_) { parsedItems = []; }
+    }
+    if (Array.isArray(parsedItems) && parsedItems.length > 0) {
+        ingresoEditItems = parsedItems.map(it => ({
+            ...it,
+            descripcion: it.descripcion || it.detalle_trabajo || it.actividad || '',
+            actividad: it.actividad || it.descripcion || '',
+            neto: it.neto !== undefined ? it.neto : ''
+        }));
+    } else {
+        ingresoEditItems = [{ tipo: 'General', actividad: actVal, descripcion: actVal, neto: netoVal > 0 ? netoVal.toFixed(2) : '' }];
+    }
+
     const isZeroIva = (v) => v !== undefined && v !== null && String(v).trim() !== '' && Number(v) === 0;
     const rawIvaIngreso = (isZeroIva(target['IVA %']) || isZeroIva(target['iva_pct']))
         ? 0
         : getRowProp(target, ['IVA %', 'IVA', 'iva_pct']);
     const parsedIvaIngreso = parseFloat(rawIvaIngreso);
     document.getElementById('i-ivapct').value = !isNaN(parsedIvaIngreso) ? String(parsedIvaIngreso) : '21';
-    
+
+    renderIngresoEditItems();
     onTipoComprobanteIngresoChanged();
     calcIngresoTotal();
     openModal('modal-ingreso');
@@ -834,9 +950,34 @@ async function submitIngreso(e) {
         return;
     }
     const tipoVal = document.getElementById('i-tipo').value;
-    let nroVal = document.getElementById('i-nro').value;
+    let nroVal = (document.getElementById('i-nro').value || '').trim();
     if (tipoVal.includes('No Fiscal') || tipoVal.includes('Sin Factura')) {
         nroVal = 'COMPROBANTE-INTERNO';
+    } else if (!nroVal) {
+        showToast("El N° de factura ARCA es obligatorio.", "error");
+        return;
+    }
+
+    const rawIvaPct = document.getElementById('i-ivapct').value;
+    const isExplicitZeroIva = rawIvaPct !== undefined && rawIvaPct !== null && String(rawIvaPct).trim() !== '' && Number(rawIvaPct) === 0;
+
+    let itemsPayload = [];
+    if (Array.isArray(ingresoEditItems) && ingresoEditItems.length > 0) {
+        for (let idx = 0; idx < ingresoEditItems.length; idx++) {
+            const it = ingresoEditItems[idx];
+            const desc = (it.descripcion || it.actividad || '').trim();
+            const nVal = Math.round((parseFloat(it.neto) || 0) * 100) / 100;
+            if (!desc) { showToast(`Completá la descripción del renglón #${idx + 1}.`, "error"); return; }
+            if (nVal <= 0) { showToast(`El importe del renglón #${idx + 1} debe ser mayor a $0.`, "error"); return; }
+            itemsPayload.push({ ...it, descripcion: desc, actividad: desc, neto: nVal });
+        }
+    }
+    const netoTotal = itemsPayload.length
+        ? Math.round(itemsPayload.reduce((a, b) => a + b.neto, 0) * 100) / 100
+        : (parseFloat(document.getElementById('i-neto').value) || 0);
+    if (netoTotal <= 0) {
+        showToast("El importe neto debe ser mayor a $0.", "error");
+        return;
     }
 
     const payload = {
@@ -844,8 +985,11 @@ async function submitIngreso(e) {
         tipo_comprobante: tipoVal,
         nro_factura: nroVal,
         fecha_emision: document.getElementById('i-fecha').value,
-        neto: document.getElementById('i-neto').value,
-        iva_pct: document.getElementById('i-ivapct').value
+        neto: netoTotal,
+        iva_pct: rawIvaPct,
+        sin_iva_explicito: isExplicitZeroIva,
+        observaciones: (document.getElementById('i-obs')?.value || '').trim(),
+        items: itemsPayload
     };
 
     if (i_id) payload.id = i_id;
@@ -865,13 +1009,16 @@ async function submitIngreso(e) {
             closeModal('modal-ingreso');
             await loadFacturacionData();
             if (typeof loadIngresosData === 'function') await loadIngresosData();
+            if (typeof loadCuentasCorrientesData === 'function') await loadCuentasCorrientesData();
             await loadDashboardData();
-            const msgToast = i_id 
-                ? (nroVal === 'COMPROBANTE-INTERNO' ? `Guardado como Comprobante Interno (No Fiscal). Listo para registrar el cobro.` : `Factura ARCA guardada. Estado actualizado a 'Factura Emitida'.`)
-                : `Factura guardada con éxito (${json.id || 'ARCA'}).`;
-            showToast(msgToast);
+            showToast(json.message || (i_id ? `Factura ${i_id} actualizada correctamente.` : `Factura guardada con éxito.`));
         } else {
             if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            if (res.status === 409 || json.error_code === 'INVOICE_HAS_PAYMENTS') {
+                closeModal('modal-ingreso');
+                await loadFacturacionData();
+                if (typeof loadIngresosData === 'function') await loadIngresosData();
+            }
             showToast("Error: " + (json.message || 'Error desconocido'), "error");
         }
     } catch (err) {
@@ -1180,11 +1327,15 @@ async function submitConfigSMTP(e) {
 
 
 function calcIngresoTotal() {
-    const neto = parseFloat(document.getElementById('i-neto').value) || 0;
+    const neto = parseFloat(document.getElementById('i-neto')?.value) || 0;
     const pctVal = document.getElementById('i-ivapct') ? document.getElementById('i-ivapct').value : '21';
     const pctParsed = parseFloat(pctVal);
     const pct = !isNaN(pctParsed) ? pctParsed : 21;
-    const total = neto + (neto * (pct / 100));
-    document.getElementById('i-total-calc').innerText = formatARS(total);
+    const iva = Math.round(neto * (pct / 100) * 100) / 100;
+    const total = Math.round((neto + iva) * 100) / 100;
+    const ivaEl = document.getElementById('i-iva-calc');
+    if (ivaEl) ivaEl.innerText = formatARS(iva);
+    const totEl = document.getElementById('i-total-calc');
+    if (totEl) totEl.innerText = formatARS(total);
 }
 

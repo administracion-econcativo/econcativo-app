@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, date
 from decimal import Decimal
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, event
 from sqlalchemy.exc import OperationalError, InterfaceError, DisconnectionError, TimeoutError as SATimeoutError, DBAPIError
 from sqlalchemy.pool import QueuePool
 
@@ -243,7 +243,7 @@ TABLE_MAPPINGS = {
         'table': 'ingresos',
         'pk': 'id_ingreso',
         'prefix': 'ING',
-        'headers': ['ID ingreso', 'Fecha emisión', 'Tipo comprobante', 'Punto venta', 'Nº factura ARCA', 'Cliente', 'CUIT/CUIL', 'Actividad', 'Chofer', 'Unidad', 'Km', 'Toneladas', 'Neto', 'IVA %', 'IVA', 'Total', 'Estado cobro', 'Importe cobrado', 'Fecha cobro', 'Medio cobro', 'Saldo', 'ID acuerdo', 'Modalidad aplicada', 'Tarifa aplicada', 'Remuneración', 'Estado remuneración', 'Enlace factura', 'Observaciones'],
+        'headers': ['ID ingreso', 'Fecha emisión', 'Tipo comprobante', 'Punto venta', 'Nº factura ARCA', 'Cliente', 'CUIT/CUIL', 'Actividad', 'Chofer', 'Unidad', 'Km', 'Toneladas', 'Neto', 'IVA %', 'IVA', 'Total', 'Estado cobro', 'Importe cobrado', 'Fecha cobro', 'Medio cobro', 'Saldo', 'ID acuerdo', 'Modalidad aplicada', 'Tarifa aplicada', 'Remuneración', 'Estado remuneración', 'Enlace factura', 'Observaciones', 'Items JSON', 'Monto compensado'],
         'col_map': {
             'id_ingreso': 'ID ingreso',
             'fecha_emision': 'Fecha emisión',
@@ -272,14 +272,16 @@ TABLE_MAPPINGS = {
             'remuneracion': 'Remuneración',
             'estado_remuneracion': 'Estado remuneración',
             'enlace_factura': 'Enlace factura',
-            'observaciones': 'Observaciones'
+            'observaciones': 'Observaciones',
+            'items_json': 'Items JSON',
+            'monto_compensado': 'Monto compensado'
         }
     },
     'facturacion': {
         'table': 'ingresos', # Facturación queries the ingresos table
         'pk': 'id_ingreso',
         'prefix': 'ING',
-        'headers': ['ID ingreso', 'Fecha emisión', 'Tipo comprobante', 'Punto venta', 'Nº factura ARCA', 'Cliente', 'CUIT/CUIL', 'Actividad', 'Chofer', 'Unidad', 'Km', 'Toneladas', 'Neto', 'IVA %', 'IVA', 'Total', 'Estado cobro', 'Importe cobrado', 'Fecha cobro', 'Medio cobro', 'Saldo', 'ID acuerdo', 'Modalidad aplicada', 'Tarifa aplicada', 'Remuneración', 'Estado remuneración', 'Enlace factura', 'Observaciones'],
+        'headers': ['ID ingreso', 'Fecha emisión', 'Tipo comprobante', 'Punto venta', 'Nº factura ARCA', 'Cliente', 'CUIT/CUIL', 'Actividad', 'Chofer', 'Unidad', 'Km', 'Toneladas', 'Neto', 'IVA %', 'IVA', 'Total', 'Estado cobro', 'Importe cobrado', 'Fecha cobro', 'Medio cobro', 'Saldo', 'ID acuerdo', 'Modalidad aplicada', 'Tarifa aplicada', 'Remuneración', 'Estado remuneración', 'Enlace factura', 'Observaciones', 'Items JSON', 'Monto compensado'],
         'col_map': {
             'id_ingreso': 'ID ingreso',
             'fecha_emision': 'Fecha emisión',
@@ -308,20 +310,23 @@ TABLE_MAPPINGS = {
             'remuneracion': 'Remuneración',
             'estado_remuneracion': 'Estado remuneración',
             'enlace_factura': 'Enlace factura',
-            'observaciones': 'Observaciones'
+            'observaciones': 'Observaciones',
+            'items_json': 'Items JSON',
+            'monto_compensado': 'Monto compensado'
         }
     },
     'egresos': {
         'table': 'egresos',
         'pk': 'id_egreso',
         'prefix': 'EGR',
-        'headers': ['ID egreso', 'Fecha comprobante', 'Fecha vencimiento', 'Categoría', 'Subcategoría', 'Proveedor', 'CUIT', 'Tipo comprobante', 'Nº comprobante', 'Unidad', 'Empleado', 'Descripción', 'Cantidad/Litros', 'Neto', 'IVA', 'Total', 'Estado pago', 'Importe pagado', 'Fecha pago', 'Medio pago', 'Saldo', 'Enlace comprobante', 'ID liquidación', 'Observaciones'],
+        'headers': ['ID egreso', 'Fecha comprobante', 'Fecha vencimiento', 'Categoría', 'Subcategoría', 'ID proveedor', 'Proveedor', 'CUIT', 'Tipo comprobante', 'Nº comprobante', 'Unidad', 'Empleado', 'Descripción', 'Cantidad/Litros', 'Neto', 'IVA', 'Total', 'Estado pago', 'Importe pagado', 'Fecha pago', 'Medio pago', 'Saldo', 'Enlace comprobante', 'ID liquidación', 'Observaciones', 'Pagos JSON', 'Órdenes imputadas JSON'],
         'col_map': {
             'id_egreso': 'ID egreso',
             'fecha_comprobante': 'Fecha comprobante',
             'fecha_vencimiento': 'Fecha vencimiento',
             'categoria': 'Categoría',
             'subcategoria': 'Subcategoría',
+            'id_proveedor': 'ID proveedor',
             'proveedor': 'Proveedor',
             'cuit': 'CUIT',
             'tipo_comprobante': 'Tipo comprobante',
@@ -340,7 +345,9 @@ TABLE_MAPPINGS = {
             'saldo': 'Saldo',
             'enlace_comprobante': 'Enlace comprobante',
             'id_liquidacion': 'ID liquidación',
-            'observaciones': 'Observaciones'
+            'observaciones': 'Observaciones',
+            'pagos_json': 'Pagos JSON',
+            'ordenes_imputadas_json': 'Órdenes imputadas JSON'
         }
     },
     'cheques': {
@@ -371,10 +378,11 @@ TABLE_MAPPINGS = {
         'table': 'ordenes_compra',
         'pk': 'id_orden',
         'prefix': 'ORD',
-        'headers': ['ID orden', 'Fecha', 'Proveedor', 'CUIT proveedor', 'Tipo insumo', 'Unidad', 'Detalle', 'Neto', 'IVA %', 'Total', 'Forma pago', 'Estado', 'Fecha pago', 'ID egreso', 'Observaciones', 'Cantidad/Litros', 'ID cheque', 'Nº cheque'],
+        'headers': ['ID orden', 'Fecha', 'ID proveedor', 'Proveedor', 'CUIT proveedor', 'Tipo insumo', 'Unidad', 'Detalle', 'Neto', 'IVA %', 'Total', 'Forma pago', 'Estado', 'Fecha pago', 'ID egreso', 'Observaciones', 'Cantidad/Litros', 'ID cheque', 'Nº cheque', 'Importe pagado', 'Saldo', 'Importe pendiente', 'Nº factura proveedor'],
         'col_map': {
             'id_orden': 'ID orden',
             'fecha': 'Fecha',
+            'id_proveedor': 'ID proveedor',
             'proveedor': 'Proveedor',
             'cuit_proveedor': 'CUIT proveedor',
             'tipo_insumo': 'Tipo insumo',
@@ -390,14 +398,18 @@ TABLE_MAPPINGS = {
             'observaciones': 'Observaciones',
             'cantidad_litros': 'Cantidad/Litros',
             'id_cheque': 'ID cheque',
-            'nro_cheque': 'Nº cheque'
+            'nro_cheque': 'Nº cheque',
+            'importe_pagado': 'Importe pagado',
+            'saldo': 'Saldo',
+            'importe_pendiente': 'Importe pendiente',
+            'nro_factura_proveedor': 'Nº factura proveedor'
         }
     },
     'liquidaciones': {
         'table': 'liquidaciones',
         'pk': 'id_liquidacion',
         'prefix': 'LIQ',
-        'headers': ['ID liquidación', 'Fecha confirmación', 'Período quincena', 'ID empleado', 'Empleado', 'Puesto', 'DNI', 'CUIL', 'Entidad bancaria', 'CBU', 'Alias CBU', 'Sueldo fijo base', 'Comisión pct', 'Cant viajes', 'Total comisiones', 'Sueldo final', 'Estado', 'Desglose JSON'],
+        'headers': ['ID liquidación', 'Fecha confirmación', 'Período quincena', 'ID empleado', 'Empleado', 'Puesto', 'DNI', 'CUIL', 'Entidad bancaria', 'CBU', 'Alias CBU', 'Sueldo fijo base', 'Comisión pct', 'Cant viajes', 'Total comisiones', 'Sueldo final', 'Estado', 'Desglose JSON', 'Tipo liquidación', 'Período clave', 'Fecha desde', 'Fecha hasta'],
         'col_map': {
             'id_liquidacion': 'ID liquidación',
             'fecha_confirmacion': 'Fecha confirmación',
@@ -416,7 +428,11 @@ TABLE_MAPPINGS = {
             'total_comisiones': 'Total comisiones',
             'sueldo_final': 'Sueldo final',
             'estado': 'Estado',
-            'desglose_json': 'Desglose JSON'
+            'desglose_json': 'Desglose JSON',
+            'tipo_liquidacion': 'Tipo liquidación',
+            'periodo_clave': 'Período clave',
+            'fecha_desde': 'Fecha desde',
+            'fecha_hasta': 'Fecha hasta'
         }
     },
     'cuentas_corrientes': {
@@ -553,6 +569,14 @@ class SupabaseService:
             max_overflow=20,
             pool_pre_ping=True
         )
+        pg_schema = str(os.environ.get("ECONCATIVO_PG_SCHEMA") or "").strip()
+        if pg_schema:
+            import re
+            if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", pg_schema):
+                raise ValueError(f"ECONCATIVO_PG_SCHEMA inválido: {pg_schema}")
+            @event.listens_for(self.engine, "begin")
+            def _set_local_search_path(conn):
+                conn.execute(text(f'SET LOCAL search_path TO "{pg_schema}"'))
 
     def is_connected(self):
         if not self.engine:

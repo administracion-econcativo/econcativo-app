@@ -151,7 +151,7 @@ function applyEgresosFilter() {
     const filtered = (currentEgresosData || []).filter(r => {
         // 1. General Text Search
         if (qSearch) {
-            const rowText = `${getRowProp(r, ['ID egreso', 'ID'])} ${getRowProp(r, ['Categoría'])} ${getRowProp(r, ['Proveedor'])} ${getRowProp(r, ['Unidad'])} ${getRowProp(r, ['Empleado'])} ${getRowProp(r, ['Descripción'])} ${getRowProp(r, ['Observaciones'])} ${getRowProp(r, ['Forma de Pago', 'Medio de Pago', 'Medio Pago', 'Cuenta Tesorería'])}`.toLowerCase();
+            const rowText = `${getRowProp(r, ['ID egreso', 'ID'])} ${getRowProp(r, ['Categoría'])} ${getRowProp(r, ['Proveedor'])} ${getRowProp(r, ['Nº comprobante', 'N° comprobante', 'nro_comprobante'])} ${getRowProp(r, ['Unidad'])} ${getRowProp(r, ['Empleado'])} ${getRowProp(r, ['Descripción'])} ${getRowProp(r, ['Observaciones'])} ${getRowProp(r, ['Forma de Pago', 'Medio de Pago', 'Medio Pago', 'Cuenta Tesorería'])}`.toLowerCase();
             if (!rowText.includes(qSearch)) return false;
         }
 
@@ -267,13 +267,15 @@ function renderEgresosTable(rows) {
     const sortedRows = sortRecordsMostRecent(rows, ['Fecha comprobante', 'Fecha pago', 'Fecha'], ['ID egreso', 'ID']);
 
     if (!sortedRows.length) {
-        tbody.innerHTML = `<tr><td colspan="9" class="text-center py-6 text-slate-400 font-medium">No se encontraron egresos con los filtros seleccionados.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="text-center py-6 text-slate-400 font-medium">No se encontraron egresos con los filtros seleccionados.</td></tr>`;
         renderPaginationBar('egresos', 'pagination-egresos', { totalItems: 0 });
         return;
     }
 
     paginateAndRender('egresos', 'pagination-egresos', sortedRows, (pageRows) => {
         tbody.innerHTML = pageRows.map(r => {
+        const eid = getRowProp(r, ['ID egreso', 'ID']) || '-';
+        const nroComp = str(getRowProp(r, ['Nº comprobante', 'N° comprobante', 'nro_comprobante']) || '').trim();
         const medioPago = getRowProp(r, ['Medio pago', 'Medio de pago', 'Cuenta tesoreria', 'Cuenta']) || '-';
         let medioIcon = 'fa-building-columns text-slate-500';
         if (medioPago.toLowerCase().includes('efectivo') || medioPago.toLowerCase().includes('caja')) {
@@ -286,32 +288,404 @@ function renderEgresosTable(rows) {
 
         return `
         <tr class="hover:bg-slate-50 border-b border-slate-100 text-xs transition-all">
-            <td class="px-4 py-3 font-bold text-rose-600">${getRowProp(r, ['ID egreso', 'ID']) || '-'}</td>
+            <td class="px-4 py-3 font-bold text-rose-600 whitespace-nowrap">${eid}</td>
             <td class="px-4 py-3 text-slate-600 whitespace-nowrap">${formatDateAR(getRowProp(r, ['Fecha comprobante', 'Fecha pago', 'Fecha']))}</td>
             <td class="px-4 py-3 font-semibold text-slate-800"><i class="fa-solid fa-tag text-amber mr-1"></i>${getRowProp(r, ['Categoría']) || '-'}</td>
             <td class="px-4 py-3 text-slate-700 font-medium">${getRowProp(r, ['Proveedor']) || '-'}</td>
+            <td class="px-4 py-3 font-mono text-[11px] font-semibold text-slate-700 whitespace-nowrap">${nroComp || '<span class="text-slate-300">-</span>'}</td>
             <td class="px-4 py-3 text-slate-500">${getRowProp(r, ['Unidad']) || getRowProp(r, ['Empleado']) || '-'}</td>
             <td class="px-4 py-3 font-medium text-slate-700">
                 <span class="inline-flex items-center gap-1.5 bg-slate-100/90 text-slate-800 px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 shadow-sm">
                     <i class="fa-solid ${medioIcon}"></i> ${medioPago}
                 </span>
             </td>
-            <td class="px-4 py-3 font-medium text-slate-700">${getRowProp(r, ['Cantidad/Litros']) ? getRowProp(r, ['Cantidad/Litros']) + ' L' : '-'}</td>
-            <td class="px-4 py-3 font-bold text-rose-600">${formatARS(getRowProp(r, ['Total', 'Importe pagado']))}</td>
-            <td class="px-4 py-3">
-                <span class="px-2.5 py-1 rounded-full text-[10px] font-bold ${strStatusClass(getRowProp(r, ['Estado pago']))}">
-                    ${getRowProp(r, ['Estado pago']) || 'Pagado'}
-                </span>
+            <td class="px-4 py-3 font-medium text-slate-700 whitespace-nowrap">${getRowProp(r, ['Cantidad/Litros']) ? getRowProp(r, ['Cantidad/Litros']) + ' L' : '-'}</td>
+            <td class="px-4 py-3 font-bold text-rose-600 whitespace-nowrap">${formatARS(getRowProp(r, ['Total', 'Importe pagado']))}</td>
+            <td class="px-4 py-3 whitespace-nowrap">
+                <div class="inline-flex items-center gap-1.5">
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${strStatusClass(getRowProp(r, ['Estado pago']))}">
+                        ${getRowProp(r, ['Estado pago']) || 'Pagado'}
+                    </span>
+                    <button type="button" onclick="verDetalleEgreso('${eid}')" class="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-1 rounded text-[11px] border border-slate-200 cursor-pointer" title="Ver detalle del egreso (factura, medios y órdenes)">
+                        <i class="fa-solid fa-eye"></i>
+                    </button>
+                </div>
             </td>
         </tr>
     `}).join('');
     }, 10);
 }
 
+function verDetalleEgreso(eid) {
+    const r = (currentEgresosData || []).find(x => str(getRowProp(x, ['ID egreso', 'ID'])).trim() === str(eid).trim());
+    if (!r) return;
+    const nroComp = str(getRowProp(r, ['Nº comprobante', 'N° comprobante', 'nro_comprobante']) || '').trim();
+    const prov = getRowProp(r, ['Proveedor']) || '-';
+    const cat = getRowProp(r, ['Categoría']) || '-';
+    const fecha = getRowProp(r, ['Fecha comprobante', 'Fecha pago', 'Fecha']) || '-';
+    const total = parseFloat(getRowProp(r, ['Total', 'Importe pagado']) || 0);
+    const medio = getRowProp(r, ['Medio pago', 'Medio de pago']) || '-';
+    const desc = getRowProp(r, ['Descripción']) || '-';
+    const obs = getRowProp(r, ['Observaciones']) || '';
+
+    let pagos = r.pagos_json || r['Pagos JSON'] || [];
+    if (typeof pagos === 'string') { try { pagos = JSON.parse(pagos); } catch (_) { pagos = []; } }
+    let ocs = r.ordenes_imputadas_json || r['Órdenes imputadas JSON'] || [];
+    if (typeof ocs === 'string') { try { ocs = JSON.parse(ocs); } catch (_) { ocs = []; } }
+
+    const pagosHtml = (Array.isArray(pagos) && pagos.length > 0)
+        ? `<div class="border border-slate-200 rounded-xl overflow-hidden">
+            <div class="bg-slate-100 px-3 py-1.5 font-bold text-slate-700 text-[11px] uppercase">Desglose de Medios de Pago</div>
+            <table class="w-full text-xs">
+                <tbody>${pagos.map(p => `<tr class="border-t border-slate-100"><td class="px-3 py-2 font-semibold">${p.cheque_id ? `Cheque ${p.nro_cheque ? 'N° ' + p.nro_cheque : p.cheque_id}${p.banco ? ' (' + p.banco + ')' : ''}` : (p.cuenta_tesoreria || p.medio || '-')}</td><td class="px-3 py-2 text-right font-bold text-rose-700">${formatARS(p.monto || 0)}</td></tr>`).join('')}</tbody>
+            </table>
+           </div>`
+        : `<div class="bg-slate-50 p-2.5 rounded-lg border border-slate-200"><b>Medio de pago:</b> ${medio}</div>`;
+
+    const ocsHtml = (Array.isArray(ocs) && ocs.length > 0)
+        ? `<div class="border border-indigo-200 rounded-xl overflow-hidden">
+            <div class="bg-indigo-50 px-3 py-1.5 font-bold text-indigo-900 text-[11px] uppercase">Órdenes de Compra Imputadas</div>
+            <table class="w-full text-xs">
+                <thead class="bg-slate-50 text-[10px] text-slate-500"><tr><th class="px-3 py-1.5 text-left">Orden</th><th class="px-3 py-1.5 text-right">Aplicado</th><th class="px-3 py-1.5 text-right">Remanente</th></tr></thead>
+                <tbody>${ocs.map(o => `<tr class="border-t border-slate-100"><td class="px-3 py-2 font-bold text-navy">${o.id_orden}</td><td class="px-3 py-2 text-right font-bold text-emerald-700">${formatARS(o.monto_aplicado || 0)}</td><td class="px-3 py-2 text-right text-slate-600">${formatARS(o.saldo_restante || 0)}</td></tr>`).join('')}</tbody>
+            </table>
+           </div>`
+        : '';
+
+    document.getElementById('modal-de-title').innerHTML = `<i class="fa-solid fa-receipt"></i> Detalle Egreso ${eid}`;
+    document.getElementById('modal-de-body').innerHTML = `
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <div><span class="text-slate-500 block">Proveedor</span><b class="text-slate-800">${prov}</b></div>
+            <div><span class="text-slate-500 block">N° Factura Proveedor</span><b class="font-mono text-navy">${nroComp || 'Sin especificar'}</b></div>
+            <div><span class="text-slate-500 block">Fecha</span><b class="text-slate-800">${formatDateAR(fecha)}</b></div>
+            <div><span class="text-slate-500 block">Categoría</span><b class="text-slate-800">${cat}</b></div>
+            <div><span class="text-slate-500 block">Total Pagado</span><b class="text-rose-700 text-sm">${formatARS(total)}</b></div>
+            <div><span class="text-slate-500 block">Estado</span><b class="text-emerald-700">${getRowProp(r, ['Estado pago']) || 'Pagado'}</b></div>
+        </div>
+        <div class="bg-slate-50 p-2.5 rounded-lg border border-slate-200"><b>Descripción:</b> ${desc}${obs ? `<div class="mt-1 text-slate-600"><b>Obs:</b> ${obs}</div>` : ''}</div>
+        ${pagosHtml}
+        ${ocsHtml}
+    `;
+    openModal('modal-detalle-egreso');
+}
+
 
 // Form Submissions
 
 let currentEgresoSaldoFavorInfo = { saldoFavor: 0, absorvido: 0, neto: 0 };
+let egresoMultiPagoActive = false;
+let egresoPagosRows = [];
+let egresoAvailableChequesCache = [];
+let egresoPendingOcs = [];
+let egresoSelectedOcsMap = {}; // { oid: monto_aplicado }
+
+async function onEgresoProveedorChanged() {
+    egresoSelectedOcsMap = {};
+    egresoPendingOcs = [];
+    await Promise.all([
+        checkEgresoProveedorSaldoFavor(),
+        loadEgresoOrdenesPendientes()
+    ]);
+}
+
+async function loadEgresoOrdenesPendientes() {
+    const prov = (document.getElementById('e-proveedor')?.value || '').trim();
+    const sec = document.getElementById('e-ocs-section');
+    const listEl = document.getElementById('e-ocs-list');
+    const sumEl = document.getElementById('e-ocs-summary');
+    if (!sec || !listEl) return;
+
+    if (!prov) {
+        sec.classList.add('hidden');
+        egresoPendingOcs = [];
+        egresoSelectedOcsMap = {};
+        return;
+    }
+
+    try {
+        const res = await fetch(`/api/egresos/ordenes_pendientes?proveedor=${encodeURIComponent(prov)}&_t=${Date.now()}`);
+        const json = await res.json();
+        egresoPendingOcs = (json.status === 'success' && Array.isArray(json.ordenes)) ? json.ordenes : [];
+        if (egresoPendingOcs.length === 0) {
+            sec.classList.add('hidden');
+            if (sumEl) sumEl.classList.add('hidden');
+            return;
+        }
+        sec.classList.remove('hidden');
+        renderEgresoOcsList();
+    } catch (err) {
+        console.error("Error cargando OCs pendientes:", err);
+        sec.classList.add('hidden');
+    }
+}
+
+function renderEgresoOcsList() {
+    const listEl = document.getElementById('e-ocs-list');
+    const sumEl = document.getElementById('e-ocs-summary');
+    if (!listEl) return;
+
+    listEl.innerHTML = egresoPendingOcs.map(oc => {
+        const oid = oc.id_orden;
+        const checked = Object.prototype.hasOwnProperty.call(egresoSelectedOcsMap, oid);
+        const applied = checked ? egresoSelectedOcsMap[oid] : oc.saldo;
+        const factTag = oc.nro_factura_proveedor ? ` · Fact: <span class="font-mono">${oc.nro_factura_proveedor}</span>` : '';
+        return `
+            <div class="bg-white p-2.5 rounded-lg border ${checked ? 'border-indigo-400 ring-1 ring-indigo-300' : 'border-slate-200'} flex flex-wrap items-center justify-between gap-2">
+                <label class="flex items-center gap-2 cursor-pointer flex-1 min-w-[200px]">
+                    <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleEgresoOcSelection('${oid}')" class="w-4 h-4 rounded text-indigo-600">
+                    <div>
+                        <span class="font-bold text-navy">${oid}</span>
+                        <span class="text-slate-500 text-[11px] ml-1">${formatDateAR(oc.fecha)}${factTag}</span>
+                        <div class="text-[11px] text-slate-600 truncate max-w-xs">${oc.detalle || oc.tipo_insumo || '-'}</div>
+                    </div>
+                </label>
+                <div class="flex items-center gap-2">
+                    <div class="text-right text-[11px]">
+                        <span class="text-slate-500 block">Pendiente</span>
+                        <b class="text-rose-700">${formatARS(oc.saldo)}</b>
+                    </div>
+                    ${checked ? `
+                    <div class="w-28">
+                        <span class="text-[10px] font-bold text-indigo-700 block">A aplicar ($)</span>
+                        <input type="number" step="0.01" min="0.01" max="${oc.saldo}" value="${Number(applied).toFixed(2)}"
+                            oninput="updateEgresoOcMonto('${oid}', this.value)"
+                            class="w-full p-1 bg-indigo-50 border border-indigo-300 rounded font-bold text-navy text-right text-xs">
+                    </div>` : ''}
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    const selectedEntries = Object.entries(egresoSelectedOcsMap);
+    const totalEl = document.getElementById('e-total');
+    if (selectedEntries.length > 0) {
+        const sumApplied = Math.round(selectedEntries.reduce((acc, [, v]) => acc + (parseFloat(v) || 0), 0) * 100) / 100;
+        if (totalEl) {
+            totalEl.value = sumApplied.toFixed(2);
+            totalEl.readOnly = true;
+            totalEl.classList.add('bg-indigo-50');
+        }
+        // Auto-fill supplier invoice number if empty and linked OC has one
+        const nroEl = document.getElementById('e-nro-comprobante');
+        if (nroEl && !nroEl.value.trim()) {
+            const invNums = selectedEntries.map(([oid]) => {
+                const oc = egresoPendingOcs.find(x => x.id_orden === oid);
+                return oc && oc.nro_factura_proveedor ? oc.nro_factura_proveedor : '';
+            }).filter(Boolean);
+            const uniqueInvs = [...new Set(invNums)];
+            if (uniqueInvs.length) nroEl.value = uniqueInvs.join(' / ');
+        }
+        if (sumEl) {
+            const parts = selectedEntries.map(([oid, v]) => {
+                const oc = egresoPendingOcs.find(x => x.id_orden === oid);
+                const rem = oc ? Math.max(0, Math.round((oc.saldo - (parseFloat(v) || 0)) * 100) / 100) : 0;
+                return `${oid}: ${formatARS(v)}${rem > 0.01 ? ` (queda ${formatARS(rem)})` : ' (salda)'}`;
+            });
+            sumEl.innerHTML = `<span>${selectedEntries.length} OC seleccionada(s): ${parts.join(' · ')}</span><span class="text-indigo-700 text-sm">Total: ${formatARS(sumApplied)}</span>`;
+            sumEl.classList.remove('hidden');
+        }
+        updateEgresoMultiPagosSummary();
+        checkEgresoTreasuryFundsRealtime();
+    } else {
+        if (totalEl) {
+            totalEl.readOnly = false;
+            totalEl.classList.remove('bg-indigo-50');
+        }
+        if (sumEl) sumEl.classList.add('hidden');
+    }
+}
+
+function toggleEgresoOcSelection(oid) {
+    const oc = egresoPendingOcs.find(x => x.id_orden === oid);
+    if (!oc) return;
+    if (Object.prototype.hasOwnProperty.call(egresoSelectedOcsMap, oid)) {
+        delete egresoSelectedOcsMap[oid];
+    } else {
+        egresoSelectedOcsMap[oid] = oc.saldo;
+    }
+    renderEgresoOcsList();
+}
+
+function updateEgresoOcMonto(oid, val) {
+    const oc = egresoPendingOcs.find(x => x.id_orden === oid);
+    if (!oc) return;
+    let num = parseFloat(val) || 0;
+    if (num > oc.saldo) num = oc.saldo;
+    egresoSelectedOcsMap[oid] = Math.max(0, num);
+    const totalEl = document.getElementById('e-total');
+    const sumApplied = Math.round(Object.values(egresoSelectedOcsMap).reduce((a, b) => a + (parseFloat(b) || 0), 0) * 100) / 100;
+    if (totalEl) totalEl.value = sumApplied.toFixed(2);
+    const sumEl = document.getElementById('e-ocs-summary');
+    if (sumEl) {
+        const parts = Object.entries(egresoSelectedOcsMap).map(([id, v]) => {
+            const o = egresoPendingOcs.find(x => x.id_orden === id);
+            const rem = o ? Math.max(0, Math.round((o.saldo - (parseFloat(v) || 0)) * 100) / 100) : 0;
+            return `${id}: ${formatARS(v)}${rem > 0.01 ? ` (queda ${formatARS(rem)})` : ' (salda)'}`;
+        });
+        sumEl.innerHTML = `<span>${Object.keys(egresoSelectedOcsMap).length} OC seleccionada(s): ${parts.join(' · ')}</span><span class="text-indigo-700 text-sm">Total: ${formatARS(sumApplied)}</span>`;
+    }
+    updateEgresoMultiPagosSummary();
+    checkEgresoTreasuryFundsRealtime();
+}
+
+async function _ensureEgresoAvailableCheques() {
+    try {
+        const res = await fetch(`/api/cheques/disponibles?_t=${Date.now()}`);
+        const json = await res.json();
+        egresoAvailableChequesCache = (json.status === 'success' && Array.isArray(json.data)) ? json.data : [];
+    } catch (_) {
+        egresoAvailableChequesCache = [];
+    }
+}
+
+async function toggleEgresoMultiPagoMode(forceMulti = null) {
+    egresoMultiPagoActive = forceMulti !== null ? Boolean(forceMulti) : !egresoMultiPagoActive;
+    const singleWrap = document.getElementById('e-single-pago-wrapper');
+    const multiWrap = document.getElementById('e-multi-pago-wrapper');
+    const btn = document.getElementById('btn-toggle-e-multipago');
+    const singleSel = document.getElementById('e-cuenta-tesoreria');
+    const singleChqSel = document.getElementById('e-cheque-id');
+
+    if (egresoMultiPagoActive) {
+        if (singleWrap) singleWrap.classList.add('hidden');
+        if (multiWrap) multiWrap.classList.remove('hidden');
+        if (singleSel) singleSel.required = false;
+        if (singleChqSel) singleChqSel.required = false;
+        if (btn) btn.innerHTML = `<i class="fa-solid fa-rotate-left mr-1"></i> Volver a un solo medio`;
+        await _ensureEgresoAvailableCheques();
+        if (egresoPagosRows.length < 2) {
+            const liquidAccs = (window.masterLists && window.masterLists.cuentas_tesoreria || []).filter(a => a.tipo !== 'Cheques');
+            const defAcc = liquidAccs[0] ? liquidAccs[0].nombre : 'Caja Chica Efectivo';
+            const tot = parseFloat(document.getElementById('e-total')?.value || 0);
+            egresoPagosRows = [
+                { tipo: 'cuenta', cuenta_tesoreria: defAcc, cheque_id: '', monto: tot > 0 ? tot.toFixed(2) : '' },
+                { tipo: 'cheque', cuenta_tesoreria: '', cheque_id: '', monto: '' }
+            ];
+        }
+        renderEgresoPagosRows();
+    } else {
+        if (singleWrap) singleWrap.classList.remove('hidden');
+        if (multiWrap) multiWrap.classList.add('hidden');
+        if (singleSel) singleSel.required = true;
+        if (typeof checkEgresoMedioPago === 'function') checkEgresoMedioPago();
+        if (btn) btn.innerHTML = `<i class="fa-solid fa-plus mr-1"></i> Combinar varios medios`;
+        egresoPagosRows = [];
+        checkEgresoTreasuryFundsRealtime();
+    }
+}
+
+function addEgresoPagoRow() {
+    const liquidAccs = (window.masterLists && window.masterLists.cuentas_tesoreria || []).filter(a => a.tipo !== 'Cheques');
+    const defAcc = liquidAccs[0] ? liquidAccs[0].nombre : 'Caja Chica Efectivo';
+    egresoPagosRows.push({ tipo: 'cuenta', cuenta_tesoreria: defAcc, cheque_id: '', monto: '' });
+    renderEgresoPagosRows();
+}
+
+function removeEgresoPagoRow(idx) {
+    if (egresoPagosRows.length <= 1) return;
+    egresoPagosRows.splice(idx, 1);
+    renderEgresoPagosRows();
+}
+
+function updateEgresoPagoRowField(idx, field, val) {
+    if (!egresoPagosRows[idx]) return;
+    egresoPagosRows[idx][field] = val;
+    if (field === 'tipo') {
+        if (val === 'cheque') {
+            egresoPagosRows[idx].cuenta_tesoreria = '';
+            egresoPagosRows[idx].cheque_id = '';
+            egresoPagosRows[idx].monto = '';
+        } else if (val === 'saldo_favor') {
+            egresoPagosRows[idx].cuenta_tesoreria = 'Saldo a Favor C/C';
+            egresoPagosRows[idx].cheque_id = '';
+        } else {
+            const liquidAccs = (window.masterLists && window.masterLists.cuentas_tesoreria || []).filter(a => a.tipo !== 'Cheques');
+            egresoPagosRows[idx].cuenta_tesoreria = liquidAccs[0] ? liquidAccs[0].nombre : 'Caja Chica Efectivo';
+            egresoPagosRows[idx].cheque_id = '';
+        }
+        renderEgresoPagosRows();
+        return;
+    }
+    if (field === 'cheque_id') {
+        const chq = egresoAvailableChequesCache.find(c => String(c.id || c['ID cheque'] || c.ID) === String(val));
+        if (chq) {
+            const m = parseFloat(chq.monto !== undefined ? chq.monto : (chq['Monto'] || 0));
+            egresoPagosRows[idx].monto = m > 0 ? m.toFixed(2) : '';
+        }
+        renderEgresoPagosRows();
+        return;
+    }
+    updateEgresoMultiPagosSummary();
+    checkEgresoTreasuryFundsRealtime();
+}
+
+function renderEgresoPagosRows() {
+    const container = document.getElementById('e-pagos-rows');
+    if (!container) return;
+    const liquidAccs = (window.masterLists && window.masterLists.cuentas_tesoreria || []).filter(a => a.tipo !== 'Cheques');
+    const selectedChqIds = new Set(egresoPagosRows.map(r => r.cheque_id).filter(Boolean));
+
+    container.innerHTML = egresoPagosRows.map((row, idx) => {
+        const accOpts = liquidAccs.map(a => `<option value="${a.nombre}" ${row.cuenta_tesoreria === a.nombre ? 'selected' : ''}>${a.nombre} (${a.tipo})</option>`).join('');
+        const chqOpts = `<option value="">Seleccionar cheque disponible...</option>` + egresoAvailableChequesCache.map(c => {
+            const cid = String(c.id || c['ID cheque'] || c.ID || '');
+            const usedElsewhere = selectedChqIds.has(cid) && row.cheque_id !== cid;
+            const m = parseFloat(c.monto !== undefined ? c.monto : (c['Monto'] || 0));
+            const nro = c.nro_cheque || c['N° cheque'] || '';
+            const bco = c.banco || c['Banco'] || '';
+            return `<option value="${cid}" ${row.cheque_id === cid ? 'selected' : ''} ${usedElsewhere ? 'disabled' : ''}>${cid} · ${bco} N° ${nro} (${formatARS(m)})${usedElsewhere ? ' [Ya elegido]' : ''}</option>`;
+        }).join('');
+
+        let detailSelector = '';
+        if (row.tipo === 'cheque') {
+            detailSelector = `<select onchange="updateEgresoPagoRowField(${idx}, 'cheque_id', this.value)" class="w-full p-2 bg-amber-50 border border-amber-300 rounded-lg font-bold text-amber-950 text-xs">${chqOpts}</select>`;
+        } else if (row.tipo === 'saldo_favor') {
+            detailSelector = `<div class="p-2 bg-emerald-50 border border-emerald-200 rounded-lg font-bold text-emerald-800 text-xs">Saldo a Favor C/C</div>`;
+        } else {
+            detailSelector = `<select onchange="updateEgresoPagoRowField(${idx}, 'cuenta_tesoreria', this.value)" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-bold text-slate-800 text-xs">${accOpts}</select>`;
+        }
+
+        return `
+            <div class="bg-white p-2.5 rounded-xl border border-slate-200 grid grid-cols-12 gap-2 items-center">
+                <div class="col-span-3">
+                    <select onchange="updateEgresoPagoRowField(${idx}, 'tipo', this.value)" class="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-bold text-xs">
+                        <option value="cuenta" ${row.tipo === 'cuenta' ? 'selected' : ''}>Cuenta / Transf. / Efec.</option>
+                        <option value="cheque" ${row.tipo === 'cheque' ? 'selected' : ''}>Cheque Cartera / Propio</option>
+                        <option value="saldo_favor" ${row.tipo === 'saldo_favor' ? 'selected' : ''}>Saldo a Favor C/C</option>
+                    </select>
+                </div>
+                <div class="col-span-5">${detailSelector}</div>
+                <div class="col-span-3">
+                    <input type="number" step="0.01" min="0.01" value="${row.monto !== '' ? row.monto : ''}"
+                        ${row.tipo === 'cheque' ? 'readonly' : ''}
+                        oninput="updateEgresoPagoRowField(${idx}, 'monto', this.value)"
+                        placeholder="Importe $"
+                        class="w-full p-2 ${row.tipo === 'cheque' ? 'bg-slate-100' : 'bg-white'} border border-slate-200 rounded-lg font-bold text-navy text-right text-xs">
+                </div>
+                <div class="col-span-1 text-right">
+                    ${egresoPagosRows.length > 1 ? `<button type="button" onclick="removeEgresoPagoRow(${idx})" class="text-rose-500 hover:text-rose-700 cursor-pointer"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                </div>
+            </div>
+        `;
+    }).join('');
+    updateEgresoMultiPagosSummary();
+}
+
+function updateEgresoMultiPagosSummary() {
+    if (!egresoMultiPagoActive) return;
+    const lbl = document.getElementById('e-pagos-balance-lbl');
+    if (!lbl) return;
+    const total = parseFloat(document.getElementById('e-total')?.value || 0);
+    const sum = Math.round(egresoPagosRows.reduce((a, r) => a + (parseFloat(r.monto) || 0), 0) * 100) / 100;
+    const diff = Math.round((total - sum) * 100) / 100;
+    if (Math.abs(diff) <= 0.01 && total > 0) {
+        lbl.innerHTML = `<span class="text-emerald-700"><i class="fa-solid fa-circle-check mr-1"></i>Medios: ${formatARS(sum)} = Total ${formatARS(total)}</span>`;
+    } else if (diff > 0.01) {
+        lbl.innerHTML = `<span class="text-amber-700">Medios: ${formatARS(sum)} · Falta cubrir: ${formatARS(diff)}</span>`;
+    } else {
+        lbl.innerHTML = `<span class="text-rose-700">Medios: ${formatARS(sum)} · Excede por: ${formatARS(Math.abs(diff))}</span>`;
+    }
+}
 
 function onEgresoTotalInput() {
     const totalInput = document.getElementById('e-total');
@@ -321,6 +695,7 @@ function onEgresoTotalInput() {
             totalInput.value = '';
         }
     }
+    updateEgresoMultiPagosSummary();
     checkEgresoProveedorSaldoFavor();
     checkEgresoOverpayment();
     checkEgresoTreasuryFundsRealtime();
@@ -757,7 +1132,26 @@ async function checkTreasuryDisponibilidadClientSide(cuentaVal, montoVal, alertI
     return true;
 }
 
-function checkEgresoTreasuryFundsRealtime() {
+async function checkEgresoTreasuryFundsRealtime() {
+    if (egresoMultiPagoActive) {
+        const alertEl = document.getElementById('alert-e-fondos');
+        const btn = document.getElementById('btn-submit-egreso');
+        const perAcc = {};
+        for (const r of (egresoPagosRows || [])) {
+            if (r.tipo === 'cuenta' && r.cuenta_tesoreria) {
+                perAcc[r.cuenta_tesoreria] = (perAcc[r.cuenta_tesoreria] || 0) + (parseFloat(r.monto) || 0);
+            }
+        }
+        for (const [cta, amt] of Object.entries(perAcc)) {
+            if (amt > 0.01) {
+                const ok = await checkTreasuryDisponibilidadClientSide(cta, amt, 'alert-e-fondos', 'btn-submit-egreso');
+                if (!ok) return;
+            }
+        }
+        if (alertEl) { alertEl.classList.add('hidden'); alertEl.innerHTML = ''; }
+        if (btn) btn.disabled = false;
+        return;
+    }
     const cuentaVal = document.getElementById('e-cuenta-tesoreria')?.value || '';
     const totalVal = parseFloat(document.getElementById('e-total')?.value || 0);
     const sfAbsorvido = (currentEgresoSaldoFavorInfo && currentEgresoSaldoFavorInfo.absorvido > 0) ? currentEgresoSaldoFavorInfo.absorvido : 0;
@@ -770,8 +1164,19 @@ function openNuevoEgresoModal() {
     const form = document.getElementById('form-egreso');
     if (form) form.reset();
     if (document.getElementById('e-fecha')) document.getElementById('e-fecha').value = new Date().toISOString().split('T')[0];
+    if (document.getElementById('e-nro-comprobante')) document.getElementById('e-nro-comprobante').value = '';
+    if (document.getElementById('e-detalle')) document.getElementById('e-detalle').value = '';
     if (document.getElementById('e-ivapct')) document.getElementById('e-ivapct').value = '21';
-    
+
+    egresoSelectedOcsMap = {};
+    egresoPendingOcs = [];
+    const ocsSec = document.getElementById('e-ocs-section');
+    if (ocsSec) ocsSec.classList.add('hidden');
+    const totalEl = document.getElementById('e-total');
+    if (totalEl) { totalEl.readOnly = false; totalEl.classList.remove('bg-indigo-50'); }
+
+    toggleEgresoMultiPagoMode(false);
+
     // Limpiar alertas de fondos previas y re-habilitar botón de envío
     const alertEl = document.getElementById('alert-e-fondos');
     if (alertEl) {
@@ -795,6 +1200,9 @@ async function submitEgreso(e) {
     if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
     const cuentaTesoreria = document.getElementById('e-cuenta-tesoreria')?.value || '';
     const chequeId = document.getElementById('e-cheque-id')?.value || '';
+    const fechaVal = document.getElementById('e-fecha')?.value || new Date().toISOString().split('T')[0];
+    const nroComprobante = (document.getElementById('e-nro-comprobante')?.value || '').trim();
+    const detalleTxt = (document.getElementById('e-detalle')?.value || '').trim();
 
     const radioVuelto = document.querySelector('input[name="e_vuelto_opcion"]:checked');
     const vueltoOpcion = radioVuelto ? radioVuelto.value : 'saldo_favor';
@@ -824,17 +1232,56 @@ async function submitEgreso(e) {
         }
     }
 
-    const sfAbsorvido = (currentEgresoSaldoFavorInfo && currentEgresoSaldoFavorInfo.absorvido > 0) ? currentEgresoSaldoFavorInfo.absorvido : 0;
-    const sfNeto = (currentEgresoSaldoFavorInfo && currentEgresoSaldoFavorInfo.absorvido > 0) ? currentEgresoSaldoFavorInfo.neto : totalVal;
+    // Build multi-OC imputations if any selected
+    const ordenesCompraPayload = Object.entries(egresoSelectedOcsMap)
+        .filter(([, m]) => parseFloat(m) > 0)
+        .map(([oid, m]) => ({ id_orden: oid, monto_aplicado: Math.round(parseFloat(m) * 100) / 100 }));
+
+    // Build multi-payment methods if active
+    let pagosPayload = undefined;
+    if (egresoMultiPagoActive) {
+        pagosPayload = [];
+        for (let i = 0; i < egresoPagosRows.length; i++) {
+            const r = egresoPagosRows[i];
+            const m = Math.round((parseFloat(r.monto) || 0) * 100) / 100;
+            if (m <= 0) {
+                showToast(`El importe del medio de pago #${i + 1} debe ser mayor a $0.`, 'error');
+                return;
+            }
+            if (r.tipo === 'cheque') {
+                if (!r.cheque_id) { showToast(`Seleccioná un cheque en el medio #${i + 1}.`, 'error'); return; }
+                pagosPayload.push({ medio: 'Cheque', cheque_id: r.cheque_id, monto: m });
+            } else if (r.tipo === 'saldo_favor') {
+                pagosPayload.push({ medio: 'Saldo a Favor C/C', cuenta_tesoreria: 'Saldo a Favor C/C', monto: m });
+            } else {
+                if (!r.cuenta_tesoreria) { showToast(`Seleccioná la cuenta de Tesorería en el medio #${i + 1}.`, 'error'); return; }
+                pagosPayload.push({ medio: r.cuenta_tesoreria, cuenta_tesoreria: r.cuenta_tesoreria, monto: m });
+            }
+        }
+        const sumP = Math.round(pagosPayload.reduce((a, b) => a + b.monto, 0) * 100) / 100;
+        if (Math.abs(sumP - totalVal) > 0.01) {
+            showToast(`La suma de los medios de pago (${formatARS(sumP)}) debe coincidir con el total (${formatARS(totalVal)}).`, 'error');
+            return;
+        }
+    }
+
+    const sfAbsorvido = (!egresoMultiPagoActive && currentEgresoSaldoFavorInfo && currentEgresoSaldoFavorInfo.absorvido > 0) ? currentEgresoSaldoFavorInfo.absorvido : 0;
+    const sfNeto = (!egresoMultiPagoActive && currentEgresoSaldoFavorInfo && currentEgresoSaldoFavorInfo.absorvido > 0) ? currentEgresoSaldoFavorInfo.neto : totalVal;
 
     const payload = {
+        fecha: fechaVal,
         categoria: document.getElementById('e-categoria').value,
         proveedor: document.getElementById('e-proveedor').value,
+        nro_comprobante: nroComprobante,
+        detalle: detalleTxt || undefined,
+        observaciones: detalleTxt,
         unidad: document.getElementById('e-unidad').value,
         cantidad_litros: document.getElementById('e-litros').value,
         total: totalVal,
-        cuenta_tesoreria: cuentaTesoreria,
-        cheque_id: chequeId,
+        cuenta_tesoreria: egresoMultiPagoActive ? '' : cuentaTesoreria,
+        cheque_id: egresoMultiPagoActive ? '' : chequeId,
+        pagos: pagosPayload,
+        ordenes_compra: ordenesCompraPayload.length ? ordenesCompraPayload : undefined,
         saldo_favor_aplicado: sfAbsorvido,
         monto_neto_desembolso: sfNeto,
         opcion_sobrepago: vueltoOpcion,
@@ -864,7 +1311,6 @@ async function submitEgreso(e) {
             closeModal('modal-egreso');
             cachedTreasuryAccounts = [];
 
-            // Limpiar filtros para garantizar que el nuevo egreso sea inmediatamente visible en la datatable
             const searchInput = document.getElementById('search-egresos');
             if (searchInput) searchInput.value = '';
             const catFilter = document.getElementById('filter-egresos-categoria');
@@ -879,6 +1325,7 @@ async function submitEgreso(e) {
             await Promise.all([
                 loadEgresosData(),
                 loadChequesData(),
+                typeof loadOrdenesCompraData === 'function' ? loadOrdenesCompraData() : Promise.resolve(),
                 typeof loadTesoreriaData === 'function' ? loadTesoreriaData() : Promise.resolve(),
                 loadDashboardData()
             ]);

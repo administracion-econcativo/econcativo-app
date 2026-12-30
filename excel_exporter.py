@@ -385,6 +385,13 @@ def build_module_report_workbook(db, modulo, filters=None, user_role='Usuario'):
         _write_styled_sheet(wb, 'Transferencias Internas', 'Movimientos internos entre cuentas de tesorería', m_headers, m_rows)
         return _wb_to_bytes(wb), f"ECONCATIVO_tesoreria_{stamp}.xlsx"
 
+    if mod == 'tesoreria_movimientos':
+        cuenta = str(filters.get('cuenta') or '').strip()
+        desde = str(filters.get('desde') or '').strip() or None
+        hasta = str(filters.get('hasta') or '').strip() or None
+        mov_data = db.get_tesoreria_movimientos_cuenta(cuenta, fecha_desde=desde, fecha_hasta=hasta)
+        return build_tesoreria_movimientos_workbook(mov_data)
+
     if mod == 'cuentas_corrientes':
         cliente = str(filters.get('cliente') or '').strip()
         if cliente:
@@ -429,14 +436,14 @@ def build_module_report_workbook(db, modulo, filters=None, user_role='Usuario'):
         _write_styled_sheet(wb, 'Pagos Proveedor', f"Pagos registrados a {prov}", e_headers, res.get('egresos', []))
         return _wb_to_bytes(wb), f"ECONCATIVO_proveedor_{stamp}.xlsx"
 
-    if mod == 'liquidaciones':
+    if mod in ('liquidaciones', 'sueldos'):
         headers, rows = db.get_sheet_data('LIQUIDACIONES')
         # Drop raw JSON column for readability
         clean_headers = [h for h in headers if 'json' not in str(h).lower()]
-        _write_styled_sheet(wb, 'Liquidaciones', 'Historial de liquidaciones confirmadas', clean_headers, rows)
+        _write_styled_sheet(wb, 'Sueldos', 'Historial de sueldos y comisiones confirmados', clean_headers, rows)
         n_headers, n_rows = db.get_sheet_data('NOVEDADES_PERSONAL')
         _write_styled_sheet(wb, 'Novedades Personal', 'Adelantos y reintegros registrados', n_headers, n_rows)
-        return _wb_to_bytes(wb), f"ECONCATIVO_liquidaciones_{stamp}.xlsx"
+        return _wb_to_bytes(wb), f"ECONCATIVO_sueldos_{stamp}.xlsx"
 
     if mod == 'maestros':
         for sheet_key, label in [
@@ -450,3 +457,66 @@ def build_module_report_workbook(db, modulo, filters=None, user_role='Usuario'):
         return _wb_to_bytes(wb), f"ECONCATIVO_maestros_{stamp}.xlsx"
 
     raise ValueError(f"Módulo de exportación no soportado: {modulo}")
+
+
+def build_tesoreria_movimientos_workbook(mov_data):
+    """Generates a styled Excel workbook for itemized Treasury movements of a single account in a date range."""
+    stamp = datetime.now().strftime('%Y%m%d_%H%M')
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    acc = mov_data.get('cuenta', {}) or {}
+    acc_name = str(acc.get('nombre') or 'Cuenta')
+    safe_name = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '_' for ch in acc_name).strip('_')[:40] or 'cuenta'
+    f_desde = mov_data.get('fecha_desde') or 'Inicio'
+    f_hasta = mov_data.get('fecha_hasta') or 'Actual'
+    saldo_ant = float(mov_data.get('saldo_anterior', 0.0) or 0.0)
+    saldo_fin = float(mov_data.get('saldo_final', 0.0) or 0.0)
+    tot_in = float(mov_data.get('total_entradas', 0.0) or 0.0)
+    tot_out = float(mov_data.get('total_salidas', 0.0) or 0.0)
+
+    headers = ['Fecha', 'Referencia', 'Concepto', 'Tipo', 'Entrada ($)', 'Salida ($)', 'Importe ($)', 'Origen', 'Destino', 'Saldo Acumulado ($)']
+    rows = [{
+        'Fecha': f_desde if f_desde != 'Inicio' else '',
+        'Referencia': 'SALDO INICIAL',
+        'Concepto': f"Saldo anterior al período ({f_desde})",
+        'Tipo': 'Saldo',
+        'Entrada ($)': '',
+        'Salida ($)': '',
+        'Importe ($)': '',
+        'Origen': '',
+        'Destino': '',
+        'Saldo Acumulado ($)': round(saldo_ant, 2),
+    }]
+    for m in mov_data.get('movimientos', []) or []:
+        rows.append({
+            'Fecha': m.get('fecha', ''),
+            'Referencia': m.get('referencia', ''),
+            'Concepto': m.get('concepto', ''),
+            'Tipo': m.get('tipo', ''),
+            'Entrada ($)': round(float(m.get('entrada', 0.0) or 0.0), 2) if float(m.get('entrada', 0.0) or 0.0) > 0 else '',
+            'Salida ($)': round(float(m.get('salida', 0.0) or 0.0), 2) if float(m.get('salida', 0.0) or 0.0) > 0 else '',
+            'Importe ($)': round(float(m.get('importe', 0.0) or 0.0), 2),
+            'Origen': m.get('origen', ''),
+            'Destino': m.get('destino', ''),
+            'Saldo Acumulado ($)': round(float(m.get('saldo_acumulado', 0.0) or 0.0), 2),
+        })
+    rows.append({
+        'Fecha': f_hasta if f_hasta != 'Actual' else '',
+        'Referencia': 'SALDO FINAL',
+        'Concepto': f"Cierre del período ({f_desde} al {f_hasta})",
+        'Tipo': 'Saldo',
+        'Entrada ($)': round(tot_in, 2),
+        'Salida ($)': round(tot_out, 2),
+        'Importe ($)': round(tot_in - tot_out, 2),
+        'Origen': '',
+        'Destino': '',
+        'Saldo Acumulado ($)': round(saldo_fin, 2),
+    })
+
+    subtitle = (
+        f"Cuenta: {acc_name} ({acc.get('tipo', '')}) | Período: {f_desde} a {f_hasta} | "
+        f"Saldo anterior: ${saldo_ant:,.2f} | Entradas: ${tot_in:,.2f} | Salidas: ${tot_out:,.2f} | Saldo final: ${saldo_fin:,.2f}"
+    )
+    _write_styled_sheet(wb, 'Movimientos Tesorería', subtitle, headers, rows, sum_numeric_currency=False)
+    return _wb_to_bytes(wb), f"ECONCATIVO_movimientos_{safe_name}_{stamp}.xlsx"

@@ -247,10 +247,12 @@ def index():
 @app.route('/api/manual_pdf')
 def api_pdf_manual_instructivo():
     try:
-        pdf_path = os.path.join(os.path.dirname(__file__), "Instructivo_Manual_ECONCATIVO.pdf")
-        if not os.path.exists(pdf_path):
-            return jsonify({"status": "error", "message": "Manual instructivo no encontrado."}), 404
-        return send_file(pdf_path, mimetype='application/pdf', as_attachment=False, download_name='Instructivo_Manual_ECONCATIVO.pdf')
+        from pdf_generator import generate_manual_instructivo_pdf
+        pdf_bytes = generate_manual_instructivo_pdf()
+        response = make_response(pdf_bytes)
+        response.headers['Content-Type'] = 'application/pdf'
+        response.headers['Content-Disposition'] = 'inline; filename=Instructivo_Manual_ECONCATIVO.pdf'
+        return response
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1050,33 +1052,37 @@ def api_pdf_liquidacion_individual(eid):
         anio = request.args.get('anio')
         fecha_desde = request.args.get('fecha_desde') or request.args.get('desde')
         fecha_hasta = request.args.get('fecha_hasta') or request.args.get('hasta')
-        
+
         item = None
-        # First check in current live calculation if parameters are provided
-        if fecha_desde or fecha_hasta or mes or anio or quincena:
+        eid_str = str(eid or '').strip()
+        # If requesting a specific historical settlement ID (LIQ-...), prioritize snapshot in historial
+        if eid_str.upper().startswith('LIQ-'):
+            hist_all = db.get_historial_liquidaciones()
+            item = next((h for h in hist_all if str(h.get('id_liquidacion')).strip().upper() == eid_str.upper()), None)
+
+        if not item and (fecha_desde or fecha_hasta or mes or anio or quincena):
             live_items = db.get_liquidaciones_personal(
                 quincena=quincena, mes=mes, anio=anio, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta
             )
-            item = next((l for l in live_items if str(l.get('id_empleado')) == str(eid)), None)
-            
-        # Fallback to historial
+            item = next((l for l in live_items if str(l.get('id_empleado')) == eid_str), None)
+
         if not item:
             hist = db.get_historial_liquidaciones(
                 mes=mes, anio=anio, fecha_desde=fecha_desde, fecha_hasta=fecha_hasta
             )
-            item = next((h for h in hist if str(h.get('id_liquidacion')) == str(eid) or str(h.get('id_empleado')) == str(eid)), None)
-            
-        if not item:
-            hist_all = db.get_historial_liquidaciones()
-            item = next((h for h in hist_all if str(h.get('id_liquidacion')) == str(eid) or str(h.get('id_empleado')) == str(eid)), None)
+            item = next((h for h in hist if str(h.get('id_liquidacion')) == eid_str or str(h.get('id_empleado')) == eid_str), None)
 
         if not item:
-            return jsonify({"status": "error", "message": "Liquidación no encontrada para el empleado y período seleccionados."}), 404
-        
+            hist_all = db.get_historial_liquidaciones()
+            item = next((h for h in hist_all if str(h.get('id_liquidacion')) == eid_str or str(h.get('id_empleado')) == eid_str), None)
+
+        if not item:
+            return jsonify({"status": "error", "message": "Registro de sueldo no encontrado para el empleado y período seleccionados."}), 404
+
         pdf_bytes = generate_recibo_sueldo_pdf(item)
         response = make_response(pdf_bytes)
         response.headers['Content-Type'] = 'application/pdf'
-        response.headers['Content-Disposition'] = f'inline; filename=Recibo_Sueldo_{eid}.pdf'
+        response.headers['Content-Disposition'] = f'inline; filename=Recibo_Sueldo_{eid_str}.pdf'
         return response
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
@@ -1088,7 +1094,8 @@ def api_confirmar_liquidacion():
     try:
         payload = request.json or {}
         res = db.confirmar_liquidacion(payload)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1116,9 +1123,10 @@ def api_delete_liquidacion():
         payload = request.json or {}
         lid = payload.get('id') or payload.get('id_liquidacion')
         if not lid:
-            return jsonify({"status": "error", "message": "ID de liquidación requerido"}), 400
+            return jsonify({"status": "error", "message": "ID de sueldo requerido"}), 400
         res = db.delete_liquidacion_historica(lid)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1140,7 +1148,8 @@ def api_add_orden_compra():
     try:
         payload = request.json or {}
         res = db.add_orden_compra(payload)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1154,7 +1163,8 @@ def api_update_orden_compra():
         if not oid:
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.update_orden_compra(oid, payload)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1168,7 +1178,8 @@ def api_confirmar_pago_orden_compra():
         if not oid:
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.confirmar_pago_orden_compra(oid, pdata=payload)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1182,7 +1193,8 @@ def api_delete_orden_compra():
         if not oid:
             return jsonify({"status": "error", "message": "ID de orden de compra requerido"}), 400
         res = db.delete_orden_compra(oid)
-        return jsonify(res)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1263,6 +1275,9 @@ def api_pdf_orden_compra(oid):
             "neto": db._to_float(target.get('Neto')),
             "iva_pct": db._to_float(target.get('IVA %'), 21.0) if (target.get('IVA %') is not None and str(target.get('IVA %')).strip() != '') else 21.0,
             "total": db._to_float(target.get('Total')),
+            "importe_pendiente": bool(target.get('importe_pendiente') or target.get('Importe pendiente')) or (db._to_float(target.get('Total')) <= 0 and db._to_float(target.get('Neto')) <= 0),
+            "cantidad_litros": db._to_float(target.get('Cantidad/Litros') or target.get('cantidad_litros')),
+            "nro_factura_proveedor": target.get('Nº factura proveedor') or target.get('nro_factura_proveedor') or '',
             "forma_pago": target.get('Forma pago', 'Cuenta Corriente 30 días'),
             "estado": target.get('Estado', 'Pendiente'),
             "observaciones": target.get('Observaciones', '')
@@ -1273,6 +1288,105 @@ def api_pdf_orden_compra(oid):
         response.headers['Content-Type'] = 'application/pdf'
         response.headers['Content-Disposition'] = f'inline; filename=Orden_Compra_{oid}.pdf'
         return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/ordenes_compra/<oid>/email_preview', methods=['GET'])
+def api_orden_compra_email_preview(oid):
+    try:
+        rows = db.get_ordenes_compra()
+        target = next((r for r in rows if str(r.get('ID orden', '')).strip().lower() == str(oid).strip().lower()), None)
+        if not target:
+            return jsonify({"status": "error", "message": f"Orden de Compra {oid} no encontrada."}), 404
+        prov_nombre = str(target.get('Proveedor') or '').strip()
+        _, p_rows = db.get_sheet_data('PROVEEDORES')
+        p_match = next((p for p in p_rows if str(db._get_row_prop(p, ['razon_social', 'Razón social', 'Nombre']) or '').strip().lower() == prov_nombre.lower()), None)
+        to_email = str(db._get_row_prop(p_match, ['correo', 'Correo', 'Email']) or '').strip() if p_match else ''
+        telefono = str(db._get_row_prop(p_match, ['telefono', 'Teléfono']) or '').strip() if p_match else ''
+        tot = db._to_float(target.get('Total'))
+        imp_pend = bool(target.get('importe_pendiente') or target.get('Importe pendiente')) or tot <= 0
+        monto_txt = "Importe pendiente (a confirmar según factura)" if imp_pend else f"${tot:,.2f}"
+        subject = f"Orden de Compra {oid} - ECONCATIVO S.A.S."
+        message = (
+            f"Estimados {prov_nombre},\n\n"
+            f"Adjuntamos la Orden de Compra N° {oid} emitida por ECONCATIVO S.A.S.\n"
+            f"Detalle: {target.get('Detalle', '-')}\n"
+            f"Importe: {monto_txt}\n\n"
+            f"Por favor indicar el número {oid} en el remito y factura correspondiente.\n\n"
+            f"Saludos cordiales,\nAdministración — ECONCATIVO S.A.S."
+        )
+        return jsonify({
+            "status": "success",
+            "id": oid,
+            "proveedor": prov_nombre,
+            "to_email": to_email,
+            "telefono": telefono,
+            "subject": subject,
+            "message": message,
+            "importe_pendiente": imp_pend
+        })
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/ordenes_compra/<oid>/send_email', methods=['POST'])
+def api_orden_compra_send_email(oid):
+    try:
+        from pdf_generator import generate_orden_compra_pdf
+        payload = request.json or {}
+        to_email = str(payload.get('to_email') or '').strip()
+        if not to_email:
+            return jsonify({"status": "error", "message": "Debe especificar el correo del proveedor."}), 400
+        rows = db.get_ordenes_compra()
+        target = next((r for r in rows if str(r.get('ID orden', '')).strip().lower() == str(oid).strip().lower()), None)
+        if not target:
+            return jsonify({"status": "error", "message": f"Orden de Compra {oid} no encontrada."}), 404
+        odata = {
+            "id": oid,
+            "fecha": target.get('Fecha', datetime.now().strftime('%Y-%m-%d')),
+            "proveedor": target.get('Proveedor', 'Proveedor'),
+            "cuit": target.get('CUIT proveedor', ''),
+            "tipo_insumo": target.get('Tipo insumo', 'Insumos Generales'),
+            "unidad": target.get('Unidad', 'General'),
+            "detalle": target.get('Detalle', ''),
+            "neto": db._to_float(target.get('Neto')),
+            "iva_pct": db._to_float(target.get('IVA %'), 21.0) if (target.get('IVA %') is not None and str(target.get('IVA %')).strip() != '') else 21.0,
+            "total": db._to_float(target.get('Total')),
+            "importe_pendiente": bool(target.get('importe_pendiente') or target.get('Importe pendiente')) or (db._to_float(target.get('Total')) <= 0 and db._to_float(target.get('Neto')) <= 0),
+            "cantidad_litros": db._to_float(target.get('Cantidad/Litros') or target.get('cantidad_litros')),
+            "nro_factura_proveedor": target.get('Nº factura proveedor') or target.get('nro_factura_proveedor') or '',
+            "forma_pago": target.get('Forma pago', 'Cuenta Corriente 30 días'),
+            "estado": target.get('Estado', 'Pendiente'),
+            "observaciones": target.get('Observaciones', '')
+        }
+        pdf_bytes = generate_orden_compra_pdf(odata)
+        subject = str(payload.get('subject') or f"Orden de Compra {oid} - ECONCATIVO S.A.S.")
+        body_text = str(payload.get('message') or f"Se adjunta Orden de Compra {oid} de ECONCATIVO S.A.S.")
+        res = email_mgr.send_email_with_pdf(
+            to_email=to_email,
+            subject=subject,
+            body_text=body_text,
+            pdf_bytes=pdf_bytes,
+            pdf_filename=f"Orden_Compra_{oid}.pdf"
+        )
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/egresos/ordenes_pendientes', methods=['GET'])
+def api_egresos_ordenes_pendientes():
+    try:
+        prov = str(request.args.get('proveedor') or '').strip()
+        if not prov:
+            return jsonify({"status": "success", "ordenes": []})
+        ordenes = db.get_ordenes_pendientes_proveedor(prov)
+        return jsonify({"status": "success", "ordenes": ordenes})
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:
@@ -1387,7 +1501,55 @@ def api_delete_cheque():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
-# CUENTAS CORRIENTES DE CLIENTES ENDPOINTS
+# CUENTAS CORRIENTES DE CLIENTES, COMPENSACIONES Y ESTADO GENERAL ENDPOINTS
+@app.route('/api/cuentas_corrientes/compensacion/candidatos', methods=['GET'])
+def api_compensacion_candidatos():
+    try:
+        res = db.get_compensacion_candidatos()
+        return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/cuentas_corrientes/compensar', methods=['POST'])
+def api_registrar_compensacion_cc():
+    try:
+        payload = request.json or {}
+        res = db.registrar_compensacion_cc(payload)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/cuentas_corrientes/estado_general', methods=['GET'])
+def api_estado_general_cc():
+    try:
+        res = db.get_estado_general_cuentas_corrientes()
+        return jsonify(res)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/cuentas_corrientes/estado_general/pdf', methods=['GET'])
+def api_pdf_estado_general_cc():
+    try:
+        from pdf_generator import generate_estado_general_cc_pdf
+        data = db.get_estado_general_cuentas_corrientes()
+        pdf_bytes = generate_estado_general_cc_pdf(data)
+        stamp = datetime.now().strftime('%Y%m%d')
+        response = make_response(pdf_bytes)
+        response.headers['Content-Type'] = 'application/pdf'
+        response.headers['Content-Disposition'] = f'inline; filename=Estado_General_Cuentas_Corrientes_{stamp}.pdf'
+        return response
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 @app.route('/api/cuentas_corrientes/<path:cliente_nombre>', methods=['GET'])
 def api_get_cuenta_corriente(cliente_nombre):
     try:
@@ -1582,8 +1744,11 @@ def api_update_ingreso_factura():
         i_id = payload.get('id')
         if not i_id:
             res = db.add_ingreso_factura(payload)
-            return jsonify(res)
-        res = db.update_ingreso_factura(i_id, payload)
+        else:
+            res = db.update_ingreso_factura(i_id, payload)
+        if isinstance(res, dict) and res.get('status') == 'error':
+            status_code = 409 if res.get('error_code') == 'INVOICE_HAS_PAYMENTS' else 400
+            return jsonify(res), status_code
         return jsonify(res)
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
@@ -1685,6 +1850,46 @@ def api_tesoreria_summary():
     try:
         data = db.get_tesoreria_summary()
         return jsonify(data)
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/tesoreria/movimientos', methods=['GET'])
+def api_tesoreria_movimientos():
+    try:
+        cuenta = str(request.args.get('cuenta') or '').strip()
+        desde = str(request.args.get('desde') or '').strip() or None
+        hasta = str(request.args.get('hasta') or '').strip() or None
+        if not cuenta:
+            return jsonify({"status": "error", "message": "Debe especificar una cuenta de Tesorería."}), 400
+        res = db.get_tesoreria_movimientos_cuenta(cuenta, fecha_desde=desde, fecha_hasta=hasta)
+        code = 400 if isinstance(res, dict) and res.get('status') == 'error' else 200
+        return jsonify(res), code
+    except (DatabaseUnavailableError, WriteUnconfirmedError):
+        raise
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route('/api/tesoreria/movimientos/excel', methods=['GET'])
+def api_tesoreria_movimientos_excel():
+    try:
+        from excel_exporter import build_tesoreria_movimientos_workbook
+        cuenta = str(request.args.get('cuenta') or '').strip()
+        desde = str(request.args.get('desde') or '').strip() or None
+        hasta = str(request.args.get('hasta') or '').strip() or None
+        if not cuenta:
+            return jsonify({"status": "error", "message": "Debe especificar una cuenta de Tesorería."}), 400
+        mov_data = db.get_tesoreria_movimientos_cuenta(cuenta, fecha_desde=desde, fecha_hasta=hasta)
+        if mov_data.get('status') == 'error':
+            return jsonify(mov_data), 400
+        buf, filename = build_tesoreria_movimientos_workbook(mov_data)
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name=filename,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        )
     except (DatabaseUnavailableError, WriteUnconfirmedError):
         raise
     except Exception as e:

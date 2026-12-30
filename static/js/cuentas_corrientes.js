@@ -304,3 +304,207 @@ function downloadPdfCuentaCorriente() {
     window.open(url, '_blank');
 }
 
+function downloadPdfEstadoGeneralCC() {
+    window.open(`/api/cuentas_corrientes/estado_general/pdf?_t=${Date.now()}`, '_blank');
+}
+
+// ==================== COMPENSACIÓN DEUDA PROVEEDOR VS FACTURA CLIENTE (PUNTO 7) ====================
+let compCandidatosCache = null;
+
+async function openModalCompensacionCC() {
+    const form = document.getElementById('form-compensacion-cc');
+    if (form) form.reset();
+    const fEl = document.getElementById('comp-fecha');
+    if (fEl) fEl.value = new Date().toISOString().split('T')[0];
+
+    try {
+        const res = await fetch(`/api/cuentas_corrientes/compensacion/candidatos?_t=${Date.now()}`);
+        const json = await res.json();
+        if (!res.ok || json.status !== 'success') {
+            showToast(json.message || 'No se pudieron cargar los documentos pendientes.', 'error');
+            return;
+        }
+        compCandidatosCache = json;
+
+        const cliSel = document.getElementById('comp-cliente');
+        const provSel = document.getElementById('comp-proveedor');
+        if (cliSel) {
+            cliSel.innerHTML = `<option value="">Seleccionar cliente con facturas pendientes...</option>` +
+                (json.clientes || []).map(c => `<option value="${c.nombre.replace(/"/g, '&quot;')}">${c.nombre}${c.cuit ? ' (' + c.cuit + ')' : ''} [${c.facturas.length}]</option>`).join('');
+        }
+        if (provSel) {
+            provSel.innerHTML = `<option value="">Seleccionar proveedor con deudas pendientes...</option>` +
+                (json.proveedores || []).map(p => `<option value="${p.nombre.replace(/"/g, '&quot;')}">${p.nombre}${p.cuit ? ' (' + p.cuit + ')' : ''} [${p.deudas.length}]</option>`).join('');
+        }
+
+        const sugBox = document.getElementById('comp-suggested-box');
+        const sugList = document.getElementById('comp-suggested-list');
+        const pairs = json.suggested_pairs || [];
+        if (sugBox && sugList) {
+            if (pairs.length > 0) {
+                sugList.innerHTML = pairs.map((p, idx) => `
+                    <button type="button" onclick="selectCompensacionPair(${idx})" class="bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold px-2.5 py-1 rounded-lg text-[11px] cursor-pointer">
+                        ${p.cliente} ↔ ${p.proveedor} <span class="text-emerald-600 font-normal">(${p.motivo})</span>
+                    </button>
+                `).join('');
+                sugBox.classList.remove('hidden');
+            } else {
+                sugBox.classList.add('hidden');
+            }
+        }
+
+        onCompClienteChanged();
+        onCompProveedorChanged();
+        openModal('modal-compensacion-cc');
+    } catch (err) {
+        showToast('Error al cargar candidatos de compensación.', 'error');
+    }
+}
+
+function selectCompensacionPair(idx) {
+    const pair = (compCandidatosCache?.suggested_pairs || [])[idx];
+    if (!pair) return;
+    const cliSel = document.getElementById('comp-cliente');
+    const provSel = document.getElementById('comp-proveedor');
+    if (cliSel) cliSel.value = pair.cliente;
+    if (provSel) provSel.value = pair.proveedor;
+    onCompClienteChanged(false);
+    onCompProveedorChanged(false);
+    updateCompensacionPreview(true);
+}
+
+function onCompClienteChanged(autoMatch = true) {
+    const cliName = document.getElementById('comp-cliente')?.value || '';
+    const factSel = document.getElementById('comp-factura');
+    const cliObj = (compCandidatosCache?.clientes || []).find(c => c.nombre === cliName);
+    if (factSel) {
+        const facts = cliObj ? (cliObj.facturas || []) : [];
+        factSel.innerHTML = facts.length
+            ? facts.map(f => `<option value="${f.id_ingreso}" data-saldo="${f.saldo}">${f.nro_factura} (${f.id_ingreso}) · ${formatDateAR(f.fecha)} · Pend: ${formatARS(f.saldo)}</option>`).join('')
+            : `<option value="">Sin facturas pendientes</option>`;
+    }
+    if (autoMatch && cliName) {
+        const pair = (compCandidatosCache?.suggested_pairs || []).find(p => p.cliente === cliName);
+        const provSel = document.getElementById('comp-proveedor');
+        if (pair && provSel && !provSel.value) {
+            provSel.value = pair.proveedor;
+            onCompProveedorChanged(false);
+        }
+    }
+    updateCompensacionPreview(true);
+}
+
+function onCompProveedorChanged(autoMatch = true) {
+    const provName = document.getElementById('comp-proveedor')?.value || '';
+    const debSel = document.getElementById('comp-deuda');
+    const provObj = (compCandidatosCache?.proveedores || []).find(p => p.nombre === provName);
+    if (debSel) {
+        const debts = provObj ? (provObj.deudas || []) : [];
+        debSel.innerHTML = debts.length
+            ? debts.map(d => `<option value="${d.tipo_deuda}|${d.id_deuda}" data-saldo="${d.saldo}">${d.id_deuda} · ${formatDateAR(d.fecha)} · ${String(d.concepto || '').slice(0, 35)} · Pend: ${formatARS(d.saldo)}</option>`).join('')
+            : `<option value="">Sin deudas pendientes</option>`;
+    }
+    if (autoMatch && provName) {
+        const pair = (compCandidatosCache?.suggested_pairs || []).find(p => p.proveedor === provName);
+        const cliSel = document.getElementById('comp-cliente');
+        if (pair && cliSel && !cliSel.value) {
+            cliSel.value = pair.cliente;
+            onCompClienteChanged(false);
+        }
+    }
+    updateCompensacionPreview(true);
+}
+
+function updateCompensacionPreview(autoFillMax = false) {
+    const factSel = document.getElementById('comp-factura');
+    const debSel = document.getElementById('comp-deuda');
+    const pendCli = parseFloat(factSel?.options[factSel.selectedIndex]?.getAttribute('data-saldo') || 0);
+    const pendProv = parseFloat(debSel?.options[debSel.selectedIndex]?.getAttribute('data-saldo') || 0);
+    const maxComp = Math.round(Math.min(pendCli, pendProv) * 100) / 100;
+
+    document.getElementById('comp-pend-cli').innerText = formatARS(pendCli);
+    document.getElementById('comp-pend-prov').innerText = formatARS(pendProv);
+    document.getElementById('comp-max-lbl').innerText = formatARS(maxComp);
+
+    const montoEl = document.getElementById('comp-monto');
+    if (montoEl) {
+        montoEl.max = maxComp;
+        if (autoFillMax && maxComp > 0) montoEl.value = maxComp.toFixed(2);
+        else if (maxComp <= 0) montoEl.value = '';
+    }
+
+    const monto = Math.round((parseFloat(montoEl?.value || 0)) * 100) / 100;
+    const prevEl = document.getElementById('comp-result-preview');
+    if (!prevEl) return;
+
+    if (maxComp > 0 && monto > 0 && monto <= maxComp + 0.01) {
+        const remCli = Math.max(0, Math.round((pendCli - monto) * 100) / 100);
+        const remProv = Math.max(0, Math.round((pendProv - monto) * 100) / 100);
+        prevEl.innerHTML = `
+            <div class="font-bold text-navy mb-1">Resultado proyectado tras compensar ${formatARS(monto)}:</div>
+            <div class="flex justify-between"><span>Factura Cliente (${factSel.value}):</span><b>${remCli <= 0.01 ? '<span class="text-emerald-700">SALDADA ($0.00)</span>' : `Queda pendiente ${formatARS(remCli)}`}</b></div>
+            <div class="flex justify-between"><span>Deuda Proveedor (${(debSel.value || '').split('|')[1] || ''}):</span><b>${remProv <= 0.01 ? '<span class="text-emerald-700">SALDADA ($0.00)</span>' : `Queda pendiente ${formatARS(remProv)}`}</b></div>
+        `;
+        prevEl.classList.remove('hidden');
+    } else if (monto > maxComp + 0.01) {
+        prevEl.innerHTML = `<div class="font-bold text-rose-700">El importe a compensar supera el máximo compensable (${formatARS(maxComp)}).</div>`;
+        prevEl.classList.remove('hidden');
+    } else {
+        prevEl.classList.add('hidden');
+    }
+}
+
+async function submitCompensacionCC(e) {
+    e.preventDefault();
+    if (typeof isFormSubmitting === 'function' && isFormSubmitting(e)) return;
+    const idIngreso = document.getElementById('comp-factura')?.value || '';
+    const debRaw = document.getElementById('comp-deuda')?.value || '';
+    const [tipoDeuda, idDeuda] = debRaw.split('|');
+    const monto = parseFloat(document.getElementById('comp-monto')?.value || 0);
+    const fecha = document.getElementById('comp-fecha')?.value || new Date().toISOString().split('T')[0];
+    const obs = (document.getElementById('comp-obs')?.value || '').trim();
+
+    if (!idIngreso || !idDeuda || monto <= 0) {
+        showToast('Seleccioná ambos documentos y un importe válido a compensar.', 'error');
+        return;
+    }
+
+    const guard = typeof beginFormSubmitGuard === 'function' ? beginFormSubmitGuard(e, { label: 'Compensando…' }) : null;
+    if (typeof beginFormSubmitGuard === 'function' && !guard) return;
+
+    try {
+        const res = await fetch('/api/cuentas_corrientes/compensar', {
+            method: 'POST',
+            headers: guard ? guard.headers({ 'Content-Type': 'application/json' }) : { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                id_ingreso: idIngreso,
+                tipo_deuda_proveedor: tipoDeuda,
+                id_deuda_proveedor: idDeuda,
+                monto: monto,
+                fecha: fecha,
+                observaciones: obs
+            })
+        });
+        const json = await res.json();
+        if (res.ok && json.status === 'success') {
+            if (guard) markGuardOutcome(guard, 'success');
+            closeModal('modal-compensacion-cc');
+            await Promise.all([
+                loadCuentaCorrienteCliente(),
+                typeof loadFacturacionData === 'function' ? loadFacturacionData() : Promise.resolve(),
+                typeof loadIngresosData === 'function' ? loadIngresosData() : Promise.resolve(),
+                typeof loadOrdenesCompraData === 'function' ? loadOrdenesCompraData() : Promise.resolve()
+            ]);
+            showToast(json.message || 'Compensación registrada exitosamente.');
+        } else {
+            if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
+            showToast('Error: ' + (json.message || 'No se pudo compensar.'), 'error');
+        }
+    } catch (err) {
+        if (guard && !guard.outcome) markGuardOutcome(guard, 'unconfirmed');
+        showToast('Error de conexión al registrar compensación.', 'error');
+    } finally {
+        if (guard) endFormSubmitGuard(guard);
+    }
+}
+

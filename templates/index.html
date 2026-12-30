@@ -83,7 +83,7 @@
                         <i class="fa-solid fa-cart-shopping text-amber-400 text-xs"></i> Órdenes Compra
                     </button>
                     <button onclick="switchTab('liquidaciones')" id="nav-liquidaciones" class="nav-btn flex items-center gap-1 px-2 py-1.5 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all">
-                        <i class="fa-solid fa-calculator text-lime-400 text-xs"></i> Liquidaciones
+                        <i class="fa-solid fa-calculator text-lime-400 text-xs"></i> Sueldos
                     </button>
                     <button onclick="switchTab('egresos')" id="nav-egresos" class="nav-btn flex items-center gap-1 px-2 py-1.5 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all">
                         <i class="fa-solid fa-gas-pump text-rose-400 text-xs"></i> Egresos
@@ -802,16 +802,17 @@
                                 <th class="px-4 py-3">Fecha</th>
                                 <th class="px-4 py-3">Categoría / Rubro</th>
                                 <th class="px-4 py-3">Proveedor</th>
+                                <th class="px-4 py-3">N° Factura / Comp.</th>
                                 <th class="px-4 py-3">Unidad / Empleado</th>
                                 <th class="px-4 py-3"><i class="fa-solid fa-building-columns text-slate-400 mr-1"></i>Medio Pago / Cuenta</th>
                                 <th class="px-4 py-3">Litros / Cant.</th>
                                 <th class="px-4 py-3 font-bold text-rose-700">Total ($)</th>
-                                <th class="px-4 py-3">Estado Pago</th>
+                                <th class="px-4 py-3">Estado / Detalle</th>
                             </tr>
                         </thead>
                         <tbody id="tbody-egresos" class="divide-y divide-slate-100">
                             <tr>
-                                <td colspan="9" class="py-24 text-center">
+                                <td colspan="10" class="py-24 text-center">
                                     <div class="flex flex-col items-center justify-center gap-3">
                                         <div class="relative w-10 h-10">
                                             <div class="w-10 h-10 rounded-full border-4 border-slate-200"></div>
@@ -830,14 +831,14 @@
             </div>
         </section>
 
-        <!-- ==================== LIQUIDACIÓN DE SUELDOS TAB ==================== -->
+        <!-- ==================== SUELDOS TAB ==================== -->
         <section id="tab-liquidaciones" class="tab-content hidden space-y-6">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
                 <div>
                     <h2 class="text-2xl font-bold text-navy flex items-center gap-2">
-                        <i class="fa-solid fa-calculator text-emerald-600"></i> Liquidación de Sueldos & Comisiones
+                        <i class="fa-solid fa-calculator text-emerald-600"></i> Sueldos & Comisiones
                     </h2>
-                    <p class="text-sm text-slate-500">Liquidación individual por chofer, cálculo quincenal, pago dividido con múltiples métodos/cheques y emisión de comprobantes PDF</p>
+                    <p class="text-sm text-slate-500">Cálculo quincenal o mensual de sueldo fijo y comisiones (juntos o por separado), pago con múltiples medios y emisión de recibos PDF</p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
                     <button onclick="openModalNovedadPersonal()" class="bg-amber hover:bg-amber-dark text-white font-bold px-4 py-2.5 rounded-xl shadow-sm hover:shadow transition-all text-xs flex items-center gap-2 cursor-pointer">
@@ -847,7 +848,7 @@
                         <i class="fa-solid fa-receipt text-slate-500 text-sm"></i> Ver Adelantos / Movimientos
                     </button>
                     <a id="btn-pdf-planilla-resumen" href="/api/liquidaciones/planilla_pdf?quincena=q1" target="_blank" class="bg-navy hover:bg-navy-dark text-white font-bold px-4 py-2.5 rounded-xl shadow-sm hover:shadow transition-all text-xs flex items-center gap-2 cursor-pointer">
-                        <i class="fa-solid fa-file-pdf text-amber text-sm"></i> Planilla Resumen (PDF)
+                        <i class="fa-solid fa-file-pdf text-amber text-sm"></i> Planilla de Sueldos (PDF)
                     </a>
                 </div>
             </div>
@@ -887,12 +888,12 @@
 
                 <div class="flex items-center gap-4 bg-emerald-50 px-4 py-2.5 rounded-xl border border-emerald-200">
                     <div>
-                        <span class="text-[10px] uppercase font-bold text-emerald-800 block">Total Liquidación Período:</span>
+                        <span class="text-[10px] uppercase font-bold text-emerald-800 block">Total Sueldos Pendientes:</span>
                         <span id="tab-liq-total-sum" class="font-black text-emerald-950 text-base">$0.00</span>
                     </div>
                     <div class="border-l border-emerald-200 pl-4">
-                        <span class="text-[10px] uppercase font-bold text-emerald-800 block">Personal Liquidado:</span>
-                        <span id="tab-liq-total-count" class="font-black text-emerald-950 text-base">0 choferes</span>
+                        <span class="text-[10px] uppercase font-bold text-emerald-800 block">Personal en Nómina:</span>
+                        <span id="tab-liq-total-count" class="font-black text-emerald-950 text-base">0 empleados</span>
                     </div>
                 </div>
             </div>
@@ -901,9 +902,9 @@
             <div class="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
                 <div class="p-4 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
                     <span class="text-xs font-bold text-slate-700 flex items-center gap-2">
-                        <i class="fa-solid fa-calculator text-navy"></i> Liquidaciones de la Quincena Seleccionada (Cálculo Activo)
+                        <i class="fa-solid fa-calculator text-navy"></i> Sueldos del Período Seleccionado (Cálculo Activo)
                     </span>
-                    <span class="text-[11px] font-semibold text-slate-500">Liquidá a cada chofer de forma individual con el botón 'Liquidar Sueldo'</span>
+                    <span class="text-[11px] font-semibold text-slate-500">Podés liquidar solo fijo, solo comisiones o ambos conceptos por empleado</span>
                 </div>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left text-xs text-slate-700">
@@ -918,9 +919,9 @@
                                 <th class="px-4 py-3 font-bold text-emerald-700">Comisiones ($)</th>
                                 <th class="px-4 py-3 font-bold text-emerald-600">Reintegros (+)</th>
                                 <th class="px-4 py-3 font-bold text-red-600">Adelantos (-)</th>
-                                <th class="px-4 py-3 font-bold text-navy">💰 SUELDO NETO ($)</th>
-                                <th class="px-4 py-3 text-center font-bold text-slate-700">Estado Quincena</th>
-                                <th class="px-4 py-3 text-right font-bold text-slate-700">Acciones & Liquidación</th>
+                                <th class="px-4 py-3 font-bold text-navy">💰 PENDIENTE ($)</th>
+                                <th class="px-4 py-3 text-center font-bold text-slate-700">Estado por Concepto</th>
+                                <th class="px-4 py-3 text-right font-bold text-slate-700">Acciones & Pago</th>
                             </tr>
                         </thead>
                         <tbody id="tbody-tab-liquidaciones" class="divide-y divide-slate-100">
@@ -932,7 +933,7 @@
                                             <div class="w-10 h-10 rounded-full border-4 border-navy border-t-transparent animate-spin absolute top-0 left-0"></div>
                                         </div>
                                         <div class="text-xs font-semibold text-slate-500 animate-pulse tracking-wide">
-                                            Calculando liquidaciones del período...
+                                            Calculando sueldos del período...
                                         </div>
                                     </div>
                                 </td>
@@ -942,14 +943,14 @@
                 </div>
             </div>
 
-            <!-- HISTORIAL DE LIQUIDACIONES CONFIRMADAS -->
+            <!-- HISTORIAL DE SUELDOS CONFIRMADOS -->
             <div class="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden space-y-4 p-6">
                 <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-4">
                     <div>
                         <h3 class="text-xl font-bold text-navy flex items-center gap-2">
-                            <i class="fa-solid fa-box-archive text-amber"></i> Historial de Liquidaciones Confirmadas
+                            <i class="fa-solid fa-box-archive text-amber"></i> Historial de Sueldos Confirmados
                         </h3>
-                        <p class="text-xs text-slate-500">Registro histórico de liquidaciones por quincena procesadas y cerradas</p>
+                        <p class="text-xs text-slate-500">Registro histórico de sueldos fijos y comisiones confirmados y cerrados</p>
                     </div>
                     <div class="flex items-center gap-3">
                         <div class="relative w-64">
@@ -966,7 +967,8 @@
                             <tr>
                                 <th class="px-4 py-3">ID Registro</th>
                                 <th class="px-4 py-3">Fecha Confirmación</th>
-                                <th class="px-4 py-3">Período Quincena</th>
+                                <th class="px-4 py-3">Período</th>
+                                <th class="px-4 py-3">Concepto</th>
                                 <th class="px-4 py-3">Chofer / Empleado</th>
                                 <th class="px-4 py-3">Sueldo Base ($)</th>
                                 <th class="px-4 py-3">Comisiones ($)</th>
@@ -977,14 +979,14 @@
                         </thead>
                         <tbody id="tbody-historial-liquidaciones" class="divide-y divide-slate-100">
                             <tr>
-                                <td colspan="9" class="py-24 text-center">
+                                <td colspan="10" class="py-24 text-center">
                                     <div class="flex flex-col items-center justify-center gap-3">
                                         <div class="relative w-10 h-10">
                                             <div class="w-10 h-10 rounded-full border-4 border-slate-200"></div>
                                             <div class="w-10 h-10 rounded-full border-4 border-navy border-t-transparent animate-spin absolute top-0 left-0"></div>
                                         </div>
                                         <div class="text-xs font-semibold text-slate-500 animate-pulse tracking-wide">
-                                            Cargando historial de liquidaciones confirmadas...
+                                            Cargando historial de sueldos confirmados...
                                         </div>
                                     </div>
                                 </td>
@@ -1323,8 +1325,14 @@
                     <button onclick="openModalPagoCC()" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all">
                         <i class="fa-solid fa-plus-circle"></i> + Registrar Entrega / Pago
                     </button>
+                    <button onclick="openModalCompensacionCC()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all" title="Compensar deuda con proveedor contra factura a cobrar del mismo tercero (sin mover Tesorería)">
+                        <i class="fa-solid fa-scale-balanced"></i> Compensar Deuda / Factura
+                    </button>
                     <button onclick="downloadPdfCuentaCorriente()" class="bg-navy hover:bg-navy-dark text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all">
                         <i class="fa-solid fa-file-pdf text-amber"></i> Descargar Resumen PDF
+                    </button>
+                    <button onclick="downloadPdfEstadoGeneralCC()" class="bg-amber hover:bg-amber-dark text-white font-bold px-4 py-2 rounded-xl shadow text-xs flex items-center gap-2 cursor-pointer transition-all" title="Descargar PDF consolidado con todos los clientes y proveedores">
+                        <i class="fa-solid fa-file-contract"></i> Estado General PDF
                     </button>
                 </div>
             </div>
@@ -1460,6 +1468,9 @@
                     <p class="text-sm text-slate-500">Gestión de cuentas bancarias, disponibilidad de caja, cartera de cheques y cotejo de saldos</p>
                 </div>
                 <div class="flex items-center gap-2.5 flex-wrap">
+                    <button onclick="openMovimientosTesoreriaModal()" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow transition-all cursor-pointer" title="Consultar y descargar movimientos por cuenta y rango de fechas">
+                        <i class="fa-solid fa-file-excel"></i> Movimientos / Descargar
+                    </button>
                     <button onclick="openModal('modal-nueva-cuenta-tesoreria')" class="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3.5 py-2 rounded-xl text-xs flex items-center gap-1.5 shadow transition-all cursor-pointer">
                         <i class="fa-solid fa-plus-circle"></i> + Nueva Cuenta / Caja
                     </button>
@@ -2515,14 +2526,14 @@
         </div>
     </div>
 
-    <!-- Modal: Registrar Factura ARCA -->
+    <!-- Modal: Registrar / Editar Factura ARCA -->
     <div id="modal-ingreso" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
-        <div class="bg-white rounded-2xl shadow-2xl max-w-xl w-full p-6 space-y-5">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div class="flex items-center justify-between border-b border-slate-100 pb-3">
                 <h3 id="modal-i-title" class="text-base font-bold text-navy flex items-center gap-2">
                     <i class="fa-solid fa-file-invoice-dollar text-amber"></i> Registrar Datos de Facturación ARCA
                 </h3>
-                <button onclick="closeModal('modal-ingreso')" class="text-slate-400 hover:text-slate-600 text-xl font-bold">&times;</button>
+                <button type="button" onclick="closeModal('modal-ingreso')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
             </div>
 
             <form id="form-ingreso" onsubmit="submitIngreso(event)" class="grid grid-cols-2 gap-3 text-xs">
@@ -2558,40 +2569,75 @@
                     <input type="date" id="i-fecha" required class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
                 </div>
 
+                <!-- Renglones / Actividades de la factura (compatible con 1 o varios conceptos) -->
+                <div class="col-span-2 bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <label class="font-bold text-slate-700 uppercase tracking-wide text-[11px]">
+                            <i class="fa-solid fa-list-ul text-amber mr-1"></i> Actividades / Conceptos Facturados
+                        </label>
+                        <button type="button" onclick="addIngresoEditItemRow()" class="bg-navy hover:bg-navy-dark text-white font-bold px-2.5 py-1 rounded-lg text-[11px] cursor-pointer">
+                            <i class="fa-solid fa-plus mr-1"></i> Agregar renglón
+                        </button>
+                    </div>
+                    <div id="i-items-container" class="space-y-2"></div>
+                </div>
+
                 <div>
-                    <label class="font-semibold text-slate-700">Importe Neto ($) *</label>
-                    <input type="number" step="0.01" id="i-neto" oninput="calcIngresoTotal()" required placeholder="0.00" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                    <label class="font-semibold text-slate-700">Subtotal Neto ($) *</label>
+                    <input type="number" step="0.01" id="i-neto" oninput="onIngresoEditNetoManual()" required placeholder="0.00" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-bold outline-none focus:ring-2 focus:ring-navy">
                 </div>
                 <div>
                     <label class="font-semibold text-slate-700">IVA (%)</label>
                     <select id="i-ivapct" onchange="calcIngresoTotal()" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
                         <option value="21" selected>21%</option>
                         <option value="10.5">10.5%</option>
-                        <option value="0">0% (Exento)</option>
+                        <option value="0">0% (Sin IVA / Exento)</option>
                     </select>
                 </div>
-                <div class="col-span-2 bg-slate-100 p-3 rounded-lg border border-slate-200 flex justify-between items-center font-bold text-navy">
-                    <span>Total Facturado:</span>
-                    <span id="i-total-calc" class="text-base text-navy font-bold">$0.00</span>
+
+                <div class="col-span-2">
+                    <label class="font-semibold text-slate-700">Observaciones</label>
+                    <input type="text" id="i-obs" placeholder="Observaciones del comprobante..." class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                </div>
+
+                <div class="col-span-2 bg-slate-100 p-3 rounded-lg border border-slate-200 flex flex-wrap justify-between items-center gap-2 font-bold text-navy">
+                    <div class="text-xs text-slate-600">IVA: <span id="i-iva-calc" class="text-navy font-bold">$0.00</span></div>
+                    <div>Total Facturado: <span id="i-total-calc" class="text-base text-navy font-black ml-1">$0.00</span></div>
                 </div>
 
                 <div class="col-span-2 flex justify-end gap-3 pt-3 border-t border-slate-100">
-                    <button type="button" onclick="closeModal('modal-ingreso')" class="px-4 py-2 font-bold text-slate-500">Cancelar</button>
+                    <button type="button" onclick="closeModal('modal-ingreso')" class="px-4 py-2 font-bold text-slate-500 cursor-pointer">Cancelar</button>
                     <button type="submit" class="bg-navy hover:bg-navy-dark text-white font-bold px-6 py-2 rounded-xl shadow cursor-pointer">Guardar Datos de Factura</button>
                 </div>
             </form>
         </div>
     </div>
 
+    <!-- Modal: Ver Detalle de Factura -->
+    <div id="modal-detalle-factura" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 id="modal-df-title" class="text-base font-bold text-navy flex items-center gap-2">
+                    <i class="fa-solid fa-file-invoice text-amber"></i> Detalle de Factura
+                </h3>
+                <button type="button" onclick="closeModal('modal-detalle-factura')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+            <div id="modal-df-body" class="space-y-4 text-xs"></div>
+            <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" onclick="closeModal('modal-detalle-factura')" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer">Cerrar</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Modal: Cargar Factura Directa / Histórica -->
     <div id="modal-factura-directa" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
-        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div class="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div>
                     <h3 class="text-base font-bold text-navy flex items-center gap-2">
                         <i class="fa-solid fa-file-invoice-dollar text-emerald-600"></i> Cargar Factura Directa / Histórica
                     </h3>
-                    <p class="text-xs text-slate-500 mt-0.5">Carga de comprobantes ARCA previos o directos sin cotización previa.</p>
+                    <p class="text-xs text-slate-500 mt-0.5">Carga de comprobantes con una o varias actividades y creación opcional de Viajes y/o Servicios vinculados.</p>
                 </div>
                 <button type="button" onclick="closeModal('modal-factura-directa')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
             </div>
@@ -2617,7 +2663,7 @@
 
                         <div>
                             <label class="font-semibold text-slate-700">Tipo de Comprobante *</label>
-                            <select id="fd-tipo" required class="w-full mt-1 p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                            <select id="fd-tipo" onchange="onFacturaDirectaTipoChanged()" required class="w-full mt-1 p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
                                 <option value="Factura A" selected>Factura A</option>
                                 <option value="Factura B">Factura B</option>
                                 <option value="Factura C">Factura C</option>
@@ -2637,91 +2683,58 @@
                         </div>
 
                         <div>
-                            <label class="font-semibold text-slate-700">Actividad / Concepto Facturado</label>
-                            <input type="text" id="fd-actividad" placeholder="Ej: Transporte de Cereal / Servicio Flete" class="w-full mt-1 p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                        </div>
-
-                        <div>
-                            <label class="font-semibold text-slate-700">Importe Neto Gravado ($) *</label>
-                            <input type="number" step="0.01" id="fd-neto" oninput="calcFacturaDirectaFromNeto()" required placeholder="0.00" class="w-full mt-1 p-2.5 bg-white border border-slate-200 rounded-lg font-bold outline-none focus:ring-2 focus:ring-navy">
-                        </div>
-
-                        <div>
                             <label class="font-semibold text-slate-700">Alícuota IVA (%)</label>
                             <select id="fd-iva-pct" onchange="onFacturaDirectaIvaChanged()" class="w-full mt-1 p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
                                 <option value="21" selected>21%</option>
                                 <option value="10.5">10.5%</option>
-                                <option value="0">0% (Exento)</option>
+                                <option value="0">0% (Sin IVA / Exento)</option>
                             </select>
-                        </div>
-
-                        <div class="sm:col-span-2 bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 grid grid-cols-1 sm:grid-cols-2 gap-3 items-center text-emerald-950">
-                            <div>
-                                <label class="text-xs font-semibold text-slate-600 block mb-0.5">IVA Calculado ($)</label>
-                                <span id="fd-iva-calc" class="text-base text-emerald-800 font-bold">$0.00</span>
-                            </div>
-                            <div>
-                                <label class="text-xs font-bold text-slate-700 block mb-0.5">Total Factura Final ($) *</label>
-                                <input type="number" step="0.01" id="fd-total" oninput="calcFacturaDirectaFromTotal()" placeholder="0.00" class="w-full p-2 bg-white border border-emerald-300 rounded-lg font-black text-emerald-900 outline-none focus:ring-2 focus:ring-emerald-500">
-                                <p class="text-[10px] text-slate-500 mt-0.5">Calcula automáticamente en ambas direcciones</p>
-                            </div>
                         </div>
                     </div>
                 </div>
 
-                <!-- Bloque 2: Registro Operativo Opcional (Viaje / Chofer) -->
+                <!-- Bloque 2: Toggle Generar Viajes / Servicios + Renglones de Actividad -->
                 <div class="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
-                    <div class="flex items-center justify-between">
-                        <label class="flex items-center gap-2 cursor-pointer font-bold text-slate-800 text-xs">
-                            <input type="checkbox" id="fd-crear-viaje" onchange="toggleFacturaDirectaViajeSection()" class="rounded text-navy focus:ring-navy w-4 h-4">
-                            <span><i class="fa-solid fa-truck-moving text-amber mr-1"></i> ¿Crear también el registro de Viaje / Chofer para esta factura?</span>
-                        </label>
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h4 class="font-bold text-slate-800 text-xs flex items-center gap-1.5 uppercase tracking-wider">
+                                <i class="fa-solid fa-layer-group text-navy"></i> Renglones de Actividad / Concepto *
+                            </h4>
+                            <p class="text-[11px] text-slate-500 mt-0.5">Agregá uno o varios renglones. Cada importe se suma para componer el Subtotal Neto del comprobante.</p>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <button type="button" onclick="addFacturaDirectaItem('Viaje')" class="bg-navy hover:bg-navy-dark text-white font-bold px-3 py-1.5 rounded-lg text-[11px] shadow-sm cursor-pointer">
+                                <i class="fa-solid fa-plus mr-1"></i> Agregar Renglón
+                            </button>
+                        </div>
                     </div>
-                    <p class="text-[11px] text-slate-500">Activa esta opción para que la factura quede vinculada a un chofer y unidad específica (útil para computar en la liquidación de sueldo y viajes realizados).</p>
 
-                    <div id="fd-viaje-section" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+                    <div class="bg-amber-50/80 border border-amber-200 rounded-xl p-3 space-y-1.5">
+                        <label class="flex items-center gap-2 cursor-pointer font-bold text-amber-950 text-xs">
+                            <input type="checkbox" id="fd-crear-viaje" onchange="toggleFacturaDirectaViajeSection()" class="rounded text-navy focus:ring-navy w-4 h-4">
+                            <span><i class="fa-solid fa-truck-moving text-amber mr-1"></i> Generar registros de Viajes y/o Servicios vinculados desde esta factura</span>
+                        </label>
+                        <p class="text-[11px] text-amber-900/80">Activá esta opción para crear viajes (VIA), servicios (SRV) o una combinación de ambos con el mismo detalle que Presupuestos. Quedarán marcados automáticamente como <b>Facturados</b> y vinculados a este comprobante.</p>
+                        <div id="fd-ops-summary-badge" class="hidden text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1"></div>
+                    </div>
+
+                    <!-- Contenedor Dinámico de Renglones -->
+                    <div id="fd-items-container" class="space-y-3"></div>
+
+                    <!-- Resumen Numérico en Vivo -->
+                    <div class="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 grid grid-cols-1 sm:grid-cols-3 gap-3 items-center text-emerald-950">
                         <div>
-                            <div class="flex items-center justify-between mb-1">
-                                <label class="font-semibold text-slate-700">Chofer Asignado</label>
-                                <button type="button" onclick="openNuevoEmpleadoModal()" class="text-[11px] text-amber-800 hover:underline font-bold">
-                                    <i class="fa-solid fa-plus"></i> Nuevo Chofer
-                                </button>
-                            </div>
-                            <select id="fd-chofer" class="w-full p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                                <!-- Populated from masterLists.empleados -->
-                            </select>
+                            <label class="text-[11px] font-semibold text-slate-600 block mb-0.5">Subtotal Neto (Renglones)</label>
+                            <input type="number" step="0.01" id="fd-neto" readonly class="w-full p-2 bg-slate-100 border border-emerald-200 rounded-lg font-bold text-navy outline-none" value="0.00">
                         </div>
-
                         <div>
-                            <div class="flex items-center justify-between mb-1">
-                                <label class="font-semibold text-slate-700">Unidad / Camión</label>
-                                <button type="button" onclick="openModal('modal-unidad')" class="text-[11px] text-amber-800 hover:underline font-bold">
-                                    <i class="fa-solid fa-plus"></i> Nueva Unidad
-                                </button>
-                            </div>
-                            <select id="fd-unidad" class="w-full p-2.5 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                                <!-- Populated from masterLists.unidades -->
-                            </select>
+                            <label class="text-[11px] font-semibold text-slate-600 block mb-0.5">IVA Calculado ($)</label>
+                            <span id="fd-iva-calc" class="text-base text-emerald-800 font-bold block py-1.5">$0.00</span>
                         </div>
-
                         <div>
-                            <label class="font-semibold text-slate-700">Origen</label>
-                            <input type="text" id="fd-origen" placeholder="Ej: Oncativo" class="w-full mt-1 p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                        </div>
-
-                        <div>
-                            <label class="font-semibold text-slate-700">Destino</label>
-                            <input type="text" id="fd-destino" placeholder="Ej: Rosario" class="w-full mt-1 p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                        </div>
-
-                        <div>
-                            <label class="font-semibold text-slate-700">N° Remito / CPE</label>
-                            <input type="text" id="fd-remito" placeholder="Ej: Remito 00124 / CPE" class="w-full mt-1 p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                        </div>
-
-                        <div>
-                            <label class="font-semibold text-slate-700">Km / Horas Realizadas</label>
-                            <input type="text" id="fd-km" placeholder="Ej: 450 km" class="w-full mt-1 p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                            <label class="text-[11px] font-bold text-slate-700 block mb-0.5">Total Comprobante ($) *</label>
+                            <input type="number" step="0.01" id="fd-total" oninput="calcFacturaDirectaFromTotal()" placeholder="0.00" class="w-full p-2 bg-white border border-emerald-300 rounded-lg font-black text-emerald-900 outline-none focus:ring-2 focus:ring-emerald-500">
+                            <p id="fd-total-hint" class="text-[10px] text-slate-500 mt-0.5">Suma automática de renglones + IVA</p>
                         </div>
                     </div>
                 </div>
@@ -3188,18 +3201,18 @@
         </div>
     </div>
 
-<!-- Modal: Nuevo Egreso -->
+<!-- Modal: Nuevo Egreso (Multi-medio + N° Factura Proveedor + Pago Múltiple de OCs) -->
     <div id="modal-egreso" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-        <div class="bg-white rounded-2xl shadow-2xl max-w-xl w-full p-5 sm:p-6 my-auto max-h-[92vh] flex flex-col border border-slate-100">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-5 sm:p-6 my-auto max-h-[92vh] flex flex-col border border-slate-100">
             <div class="flex items-center justify-between border-b border-slate-100 pb-3 shrink-0">
                 <h3 id="modal-e-title" class="text-lg font-bold text-rose-600 flex items-center gap-2">
                     <i id="modal-e-icon" class="fa-solid fa-receipt text-rose-600"></i> <span id="modal-e-title-text">Registrar Egreso / Gasto</span>
                 </h3>
-                <button onclick="closeModal('modal-egreso')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+                <button type="button" onclick="closeModal('modal-egreso')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
             </div>
 
             <form id="form-egreso" onsubmit="submitEgreso(event)" class="flex flex-col flex-1 overflow-hidden min-h-0 mt-3">
-                <div class="grid grid-cols-2 gap-4 text-xs overflow-y-auto pr-1 flex-1 pb-3">
+                <div class="grid grid-cols-2 gap-3.5 text-xs overflow-y-auto pr-1 flex-1 pb-3">
                     <div>
                         <div class="flex justify-between items-center mb-1">
                             <label class="font-semibold text-slate-700">Categoría *</label>
@@ -3213,10 +3226,20 @@
                     </div>
                     <div>
                         <label class="font-semibold text-slate-700">Proveedor *</label>
-                        <select id="e-proveedor" onchange="checkEgresoProveedorSaldoFavor()" required class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                        <select id="e-proveedor" onchange="onEgresoProveedorChanged()" required class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
                             <!-- Populated -->
                         </select>
                     </div>
+
+                    <div>
+                        <label class="font-semibold text-slate-700">Fecha del Egreso *</label>
+                        <input type="date" id="e-fecha" required class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+                    <div>
+                        <label class="font-semibold text-slate-700">N° Factura del Proveedor</label>
+                        <input type="text" id="e-nro-comprobante" placeholder="Ej: 0001-00004521" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-mono font-semibold outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+
                     <div>
                         <label class="font-semibold text-slate-700">Unidad / Maquinaria</label>
                         <select id="e-unidad" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
@@ -3226,6 +3249,25 @@
                     <div id="container-e-litros">
                         <label class="font-semibold text-slate-700">Cantidad / Litros</label>
                         <input type="number" step="0.1" min="0" id="e-litros" onkeydown="if(event.key==='-'||event.key==='e'||event.key==='E')event.preventDefault();" oninput="if(parseFloat(this.value)<0)this.value='';" placeholder="Ej: 150 L" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+
+                    <div class="col-span-2">
+                        <label class="font-semibold text-slate-700">Detalle / Observaciones</label>
+                        <input type="text" id="e-detalle" placeholder="Descripción breve del gasto o referencia..." class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+
+                    <!-- Órdenes de Compra Pendientes del Mismo Proveedor (Punto 10) -->
+                    <div id="e-ocs-section" class="col-span-2 hidden bg-indigo-50/70 border border-indigo-200 p-3.5 rounded-xl space-y-2.5">
+                        <div class="flex items-center justify-between">
+                            <div>
+                                <h4 class="font-bold text-indigo-950 text-xs flex items-center gap-1.5">
+                                    <i class="fa-solid fa-cart-shopping text-indigo-600"></i> Pagar Órdenes de Compra Pendientes de este Proveedor
+                                </h4>
+                                <p class="text-[11px] text-indigo-800/80">Seleccioná una o varias órdenes del mismo proveedor e indicá cuánto aplicás a cada una (admite pago parcial).</p>
+                            </div>
+                        </div>
+                        <div id="e-ocs-list" class="space-y-1.5 max-h-40 overflow-y-auto"></div>
+                        <div id="e-ocs-summary" class="hidden bg-white p-2.5 rounded-lg border border-indigo-200 text-xs text-indigo-950 flex flex-wrap justify-between items-center gap-2 font-bold"></div>
                     </div>
 
                     <!-- Banner Saldo a Favor del Proveedor en Egreso Directo -->
@@ -3259,26 +3301,49 @@
                     </div>
 
                     <div class="col-span-2">
-                        <label class="font-semibold text-slate-700">Importe Total ($) *</label>
-                        <input type="number" step="0.01" min="0.01" id="e-total" onkeydown="if(event.key==='-'||event.key==='e'||event.key==='E')event.preventDefault();" oninput="onEgresoTotalInput()" required placeholder="0.00" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
-                    </div>
-                    <div class="col-span-2">
-                        <div class="flex justify-between items-center mb-1">
-                            <label id="label-e-cuenta-tesoreria" class="font-bold text-slate-700 flex items-center gap-1.5"><i class="fa-solid fa-building-columns text-rose-600"></i>Cuenta de Tesorería / Medio de Pago *</label>
-                        </div>
-                        <select id="e-cuenta-tesoreria" onchange="toggleMedioPagoEgresoDirecto(); checkEgresoTreasuryFundsRealtime();" required class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
-                            <!-- Populated dynamically -->
-                        </select>
+                        <label class="font-semibold text-slate-700">Importe Total del Pago ($) *</label>
+                        <input type="number" step="0.01" min="0.01" id="e-total" onkeydown="if(event.key==='-'||event.key==='e'||event.key==='E')event.preventDefault();" oninput="onEgresoTotalInput()" required placeholder="0.00" class="w-full mt-1 p-2.5 bg-slate-50 border border-slate-200 rounded-lg font-black text-navy outline-none focus:ring-2 focus:ring-navy">
                     </div>
 
-                    <!-- Cheque Selector Container for Direct Egresos -->
-                    <div id="e-cheque-container" class="col-span-2 hidden bg-amber-50 p-3.5 rounded-xl border border-amber-200 space-y-1">
-                        <label class="font-bold text-amber-900 flex items-center gap-1.5 text-xs">
-                            <i class="fa-solid fa-money-check-dollar text-amber-600"></i> Seleccionar Cheque de Cartera / Propio para el Pago *
-                        </label>
-                        <select id="e-cheque-id" onchange="checkEgresoOverpayment()" class="w-full p-2.5 bg-white border border-amber-300 rounded-xl font-bold text-amber-950 text-xs outline-none focus:ring-2 focus:ring-amber-500">
-                            <option value="">Cargando cheques disponibles...</option>
-                        </select>
+                    <!-- Bloque de Medios de Pago (1 o Varios Medios — Punto 8) -->
+                    <div class="col-span-2 bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <label id="label-e-cuenta-tesoreria" class="font-bold text-slate-700 flex items-center gap-1.5">
+                                <i class="fa-solid fa-building-columns text-rose-600"></i> Medios de Pago (1 o más medios) *
+                            </label>
+                            <div class="flex items-center gap-2">
+                                <button type="button" onclick="toggleEgresoMultiPagoMode()" id="btn-toggle-e-multipago" class="bg-navy hover:bg-navy-dark text-white font-bold px-2.5 py-1 rounded-lg text-[11px] cursor-pointer">
+                                    <i class="fa-solid fa-plus mr-1"></i> Combinar varios medios
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Modo Simple (1 solo medio, flujo clásico) -->
+                        <div id="e-single-pago-wrapper" class="space-y-2.5">
+                            <select id="e-cuenta-tesoreria" onchange="toggleMedioPagoEgresoDirecto(); checkEgresoTreasuryFundsRealtime();" required class="w-full p-2.5 bg-white border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
+                                <!-- Populated dynamically -->
+                            </select>
+
+                            <div id="e-cheque-container" class="hidden bg-amber-50 p-3 rounded-xl border border-amber-200 space-y-1">
+                                <label class="font-bold text-amber-900 flex items-center gap-1.5 text-xs">
+                                    <i class="fa-solid fa-money-check-dollar text-amber-600"></i> Seleccionar Cheque de Cartera / Propio para el Pago *
+                                </label>
+                                <select id="e-cheque-id" onchange="checkEgresoOverpayment()" class="w-full p-2 bg-white border border-amber-300 rounded-xl font-bold text-amber-950 text-xs outline-none focus:ring-2 focus:ring-amber-500">
+                                    <option value="">Cargando cheques disponibles...</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <!-- Modo Multi-Medio (2+ medios en un mismo egreso) -->
+                        <div id="e-multi-pago-wrapper" class="hidden space-y-2.5">
+                            <div id="e-pagos-rows" class="space-y-2"></div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <button type="button" onclick="addEgresoPagoRow()" class="bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold px-3 py-1.5 rounded-lg text-[11px] cursor-pointer">
+                                    <i class="fa-solid fa-plus mr-1"></i> Agregar medio de pago
+                                </button>
+                                <div id="e-pagos-balance-lbl" class="text-xs font-bold text-slate-700"></div>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Overpayment Warning & Difference Options Box for Direct Egresos -->
@@ -3356,12 +3421,28 @@
                 <div id="alert-e-fondos" class="hidden my-2 p-3.5 bg-rose-50 border-2 border-rose-300 rounded-xl text-rose-950"></div>
 
                 <div class="flex justify-end gap-3 pt-3 border-t border-slate-100 shrink-0 bg-white sticky bottom-0 z-10">
-                    <button type="button" onclick="closeModal('modal-egreso')" class="px-4 py-2 font-bold text-slate-500 hover:bg-slate-100 rounded-xl transition-all">Cancelar</button>
-                    <button type="submit" id="btn-submit-egreso" class="bg-rose-600 hover:bg-rose-700 text-white font-bold px-6 py-2 rounded-xl shadow transition-all flex items-center gap-1.5">
+                    <button type="button" onclick="closeModal('modal-egreso')" class="px-4 py-2 font-bold text-slate-500 hover:bg-slate-100 rounded-xl transition-all cursor-pointer">Cancelar</button>
+                    <button type="submit" id="btn-submit-egreso" class="bg-rose-600 hover:bg-rose-700 text-white font-bold px-6 py-2 rounded-xl shadow transition-all flex items-center gap-1.5 cursor-pointer">
                         <i class="fa-solid fa-floppy-disk"></i> Guardar Egreso
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Modal: Detalle de Egreso -->
+    <div id="modal-detalle-egreso" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 id="modal-de-title" class="text-base font-bold text-rose-600 flex items-center gap-2">
+                    <i class="fa-solid fa-receipt"></i> Detalle de Egreso
+                </h3>
+                <button type="button" onclick="closeModal('modal-detalle-egreso')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+            <div id="modal-de-body" class="space-y-3 text-xs"></div>
+            <div class="flex justify-end pt-3 border-t border-slate-100">
+                <button type="button" onclick="closeModal('modal-detalle-egreso')" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer">Cerrar</button>
+            </div>
         </div>
     </div>
 
@@ -3398,12 +3479,12 @@
         </div>
     </div>
 
-    <!-- Modal: Desglose de Liquidación de Empleado -->
+    <!-- Modal: Desglose de Sueldo de Empleado -->
     <div id="modal-desglose-liquidacion" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
         <div class="bg-white rounded-2xl shadow-2xl max-w-3xl w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto">
             <div class="flex items-center justify-between border-b border-slate-100 pb-3">
                 <h3 id="modal-dl-title" class="text-base font-bold text-navy flex items-center gap-2">
-                    <i class="fa-solid fa-calculator text-emerald-600"></i> Desglose de Liquidación y Comisiones de Personal
+                    <i class="fa-solid fa-calculator text-emerald-600"></i> Desglose de Sueldo y Comisiones de Personal
                 </h3>
                 <button onclick="closeModal('modal-desglose-liquidacion')" class="text-slate-400 hover:text-slate-600 text-xl font-bold">&times;</button>
             </div>
@@ -3486,9 +3567,32 @@
                                 <span id="liq-modal-emp-id" class="text-[10px] text-slate-400 font-mono">-</span>
                             </div>
                             <div class="text-right">
-                                <span class="text-slate-500 text-[11px] font-semibold block">Período de Liquidación:</span>
+                                <span class="text-slate-500 text-[11px] font-semibold block">Período:</span>
                                 <span id="liq-modal-periodo" class="bg-amber-100 text-amber-900 font-bold px-2 py-0.5 rounded text-[11px] border border-amber-200 inline-block mt-0.5">-</span>
                             </div>
+                        </div>
+
+                        <!-- Concepto a liquidar (Fijo / Comisiones / Ambos) + Novedades -->
+                        <div class="bg-white p-3 rounded-xl border border-slate-200 space-y-2.5">
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                                <div>
+                                    <label for="liq-tipo-select" class="text-[11px] font-bold text-navy block mb-1">
+                                        <i class="fa-solid fa-sliders text-emerald-600 mr-1"></i> Concepto a liquidar *
+                                    </label>
+                                    <select id="liq-tipo-select" onchange="onLiquidacionTipoChange()" class="w-full p-2 bg-slate-50 border border-slate-300 rounded-xl font-bold text-navy text-xs outline-none focus:ring-2 focus:ring-navy">
+                                        <option value="ambos">Sueldo Fijo + Comisiones</option>
+                                        <option value="fijo">Solo Sueldo Fijo</option>
+                                        <option value="comisiones">Solo Comisiones (%)</option>
+                                    </select>
+                                </div>
+                                <div class="pt-1 sm:pt-4">
+                                    <label class="inline-flex items-center gap-2 cursor-pointer select-none text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl w-full">
+                                        <input type="checkbox" id="liq-incluir-novedades" onchange="recalcActiveLiquidacionModal(true)" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500">
+                                        <span>Incluir novedades pendientes (adelantos / reintegros)</span>
+                                    </label>
+                                </div>
+                            </div>
+                            <div id="liq-overlap-info" class="hidden text-[11px] p-2.5 rounded-lg border"></div>
                         </div>
 
                         <!-- CBU / Banco -->
@@ -3592,7 +3696,7 @@
                         Cancelar
                     </button>
                     <button type="submit" id="btn-confirmar-liq-individual" class="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-md hover:shadow-lg transition-all flex items-center gap-2 cursor-pointer">
-                        <i class="fa-solid fa-lock text-sm"></i> Confirmar & Registrar Liquidación
+                        <i class="fa-solid fa-lock text-sm"></i> Confirmar & Registrar Sueldo
                     </button>
                 </div>
             </form>
@@ -3696,7 +3800,15 @@
                     <textarea id="o-detalle" rows="3" required placeholder="Ej. 1000 Litros Gasoil Grado 3 / 4 Cubiertas 295/80 R22.5 Marca Bridgestone..." class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy"></textarea>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <div class="bg-amber-50 border border-amber-200 p-3 rounded-xl space-y-2">
+                    <label class="flex items-center gap-2 cursor-pointer font-bold text-amber-950 text-xs">
+                        <input type="checkbox" id="o-importe-pendiente" onchange="toggleOrdenCompraSinMonto()" class="rounded text-amber focus:ring-amber w-4 h-4">
+                        <span><i class="fa-solid fa-hourglass-half text-amber mr-1"></i> Emitir sin monto (importe pendiente hasta recibir factura del proveedor)</span>
+                    </label>
+                    <p class="text-[11px] text-amber-900/80">La orden se podrá emitir, imprimir en PDF y enviar al proveedor sin monto cerrado. Luego podrás completar el importe sobre esta misma orden para habilitar el pago.</p>
+                </div>
+
+                <div id="o-montos-grid" class="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
                     <div>
                         <label class="font-bold text-slate-700 block mb-1">Subtotal Neto ($) *</label>
                         <input type="number" step="0.01" min="0.01" id="o-neto" onkeydown="if(event.key==='-'||event.key==='e'||event.key==='E')event.preventDefault();" oninput="if(parseFloat(this.value)<0)this.value=''; calcOrdenCompraTotal();" required placeholder="0.00" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-bold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
@@ -3720,9 +3832,15 @@
                     </div>
                 </div>
 
-                <div>
-                    <label class="font-bold text-slate-700 block mb-1">Observaciones</label>
-                    <input type="text" id="o-observaciones" placeholder="Instrucciones de entrega, remito..." class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="font-bold text-slate-700 block mb-1">N° Factura del Proveedor (opcional)</label>
+                        <input type="text" id="o-nro-factura-prov" placeholder="Ej: 0001-00004521" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+                    <div>
+                        <label class="font-bold text-slate-700 block mb-1">Observaciones</label>
+                        <input type="text" id="o-observaciones" placeholder="Instrucciones de entrega, remito..." class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
+                    </div>
                 </div>
 
                 <div class="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
@@ -3785,6 +3903,12 @@
                         <div id="pago-saldo-favor-detail-msg" class="text-[11px] text-emerald-800 font-medium leading-relaxed">
                             Este proveedor posee un saldo a favor a crédito de tu empresa. La cuenta corriente compensará automáticamente este valor contra la compra.
                         </div>
+                    </div>
+
+                    <!-- N° Factura del Proveedor -->
+                    <div>
+                        <label class="font-bold text-slate-700 block mb-1">N° Factura del Proveedor (opcional)</label>
+                        <input type="text" id="pago-nro-comprobante" placeholder="Ej: 0001-00004521 (conserva guiones y ceros)" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
                     </div>
 
                     <!-- Treasury Account Selection for Order Payment -->
@@ -3894,6 +4018,198 @@
                     <button type="submit" id="btn-submit-pago-oc" class="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow transition-all flex items-center gap-1.5 cursor-pointer">
                         <i class="fa-solid fa-check"></i> Confirmar Pago
                     </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Enviar Orden de Compra por Email -->
+    <div id="modal-send-oc-email" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 class="text-base font-bold text-navy flex items-center gap-2">
+                    <i class="fa-solid fa-envelope text-sky-600"></i> Enviar Orden de Compra por Correo
+                </h3>
+                <button type="button" onclick="closeModal('modal-send-oc-email')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+            <form id="form-send-oc-email" onsubmit="submitSendOcEmail(event)" class="space-y-3 text-xs">
+                <input type="hidden" id="oc-email-oid" value="">
+                <div>
+                    <label class="font-bold text-slate-700 block mb-1">Correo del Proveedor *</label>
+                    <input type="email" id="oc-email-to" required placeholder="proveedor@empresa.com" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold outline-none focus:ring-2 focus:ring-navy">
+                </div>
+                <div>
+                    <label class="font-bold text-slate-700 block mb-1">Asunto *</label>
+                    <input type="text" id="oc-email-subject" required class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold outline-none focus:ring-2 focus:ring-navy">
+                </div>
+                <div>
+                    <label class="font-bold text-slate-700 block mb-1">Mensaje</label>
+                    <textarea id="oc-email-message" rows="4" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-medium outline-none focus:ring-2 focus:ring-navy"></textarea>
+                </div>
+                <p class="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
+                    <i class="fa-solid fa-paperclip mr-1"></i> El PDF de la Orden de Compra se generará y adjuntará automáticamente.
+                </p>
+                <div class="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button type="button" onclick="closeModal('modal-send-oc-email')" class="px-4 py-2 font-bold text-slate-500 cursor-pointer">Cancelar</button>
+                    <button type="submit" class="bg-sky-600 hover:bg-sky-700 text-white font-bold px-5 py-2 rounded-xl shadow cursor-pointer">
+                        <i class="fa-solid fa-paper-plane mr-1"></i> Enviar Orden PDF
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Movimientos de Tesorería por Cuenta y Rango de Fechas (Punto 5) -->
+    <div id="modal-movimientos-tesoreria" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-4xl w-full p-6 space-y-4 max-h-[92vh] flex flex-col">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3 shrink-0">
+                <div>
+                    <h3 class="text-base font-bold text-navy flex items-center gap-2">
+                        <i class="fa-solid fa-list-check text-indigo-600"></i> Movimientos de Tesorería por Cuenta
+                    </h3>
+                    <p class="text-xs text-slate-500">Consultá y descargá cobros, pagos y transferencias internas por cuenta y período.</p>
+                </div>
+                <button type="button" onclick="closeModal('modal-movimientos-tesoreria')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs shrink-0">
+                <div class="sm:col-span-2">
+                    <label class="font-bold text-slate-700 block mb-1">Cuenta de Tesorería *</label>
+                    <select id="tes-mov-cuenta" onchange="loadMovimientosTesoreriaPreview()" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-bold text-navy outline-none focus:ring-2 focus:ring-navy"></select>
+                </div>
+                <div>
+                    <label class="font-bold text-slate-700 block mb-1">Mes Completo (rápido)</label>
+                    <input type="month" id="tes-mov-mes" onchange="onMovimientosTesMesChanged()" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                </div>
+                <div class="flex items-end">
+                    <button type="button" onclick="downloadMovimientosTesoreriaExcel()" class="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-2 rounded-lg shadow cursor-pointer flex items-center justify-center gap-1.5">
+                        <i class="fa-solid fa-file-excel"></i> Descargar Excel
+                    </button>
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="font-bold text-slate-700 block mb-1">Fecha Desde</label>
+                    <input type="date" id="tes-mov-desde" onchange="loadMovimientosTesoreriaPreview()" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="font-bold text-slate-700 block mb-1">Fecha Hasta</label>
+                    <input type="date" id="tes-mov-hasta" onchange="loadMovimientosTesoreriaPreview()" class="w-full p-2 bg-white border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                </div>
+            </div>
+
+            <div id="tes-mov-kpis" class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs shrink-0">
+                <div class="bg-slate-50 p-2.5 rounded-xl border border-slate-200"><span class="text-slate-500 block">Saldo Anterior</span><b id="tes-mov-saldo-ant" class="text-navy text-sm">$0.00</b></div>
+                <div class="bg-emerald-50 p-2.5 rounded-xl border border-emerald-200"><span class="text-emerald-700 block">Entradas</span><b id="tes-mov-entradas" class="text-emerald-700 text-sm">$0.00</b></div>
+                <div class="bg-rose-50 p-2.5 rounded-xl border border-rose-200"><span class="text-rose-700 block">Salidas</span><b id="tes-mov-salidas" class="text-rose-700 text-sm">$0.00</b></div>
+                <div class="bg-indigo-50 p-2.5 rounded-xl border border-indigo-200"><span class="text-indigo-700 block">Saldo Final</span><b id="tes-mov-saldo-fin" class="text-navy text-sm">$0.00</b></div>
+            </div>
+
+            <div class="flex-1 overflow-y-auto border border-slate-200 rounded-xl">
+                <table class="w-full text-left text-xs">
+                    <thead class="bg-slate-100 text-slate-600 uppercase text-[10px] sticky top-0">
+                        <tr>
+                            <th class="px-3 py-2">Fecha</th>
+                            <th class="px-3 py-2">Ref.</th>
+                            <th class="px-3 py-2">Concepto</th>
+                            <th class="px-3 py-2">Tipo</th>
+                            <th class="px-3 py-2">Origen</th>
+                            <th class="px-3 py-2">Destino</th>
+                            <th class="px-3 py-2 text-right">Importe ($)</th>
+                            <th class="px-3 py-2 text-right">Saldo ($)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tbody-tes-movimientos" class="divide-y divide-slate-100"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Compensar Deuda de Proveedor con Factura de Cliente (Punto 7) -->
+    <div id="modal-compensacion-cc" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                    <h3 class="text-base font-bold text-navy flex items-center gap-2">
+                        <i class="fa-solid fa-scale-balanced text-indigo-600"></i> Compensar Deuda Proveedor vs Factura Cliente
+                    </h3>
+                    <p class="text-xs text-slate-500 mt-0.5">Reduce ambos pendientes por el mismo importe en Cuentas Corrientes, sin entrada ni salida en Tesorería.</p>
+                </div>
+                <button type="button" onclick="closeModal('modal-compensacion-cc')" class="text-slate-400 hover:text-slate-600 text-xl font-bold cursor-pointer">&times;</button>
+            </div>
+
+            <form id="form-compensacion-cc" onsubmit="submitCompensacionCC(event)" class="space-y-4 text-xs">
+                <div id="comp-suggested-box" class="hidden bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-2">
+                    <div class="font-bold text-emerald-900 flex items-center gap-1.5">
+                        <i class="fa-solid fa-wand-magic-sparkles text-emerald-600"></i> Terceros coincidentes detectados (mismo CUIT o razón social):
+                    </div>
+                    <div id="comp-suggested-list" class="flex flex-wrap gap-2"></div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <!-- Lado Cliente -->
+                    <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                        <h4 class="font-bold text-navy uppercase tracking-wide text-[11px]"><i class="fa-solid fa-file-invoice-dollar text-emerald-600 mr-1"></i> Factura a Cobrar (Cliente)</h4>
+                        <div>
+                            <label class="font-semibold text-slate-700 block mb-1">Cliente *</label>
+                            <select id="comp-cliente" onchange="onCompClienteChanged()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-bold text-slate-800"></select>
+                        </div>
+                        <div>
+                            <label class="font-semibold text-slate-700 block mb-1">Factura Pendiente *</label>
+                            <select id="comp-factura" onchange="updateCompensacionPreview()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-semibold text-slate-800"></select>
+                        </div>
+                        <div class="flex justify-between text-[11px] pt-1 border-t border-slate-200">
+                            <span class="text-slate-500">Pendiente actual:</span>
+                            <b id="comp-pend-cli" class="text-rose-700">$0.00</b>
+                        </div>
+                    </div>
+
+                    <!-- Lado Proveedor -->
+                    <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                        <h4 class="font-bold text-navy uppercase tracking-wide text-[11px]"><i class="fa-solid fa-cart-shopping text-amber mr-1"></i> Deuda a Pagar (Proveedor)</h4>
+                        <div>
+                            <label class="font-semibold text-slate-700 block mb-1">Proveedor *</label>
+                            <select id="comp-proveedor" onchange="onCompProveedorChanged()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-bold text-slate-800"></select>
+                        </div>
+                        <div>
+                            <label class="font-semibold text-slate-700 block mb-1">Deuda / Orden Pendiente *</label>
+                            <select id="comp-deuda" onchange="updateCompensacionPreview()" required class="w-full p-2 bg-white border border-slate-200 rounded-lg font-semibold text-slate-800"></select>
+                        </div>
+                        <div class="flex justify-between text-[11px] pt-1 border-t border-slate-200">
+                            <span class="text-slate-500">Pendiente actual:</span>
+                            <b id="comp-pend-prov" class="text-rose-700">$0.00</b>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-indigo-50/70 p-3.5 rounded-xl border border-indigo-200">
+                    <div>
+                        <label class="font-bold text-indigo-950 block mb-1">Máximo Compensable</label>
+                        <div id="comp-max-lbl" class="p-2 bg-white border border-indigo-200 rounded-lg font-black text-indigo-700 text-sm">$0.00</div>
+                    </div>
+                    <div>
+                        <label class="font-bold text-indigo-950 block mb-1">Importe a Compensar ($) *</label>
+                        <input type="number" step="0.01" min="0.01" id="comp-monto" oninput="updateCompensacionPreview()" required class="w-full p-2 bg-white border border-indigo-300 rounded-lg font-black text-navy text-sm outline-none focus:ring-2 focus:ring-indigo-500">
+                    </div>
+                    <div>
+                        <label class="font-bold text-indigo-950 block mb-1">Fecha *</label>
+                        <input type="date" id="comp-fecha" required class="w-full p-2 bg-white border border-indigo-200 rounded-lg font-semibold">
+                    </div>
+                </div>
+
+                <div id="comp-result-preview" class="hidden bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs"></div>
+
+                <div>
+                    <label class="font-semibold text-slate-700 block mb-1">Observaciones</label>
+                    <input type="text" id="comp-obs" placeholder="Ej: Cruce de cuentas acordado con el tercero..." class="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+
+                <div class="flex items-center justify-between pt-3 border-t border-slate-100">
+                    <span class="text-[11px] font-semibold text-emerald-700"><i class="fa-solid fa-shield-halved mr-1"></i>No genera movimiento en Tesorería.</span>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="closeModal('modal-compensacion-cc')" class="px-4 py-2 font-bold text-slate-500 cursor-pointer">Cancelar</button>
+                        <button type="submit" id="btn-submit-compensacion" class="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-5 py-2 rounded-xl shadow cursor-pointer">
+                            <i class="fa-solid fa-check mr-1"></i> Confirmar Compensación
+                        </button>
+                    </div>
                 </div>
             </form>
         </div>
@@ -4983,19 +5299,19 @@
     </div>
 
     <!-- ECONCATIVO Modular Application Scripts -->
-    <script src="/static/js/core.js?v=supabase_v44"></script>
+    <script src="/static/js/core.js?v=supabase_v47"></script>
     <script src="/static/js/dashboard.js?v=supabase_v35"></script>
-    <script src="/static/js/maestros.js?v=supabase_v41"></script>
+    <script src="/static/js/maestros.js?v=supabase_v47"></script>
     <script src="/static/js/presupuestos.js?v=supabase_v43"></script>
-    <script src="/static/js/viajes.js?v=supabase_v44"></script>
-    <script src="/static/js/facturacion.js?v=supabase_v46"></script>
-    <script src="/static/js/ingresos.js?v=supabase_v43"></script>
-    <script src="/static/js/egresos.js?v=supabase_v43"></script>
-    <script src="/static/js/ordenes_compra.js?v=supabase_v36"></script>
+    <script src="/static/js/viajes.js?v=supabase_v48"></script>
+    <script src="/static/js/facturacion.js?v=supabase_v47"></script>
+    <script src="/static/js/ingresos.js?v=supabase_v47"></script>
+    <script src="/static/js/egresos.js?v=supabase_v48"></script>
+    <script src="/static/js/ordenes_compra.js?v=supabase_v47"></script>
     <script src="/static/js/cheques.js?v=supabase_v43"></script>
-    <script src="/static/js/liquidaciones.js?v=supabase_v36"></script>
-    <script src="/static/js/cuentas_corrientes.js?v=supabase_v35"></script>
-    <script src="/static/js/tesoreria.js?v=supabase_v43"></script>
+    <script src="/static/js/liquidaciones.js?v=supabase_v47"></script>
+    <script src="/static/js/cuentas_corrientes.js?v=supabase_v47"></script>
+    <script src="/static/js/tesoreria.js?v=supabase_v47"></script>
     <script src="/static/js/init.js?v=supabase_v35"></script>
     <script>
         document.addEventListener('DOMContentLoaded', function() {

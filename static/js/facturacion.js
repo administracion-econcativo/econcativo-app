@@ -95,10 +95,13 @@ function renderFacturacionTable(rows) {
         const st = str(getRowProp(r, ['Estado cobro'])).trim().toUpperCase();
 
         const obs = str(getRowProp(r, ['Observaciones']) || '');
-        let assocViajeId = '';
+        const linkedOps = [];
         if (obs.includes('Operación origen:')) {
-            assocViajeId = obs.split('Operación origen:')[1].trim().split(' ')[0];
+            const rawOps = obs.split('Operación origen:')[1].split('|')[0];
+            const matches = rawOps.match(/(?:VIA|SRV)-\d+/g);
+            if (matches) linkedOps.push(...matches);
         }
+        const assocViajeId = linkedOps.find(op => op.startsWith('VIA-')) || linkedOps[0] || '';
 
         const tipoComp = str(getRowProp(r, ['Tipo comprobante'])).trim();
         const isNoFiscal = nroFactura.toUpperCase().includes('COMPROBANTE-INTERNO') || tipoComp.includes('No Fiscal') || st.includes('NO FISCAL');
@@ -110,10 +113,36 @@ function renderFacturacionTable(rows) {
 
         const isTransferredToIngresos = st === 'PENDIENTE MEDIO DE PAGO' || st === 'COBRADO' || st.includes('COBRADO') || st.includes('PARCIAL');
 
+        const impCobrado = parseFloat(getRowProp(r, ['Importe cobrado', 'importe_cobrado']) || 0);
+        const effCobrado = parseFloat(r['Cobrado efectivo'] || 0);
+        const montoComp = parseFloat(getRowProp(r, ['Monto compensado', 'monto_compensado']) || 0);
+        const idAcuerdo = str(getRowProp(r, ['ID acuerdo', 'id_acuerdo'])).trim().toUpperCase();
+        const hasCobros = Boolean(
+            r.tiene_cobros === true ||
+            impCobrado > 0.01 ||
+            effCobrado > 0.01 ||
+            montoComp > 0.01 ||
+            st.includes('COBRADO') ||
+            st.includes('PARCIAL') ||
+            idAcuerdo.startsWith('REC-')
+        );
+
+        let rawItems = r.items_json || r['Items JSON'] || [];
+        if (typeof rawItems === 'string') {
+            try { rawItems = JSON.parse(rawItems); } catch (_) { rawItems = []; }
+        }
+        const itemsCount = Array.isArray(rawItems) ? rawItems.length : 0;
+
         let rowBgClass = 'hover:bg-slate-50 border-slate-100';
         let nroDisplay = '';
         let statusBadge = '';
         let actionBtn = '';
+
+        const detailBtn = `<button onclick="verDetalleFactura('${iid}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-1 rounded text-[11px] border border-slate-200 shadow-sm transition-all cursor-pointer" title="Ver detalle${itemsCount > 1 ? ' (' + itemsCount + ' renglones)' : ''}"><i class="fa-solid fa-eye"></i>${itemsCount > 1 ? ` (${itemsCount})` : ''}</button>`;
+
+        const editBtn = hasCobros
+            ? `<button type="button" disabled class="inline-flex items-center gap-1 bg-slate-100 text-slate-400 font-bold px-2 py-1 rounded text-[11px] border border-slate-200 cursor-not-allowed" title="Edición bloqueada: esta factura ya registra cobros o imputaciones"><i class="fa-solid fa-lock"></i> Editar</button>`
+            : `<button onclick="editarFactura('${iid}')" class="inline-flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold px-2 py-1 rounded text-[11px] border border-indigo-200 shadow-sm transition-all cursor-pointer" title="Editar factura impaga"><i class="fa-solid fa-pen-to-square"></i> Editar</button>`;
 
         let pdfResumenBtn = '';
         if (assocViajeId.startsWith('VIA-')) {
@@ -130,6 +159,8 @@ function renderFacturacionTable(rows) {
             nroDisplay = `<span class="bg-purple-100 text-purple-900 text-[10px] font-bold px-2 py-0.5 rounded border border-purple-200 uppercase"><i class="fa-solid fa-file-shield mr-1"></i>COMPROBANTE INTERNO</span>`;
             statusBadge = `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-1 rounded-full"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i>No Fiscal (En Ingresos)</span>`;
             actionBtn = `
+                ${detailBtn}
+                ${editBtn}
                 ${pdfResumenBtn}
                 ${emailBtn}
                 <span class="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded" title="Transferido a la pestaña Ingresos">
@@ -142,6 +173,8 @@ function renderFacturacionTable(rows) {
             nroDisplay = `<span class="bg-purple-100 text-purple-900 text-[10px] font-bold px-2 py-0.5 rounded border border-purple-200 uppercase"><i class="fa-solid fa-file-shield mr-1"></i>COMPROBANTE INTERNO</span>`;
             statusBadge = `<span class="bg-purple-600 text-white text-[9px] px-2 py-0.5 rounded font-bold uppercase shadow-sm"><i class="fa-solid fa-circle-check mr-1"></i>No Fiscal (Cobro Pendiente)</span>`;
             actionBtn = `
+                ${detailBtn}
+                ${editBtn}
                 ${pdfResumenBtn}
                 ${emailBtn}
                 <button onclick="marcarComoCobrado('${iid}')" class="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-[11px] shadow-sm transition-all cursor-pointer" title="Registrar Medios de Pago (Efectivo, Transferencia, Cheques)">
@@ -154,6 +187,7 @@ function renderFacturacionTable(rows) {
             nroDisplay = `<span class="bg-amber-200 text-amber-950 text-[10px] font-bold px-2 py-0.5 rounded border border-amber-300 uppercase"><i class="fa-solid fa-clock mr-1"></i>PENDIENTE ARCA</span>`;
             statusBadge = `<span class="bg-amber-500 text-white text-[9px] px-2 py-0.5 rounded font-bold uppercase shadow-sm"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Pendiente ARCA</span>`;
             actionBtn = `
+                ${detailBtn}
                 ${pdfResumenBtn}
                 ${emailBtn}
                 <button onclick="completarFacturacionData('${iid}')" class="inline-flex items-center gap-1 bg-amber hover:bg-amber-dark text-white font-bold px-2.5 py-1 rounded text-[11px] shadow transition-all cursor-pointer" title="Cargar Número de Factura ARCA y fecha de emisión">
@@ -166,6 +200,8 @@ function renderFacturacionTable(rows) {
             nroDisplay = `<span class="font-bold text-slate-800">${nroFactura}</span>`;
             statusBadge = `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold px-2.5 py-1 rounded-full"><i class="fa-solid fa-circle-check text-emerald-600 mr-1"></i>Facturado & Transferido</span>`;
             actionBtn = `
+                ${detailBtn}
+                ${editBtn}
                 ${pdfResumenBtn}
                 ${emailBtn}
                 <span class="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded" title="Transferido a la pestaña Ingresos">
@@ -178,6 +214,8 @@ function renderFacturacionTable(rows) {
             nroDisplay = `<span class="font-bold text-slate-800">${nroFactura}</span>`;
             statusBadge = `<span class="bg-amber-100 text-amber-800 border border-amber-300 text-[10px] font-bold px-2.5 py-1 rounded-full"><i class="fa-solid fa-clock mr-1"></i>Factura Emitida</span>`;
             actionBtn = `
+                ${detailBtn}
+                ${editBtn}
                 ${pdfResumenBtn}
                 ${emailBtn}
                 <button onclick="transferirAIngresos('${iid}')" class="inline-flex items-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-2.5 py-1 rounded text-[11px] shadow-sm transition-all cursor-pointer" title="Transferir a la pestaña Ingresos para registrar los medios de pago">
@@ -188,10 +226,11 @@ function renderFacturacionTable(rows) {
         }
 
         const tipoBadge = (tipoComp && !isNoFiscal) ? `<span class="block text-[10px] text-slate-500 font-semibold tracking-wide uppercase">${tipoComp}</span>` : '';
+        const opsTag = linkedOps.length > 0 ? `<span class="block text-[10px] text-indigo-600 font-bold">${linkedOps.join(', ')}</span>` : '';
 
         return `
             <tr class="${rowBgClass} border-b transition-all text-xs">
-                <td class="px-3 py-2.5 font-bold ${isPendingBilling ? 'text-amber-950' : 'text-navy'} whitespace-nowrap">${iid}</td>
+                <td class="px-3 py-2.5 font-bold ${isPendingBilling ? 'text-amber-950' : 'text-navy'} whitespace-nowrap">${iid}${opsTag}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap text-slate-600">${formatDateAR(fecha)}</td>
                 <td class="px-3 py-2.5 whitespace-nowrap">${nroDisplay}${tipoBadge}</td>
                 <td class="px-3 py-2.5 font-semibold text-slate-800">${cliente}</td>
@@ -397,7 +436,132 @@ async function confirmarEliminarFactura(iid) {
     });
 }
 
-// ==================== CARGAR FACTURA DIRECTA / HISTÓRICA ====================
+// ==================== DETALLE DE FACTURA (COMPATIBLE 1 O VARIOS RENGLONES) ====================
+function verDetalleFactura(iid) {
+    const target = (currentFacturacion || []).find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim())
+        || (typeof currentIngresos !== 'undefined' ? currentIngresos.find(r => str(getRowProp(r, ['ID ingreso', 'ID'])).trim() === str(iid).trim()) : null);
+    if (!target) return;
+
+    const nro = str(getRowProp(target, ['N° factura ARCA', 'Factura']) || '-');
+    const tipo = str(getRowProp(target, ['Tipo comprobante']) || '-');
+    const fecha = getRowProp(target, ['Fecha emisión', 'Fecha']) || '-';
+    const cliente = getRowProp(target, ['Cliente']) || '-';
+    const actividad = getRowProp(target, ['Actividad']) || '-';
+    const neto = parseFloat(getRowProp(target, ['Neto']) || 0);
+    const ivaPctRaw = target['IVA %'] !== undefined && target['IVA %'] !== '' ? target['IVA %'] : (target['iva_pct'] !== undefined ? target['iva_pct'] : 0);
+    const ivaPct = parseFloat(ivaPctRaw || 0);
+    const iva = parseFloat(getRowProp(target, ['IVA', 'iva']) || 0);
+    const total = parseFloat(getRowProp(target, ['Total']) || 0);
+    const cobrado = parseFloat(getRowProp(target, ['Importe cobrado', 'importe_cobrado']) || 0);
+    const compensado = parseFloat(getRowProp(target, ['Monto compensado', 'monto_compensado']) || 0);
+    const saldo = parseFloat(getRowProp(target, ['Saldo', 'saldo']) || 0);
+    const estado = getRowProp(target, ['Estado cobro']) || '-';
+    const obs = getRowProp(target, ['Observaciones']) || '';
+
+    let items = target.items_json || target['Items JSON'] || [];
+    if (typeof items === 'string') {
+        try { items = JSON.parse(items); } catch (_) { items = []; }
+    }
+    if (!Array.isArray(items) || !items.length) {
+        items = [{ tipo: 'General', actividad, descripcion: actividad, neto }];
+    }
+
+    const rowsHtml = items.map((it, idx) => {
+        const desc = it.descripcion || it.detalle_trabajo || it.actividad || '-';
+        const tipoLbl = it.tipo || 'General';
+        const opBadge = it.id_viaje ? `<span class="ml-1 bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded font-bold text-[10px]">${it.id_viaje}</span>` : '';
+        const extraInfo = [];
+        if (it.origen || it.destino) extraInfo.push(`${it.origen || '-'} → ${it.destino || '-'}`);
+        if (it.ubicacion) extraInfo.push(`Ubic: ${it.ubicacion}`);
+        if (it.chofer) extraInfo.push(`Chofer: ${it.chofer}`);
+        if (it.unidad) extraInfo.push(`Unidad: ${it.unidad}`);
+        if (it.km) extraInfo.push(`Km: ${it.km}`);
+        if (it.horas) extraInfo.push(`Hs: ${it.horas}`);
+        if (it.toneladas) extraInfo.push(`Tn: ${it.toneladas}`);
+        return `
+            <tr class="border-b border-slate-100">
+                <td class="px-2.5 py-2 text-slate-500 font-bold">#${idx + 1}</td>
+                <td class="px-2.5 py-2"><span class="bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded font-bold text-[10px]">${tipoLbl}</span>${opBadge}</td>
+                <td class="px-2.5 py-2 font-semibold text-slate-800">${desc}${extraInfo.length ? `<div class="text-[10px] text-slate-500 mt-0.5">${extraInfo.join(' · ')}</div>` : ''}</td>
+                <td class="px-2.5 py-2 text-right font-bold text-navy whitespace-nowrap">${formatARS(parseFloat(it.neto || 0))}</td>
+            </tr>
+        `;
+    }).join('');
+
+    document.getElementById('modal-df-title').innerHTML = `<i class="fa-solid fa-file-invoice text-amber"></i> Factura ${iid} · ${nro}`;
+    document.getElementById('modal-df-body').innerHTML = `
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <div><span class="text-slate-500 block">Cliente</span><b class="text-slate-800">${cliente}</b></div>
+            <div><span class="text-slate-500 block">Comprobante</span><b class="text-slate-800">${tipo} · ${nro}</b></div>
+            <div><span class="text-slate-500 block">Fecha Emisión</span><b class="text-slate-800">${formatDateAR(fecha)}</b></div>
+            <div><span class="text-slate-500 block">Estado</span><b class="text-navy">${estado}</b></div>
+            <div><span class="text-slate-500 block">Cobrado / Compensado</span><b class="text-emerald-700">${formatARS(cobrado)}${compensado > 0 ? ` (+ ${formatARS(compensado)} comp.)` : ''}</b></div>
+            <div><span class="text-slate-500 block">Saldo Pendiente</span><b class="${saldo > 0.01 ? 'text-rose-600' : 'text-emerald-700'}">${formatARS(saldo)}</b></div>
+        </div>
+        <div class="border border-slate-200 rounded-xl overflow-hidden">
+            <table class="w-full text-left text-xs">
+                <thead class="bg-slate-100 text-slate-600 text-[10px] uppercase">
+                    <tr>
+                        <th class="px-2.5 py-2">#</th>
+                        <th class="px-2.5 py-2">Tipo</th>
+                        <th class="px-2.5 py-2">Actividad / Descripción</th>
+                        <th class="px-2.5 py-2 text-right">Neto ($)</th>
+                    </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+            </table>
+        </div>
+        <div class="bg-navy/5 border border-navy/15 rounded-xl p-3 flex flex-wrap justify-between items-center gap-2">
+            <div>Subtotal Neto: <b class="text-navy">${formatARS(neto)}</b></div>
+            <div>IVA (${ivaPct}%): <b class="text-navy">${formatARS(iva)}</b></div>
+            <div class="text-sm">Total Comprobante: <b class="text-navy">${formatARS(total)}</b></div>
+        </div>
+        ${obs ? `<div class="text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-200"><b>Observaciones:</b> ${obs}</div>` : ''}
+    `;
+    openModal('modal-detalle-factura');
+}
+
+// ==================== CARGAR FACTURA DIRECTA / HISTÓRICA (MULTI-ACTIVIDAD + VIAJES/SERVICIOS) ====================
+let fdItems = [];
+let _fdLastEdited = 'neto';
+
+const FD_TRANSPORT_ACTIVITIES = (typeof TRANSPORT_ACTIVITIES !== 'undefined') ? TRANSPORT_ACTIVITIES : [
+    '492229 - TRANSPORTE AUTOMOTOR DE CARGAS A GRANEL',
+    '492290 - SERVICIO DE TRANSPORTE AUTOMOTOR DE CARGAS N.C.P.',
+    '521010 - SERVICIOS DE MANIPULACIÓN DE CARGA EN EL ÁMBITO TERRESTRE'
+];
+const FD_SERVICE_ACTIVITIES = (typeof SERVICE_ACTIVITIES !== 'undefined') ? SERVICE_ACTIVITIES : [
+    '452990 - MANTENIMIENTO Y REPARACIÓN DEL MOTOR N.C.P.; MECÁNICA INTEGRAL',
+    '466940 - VENTA AL POR MAYOR DE PRODUCTOS INTERMEDIOS N.C.P.',
+    '771190 - ALQUILER DE VEHÍCULOS AUTOMOTORES N.C.P. SIN CONDUCTOR NI OPERARIOS',
+    '960990 - SERVICIOS PERSONALES N.C.P.'
+];
+
+function _fdMakeDefaultItem(tipo = 'General') {
+    const isOp = !!document.getElementById('fd-crear-viaje')?.checked;
+    const effTipo = isOp ? (tipo === 'Servicio' ? 'Servicio' : 'Viaje') : 'General';
+    return {
+        uid: Date.now() + Math.floor(Math.random() * 10000),
+        tipo: effTipo,
+        generar_operacion: isOp && effTipo !== 'General',
+        actividad: effTipo === 'Viaje' ? FD_TRANSPORT_ACTIVITIES[0] : (effTipo === 'Servicio' ? FD_SERVICE_ACTIVITIES[0] : ''),
+        descripcion: '',
+        subtipo_granel: 'Cereales',
+        toneladas: '',
+        km: '',
+        horas: '',
+        origen: '',
+        destino: '',
+        ubicacion: '',
+        detalle_trabajo: '',
+        chofer: '',
+        unidad: '',
+        remito: '',
+        cpe: '',
+        neto: ''
+    };
+}
+
 function openNuevaFacturaDirectaModal() {
     const form = document.getElementById('form-factura-directa');
     if (form) form.reset();
@@ -412,6 +576,13 @@ function openNuevaFacturaDirectaModal() {
     const fTipo = document.getElementById('fd-tipo');
     if (fTipo) fTipo.value = 'Factura A';
 
+    const fNro = document.getElementById('fd-nro');
+    if (fNro) {
+        fNro.disabled = false;
+        fNro.required = true;
+        fNro.value = '';
+    }
+
     const fIvaPct = document.getElementById('fd-iva-pct');
     if (fIvaPct) fIvaPct.value = '21';
 
@@ -419,30 +590,14 @@ function openNuevaFacturaDirectaModal() {
     if (fEstadoCobro) fEstadoCobro.value = 'PENDIENTE';
 
     const fPreSaldo = document.getElementById('fd-pre-saldo-chk');
-    if (fPreSaldo) fPreSaldo.checked = true; // Por defecto protegido para no alterar saldo inicial
+    if (fPreSaldo) fPreSaldo.checked = true;
 
     const fCrearViaje = document.getElementById('fd-crear-viaje');
     if (fCrearViaje) fCrearViaje.checked = false;
 
-    // Toggle sections visibility
-    toggleFacturaDirectaViajeSection();
-    toggleFacturaDirectaCobroSection();
-
     // Populate dropdowns from masterLists
     if (window.masterLists && typeof populateSelect === 'function') {
         if (window.masterLists.clientes) populateSelect('fd-cliente', window.masterLists.clientes, 'Seleccionar Cliente...');
-        if (window.masterLists.empleados) populateSelect('fd-chofer', window.masterLists.empleados, 'Seleccionar Chofer (Opcional)...');
-        if (window.masterLists.unidades) {
-            populateSelect('fd-unidad', window.masterLists.unidades, 'Seleccionar Unidad (Opcional)...');
-            const uSelect = document.getElementById('fd-unidad');
-            if (uSelect && !uSelect.querySelector('option[value="Sin Unidad"]')) {
-                const optSin = document.createElement('option');
-                optSin.value = 'Sin Unidad';
-                optSin.textContent = '🚫 Sin Unidad / Solo Operario';
-                uSelect.insertBefore(optSin, uSelect.children[1] || null);
-            }
-        }
-        
         const ctaSel = document.getElementById('fd-cuenta-cobro');
         if (ctaSel && window.masterLists.cuentas_tesoreria) {
             const liquidAccs = window.masterLists.cuentas_tesoreria.filter(a => a.tipo !== 'Cheques');
@@ -450,27 +605,297 @@ function openNuevaFacturaDirectaModal() {
         }
     }
 
-    calcFacturaDirectaTotal();
+    fdItems = [_fdMakeDefaultItem('General')];
+    toggleFacturaDirectaCobroSection();
+    renderFacturaDirectaItems();
     openModal('modal-factura-directa');
 }
 
-let _fdLastEdited = 'neto';
+function onFacturaDirectaTipoChanged() {
+    const tipo = document.getElementById('fd-tipo')?.value || 'Factura A';
+    const nroEl = document.getElementById('fd-nro');
+    const ivaEl = document.getElementById('fd-iva-pct');
+    if (tipo.includes('No Fiscal') || tipo.includes('Sin Factura')) {
+        if (nroEl) {
+            nroEl.value = 'COMPROBANTE-INTERNO';
+            nroEl.required = false;
+        }
+        if (ivaEl) ivaEl.value = '0';
+    } else {
+        if (nroEl && nroEl.value === 'COMPROBANTE-INTERNO') {
+            nroEl.value = '';
+        }
+        if (nroEl) nroEl.required = true;
+    }
+    calcFacturaDirectaFromNeto();
+}
+
+function addFacturaDirectaItem(tipoDefault) {
+    const isOp = !!document.getElementById('fd-crear-viaje')?.checked;
+    fdItems.push(_fdMakeDefaultItem(isOp ? (tipoDefault || 'Viaje') : 'General'));
+    renderFacturaDirectaItems();
+}
+
+function removeFacturaDirectaItem(idx) {
+    if (fdItems.length <= 1) {
+        showToast("La factura debe tener al menos un renglón.", "warning");
+        return;
+    }
+    fdItems.splice(idx, 1);
+    renderFacturaDirectaItems();
+}
+
+function updateFacturaDirectaItemField(idx, field, val) {
+    if (!fdItems[idx]) return;
+    fdItems[idx][field] = val;
+    if (field === 'tipo') {
+        if (val === 'Viaje') {
+            fdItems[idx].generar_operacion = true;
+            if (!FD_TRANSPORT_ACTIVITIES.includes(fdItems[idx].actividad)) {
+                fdItems[idx].actividad = FD_TRANSPORT_ACTIVITIES[0];
+            }
+        } else if (val === 'Servicio') {
+            fdItems[idx].generar_operacion = true;
+            if (!FD_SERVICE_ACTIVITIES.includes(fdItems[idx].actividad)) {
+                fdItems[idx].actividad = FD_SERVICE_ACTIVITIES[0];
+            }
+        } else {
+            fdItems[idx].generar_operacion = false;
+        }
+        renderFacturaDirectaItems();
+        return;
+    }
+    if (field === 'actividad' && fdItems[idx].tipo === 'Viaje') {
+        renderFacturaDirectaItems();
+        return;
+    }
+    if (field === 'neto') {
+        calcFacturaDirectaFromNeto();
+    }
+}
+
+function _buildOptionsHtml(list, selectedVal, placeholder) {
+    let opts = `<option value="">${placeholder}</option>`;
+    (list || []).forEach(v => {
+        const val = typeof v === 'string' ? v : (v.nombre || v.razon_social || v.label || String(v));
+        const sel = String(val) === String(selectedVal || '') ? 'selected' : '';
+        opts += `<option value="${val.replace(/"/g, '&quot;')}" ${sel}>${val}</option>`;
+    });
+    return opts;
+}
+
+function renderFacturaDirectaItems() {
+    const container = document.getElementById('fd-items-container');
+    if (!container) return;
+    const crearOp = !!document.getElementById('fd-crear-viaje')?.checked;
+    const empleados = (window.masterLists && window.masterLists.empleados) || [];
+    const unidades = (window.masterLists && window.masterLists.unidades) || [];
+
+    container.innerHTML = fdItems.map((it, idx) => {
+        const removeBtn = fdItems.length > 1
+            ? `<button type="button" onclick="removeFacturaDirectaItem(${idx})" class="text-rose-500 hover:text-rose-700 font-bold text-xs cursor-pointer" title="Quitar renglón"><i class="fa-solid fa-trash-can"></i></button>`
+            : '';
+
+        if (!crearOp) {
+            return `
+                <div class="bg-white p-3 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div class="sm:col-span-8">
+                        <label class="font-semibold text-slate-700 text-[11px]">Renglón #${idx + 1} · Descripción / Actividad *</label>
+                        <input type="text" value="${(it.descripcion || it.actividad || '').replace(/"/g, '&quot;')}"
+                            oninput="updateFacturaDirectaItemField(${idx}, 'descripcion', this.value)"
+                            placeholder="Ej: Transporte de Cereal / Servicio de Maquinaria"
+                            required
+                            class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+                    <div class="sm:col-span-3">
+                        <label class="font-semibold text-slate-700 text-[11px]">Importe Neto ($) *</label>
+                        <input type="number" step="0.01" min="0.01" value="${it.neto !== '' ? it.neto : ''}"
+                            oninput="updateFacturaDirectaItemField(${idx}, 'neto', this.value)"
+                            placeholder="0.00" required
+                            class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-bold text-navy outline-none focus:ring-2 focus:ring-navy">
+                    </div>
+                    <div class="sm:col-span-1 flex justify-end pb-1.5">${removeBtn}</div>
+                </div>
+            `;
+        }
+
+        // Operational mode (Viaje / Servicio / Solo Factura) mirroring Presupuestos
+        const isViaje = it.tipo === 'Viaje';
+        const isServicio = it.tipo === 'Servicio';
+        const isGranel = isViaje && String(it.actividad || '').includes('492229');
+        const choferOpts = _buildOptionsHtml(empleados, it.chofer, 'Chofer (Opcional)...');
+        const unidadList = ['Sin Unidad', ...unidades.filter(u => u !== 'Sin Unidad')];
+        const unidadOpts = _buildOptionsHtml(unidadList, it.unidad, 'Unidad (Opcional)...');
+
+        let specificFields = '';
+        if (isViaje) {
+            const actOpts = FD_TRANSPORT_ACTIVITIES.map(a => `<option value="${a}" ${it.actividad === a ? 'selected' : ''}>${a}</option>`).join('');
+            specificFields = `
+                <div class="sm:col-span-2">
+                    <label class="font-semibold text-slate-700 text-[11px]">Actividad de Transporte *</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'actividad', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">
+                        ${actOpts}
+                    </select>
+                </div>
+                ${isGranel ? `
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Subtipo Granel</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'subtipo_granel', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">
+                        ${['Cereales', 'Bodoque', 'Basura', 'Otros', 'General'].map(s => `<option value="${s}" ${(it.subtipo_granel || 'Cereales') === s ? 'selected' : ''}>${s}</option>`).join('')}
+                    </select>
+                </div>` : ''}
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Chofer</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'chofer', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">${choferOpts}</select>
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Unidad / Camión</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'unidad', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">${unidadOpts}</select>
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Origen</label>
+                    <input type="text" value="${(it.origen || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'origen', this.value)" placeholder="Ej: Oncativo" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Destino</label>
+                    <input type="text" value="${(it.destino || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'destino', this.value)" placeholder="Ej: Rosario" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Km Recorridos</label>
+                    <input type="text" value="${(it.km || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'km', this.value)" placeholder="Ej: 420" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Toneladas</label>
+                    <input type="text" value="${(it.toneladas || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'toneladas', this.value)" placeholder="Ej: 30" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">N° Remito / CPE</label>
+                    <input type="text" value="${(it.remito || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'remito', this.value)" placeholder="Ej: 0001-00123" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div class="${isGranel ? 'sm:col-span-2' : 'sm:col-span-1'}">
+                    <label class="font-semibold text-slate-700 text-[11px]">Descripción / Carga</label>
+                    <input type="text" value="${(it.descripcion || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'descripcion', this.value)" placeholder="Detalle del viaje / carga" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+            `;
+        } else if (isServicio) {
+            const actOpts = FD_SERVICE_ACTIVITIES.map(a => `<option value="${a}" ${it.actividad === a ? 'selected' : ''}>${a}</option>`).join('');
+            specificFields = `
+                <div class="sm:col-span-2">
+                    <label class="font-semibold text-slate-700 text-[11px]">Actividad de Servicio *</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'actividad', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">
+                        ${actOpts}
+                    </select>
+                </div>
+                <div class="sm:col-span-2">
+                    <label class="font-semibold text-slate-700 text-[11px]">Detalle del Trabajo *</label>
+                    <input type="text" value="${(it.detalle_trabajo || it.descripcion || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'detalle_trabajo', this.value)" placeholder="Ej: Alquiler pala mecánica / Reparación motor" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Ubicación / Obra</label>
+                    <input type="text" value="${(it.ubicacion || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'ubicacion', this.value)" placeholder="Ej: Planta Oncativo" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Horas / Cantidad</label>
+                    <input type="text" value="${(it.horas || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'horas', this.value)" placeholder="Ej: 8 hs" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Operario / Chofer</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'chofer', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">${choferOpts}</select>
+                </div>
+                <div>
+                    <label class="font-semibold text-slate-700 text-[11px]">Unidad / Maquinaria</label>
+                    <select onchange="updateFacturaDirectaItemField(${idx}, 'unidad', this.value)" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg font-medium">${unidadOpts}</select>
+                </div>
+            `;
+        } else {
+            specificFields = `
+                <div class="sm:col-span-2">
+                    <label class="font-semibold text-slate-700 text-[11px]">Concepto (Solo Factura, sin registro operativo) *</label>
+                    <input type="text" value="${(it.descripcion || it.actividad || '').replace(/"/g, '&quot;')}" oninput="updateFacturaDirectaItemField(${idx}, 'descripcion', this.value)" placeholder="Descripción del concepto facturado" class="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg">
+                </div>
+            `;
+        }
+
+        const badgeColor = isViaje ? 'bg-blue-100 text-blue-800 border-blue-200' : (isServicio ? 'bg-purple-100 text-purple-800 border-purple-200' : 'bg-slate-100 text-slate-700 border-slate-200');
+        return `
+            <div class="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2.5 shadow-sm">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                    <div class="flex items-center gap-2">
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeColor}">Renglón #${idx + 1}</span>
+                        <select onchange="updateFacturaDirectaItemField(${idx}, 'tipo', this.value)" class="p-1.5 bg-slate-50 border border-slate-200 rounded-lg font-bold text-navy text-xs">
+                            <option value="Viaje" ${isViaje ? 'selected' : ''}>🚛 Viaje (crea VIA)</option>
+                            <option value="Servicio" ${isServicio ? 'selected' : ''}>🛠️ Servicio (crea SRV)</option>
+                            <option value="General" ${!isViaje && !isServicio ? 'selected' : ''}>📄 Solo Factura</option>
+                        </select>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <label class="font-bold text-slate-600 text-[11px]">Neto ($):</label>
+                        <input type="number" step="0.01" min="0.01" value="${it.neto !== '' ? it.neto : ''}"
+                            oninput="updateFacturaDirectaItemField(${idx}, 'neto', this.value)"
+                            placeholder="0.00" required
+                            class="w-32 p-1.5 bg-emerald-50 border border-emerald-300 rounded-lg font-black text-navy text-right outline-none focus:ring-2 focus:ring-emerald-500">
+                        ${removeBtn}
+                    </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    ${specificFields}
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    // Update operational summary badge
+    const opsBadge = document.getElementById('fd-ops-summary-badge');
+    if (opsBadge) {
+        if (crearOp) {
+            const nViajes = fdItems.filter(i => i.tipo === 'Viaje').length;
+            const nSrvs = fdItems.filter(i => i.tipo === 'Servicio').length;
+            const parts = [];
+            if (nViajes) parts.push(`${nViajes} Viaje${nViajes > 1 ? 's' : ''} (VIA)`);
+            if (nSrvs) parts.push(`${nSrvs} Servicio${nSrvs > 1 ? 's' : ''} (SRV)`);
+            opsBadge.innerHTML = parts.length
+                ? `<i class="fa-solid fa-link mr-1"></i> Se generarán vinculados como Facturados: ${parts.join(' + ')}`
+                : `<i class="fa-solid fa-info-circle mr-1"></i> Ningún renglón marcado como Viaje o Servicio.`;
+            opsBadge.classList.remove('hidden');
+        } else {
+            opsBadge.classList.add('hidden');
+        }
+    }
+
+    const totInput = document.getElementById('fd-total');
+    const totHint = document.getElementById('fd-total-hint');
+    if (totInput) {
+        totInput.readOnly = fdItems.length > 1;
+        totInput.classList.toggle('bg-slate-100', fdItems.length > 1);
+        totInput.classList.toggle('bg-white', fdItems.length <= 1);
+    }
+    if (totHint) {
+        totHint.innerText = fdItems.length > 1
+            ? `Suma automática de ${fdItems.length} renglones + IVA`
+            : 'Calcula automáticamente en ambas direcciones';
+    }
+
+    calcFacturaDirectaFromNeto();
+}
 
 function calcFacturaDirectaFromNeto() {
     _fdLastEdited = 'neto';
     const netoInput = document.getElementById('fd-neto');
     const totInput = document.getElementById('fd-total');
     const ivaEl = document.getElementById('fd-iva-calc');
-    const pct = parseFloat(document.getElementById('fd-iva-pct')?.value) || 0.0;
+    const rawPct = document.getElementById('fd-iva-pct')?.value;
+    const pct = parseFloat(rawPct) || 0.0;
 
-    const neto = parseFloat(netoInput?.value) || 0.0;
+    const neto = Math.round(fdItems.reduce((acc, it) => acc + (parseFloat(it.neto) || 0), 0) * 100) / 100;
+    if (netoInput) netoInput.value = neto.toFixed(2);
+
     if (neto <= 0) {
         if (totInput) totInput.value = '';
         if (ivaEl) ivaEl.innerText = '$0.00';
         return;
     }
 
-    const ivaAmt = Math.round(neto * (pct / 100.0) * 100) / 100;
+    const ivaAmt = pct === 0 ? 0.0 : Math.round(neto * (pct / 100.0) * 100) / 100;
     const total = Math.round((neto + ivaAmt) * 100) / 100;
 
     if (totInput) totInput.value = total.toFixed(2);
@@ -478,6 +903,7 @@ function calcFacturaDirectaFromNeto() {
 }
 
 function calcFacturaDirectaFromTotal() {
+    if (fdItems.length > 1) return;
     _fdLastEdited = 'total';
     const netoInput = document.getElementById('fd-neto');
     const totInput = document.getElementById('fd-total');
@@ -486,8 +912,9 @@ function calcFacturaDirectaFromTotal() {
 
     const total = parseFloat(totInput?.value) || 0.0;
     if (total <= 0) {
-        if (netoInput) netoInput.value = '';
+        if (netoInput) netoInput.value = '0.00';
         if (ivaEl) ivaEl.innerText = '$0.00';
+        if (fdItems[0]) fdItems[0].neto = '';
         return;
     }
 
@@ -499,11 +926,16 @@ function calcFacturaDirectaFromTotal() {
     }
 
     if (netoInput) netoInput.value = neto.toFixed(2);
+    if (fdItems[0]) {
+        fdItems[0].neto = neto.toFixed(2);
+        const firstNetoEl = document.querySelector('#fd-items-container input[type="number"]');
+        if (firstNetoEl) firstNetoEl.value = neto.toFixed(2);
+    }
     if (ivaEl) ivaEl.innerText = typeof formatARS === 'function' ? formatARS(ivaAmt) : `$${ivaAmt.toFixed(2)}`;
 }
 
 function onFacturaDirectaIvaChanged() {
-    if (_fdLastEdited === 'total') {
+    if (_fdLastEdited === 'total' && fdItems.length === 1) {
         calcFacturaDirectaFromTotal();
     } else {
         calcFacturaDirectaFromNeto();
@@ -515,14 +947,20 @@ function calcFacturaDirectaTotal() {
 }
 
 function toggleFacturaDirectaViajeSection() {
-    const chk = document.getElementById('fd-crear-viaje');
-    const sec = document.getElementById('fd-viaje-section');
-    if (!sec) return;
-    if (chk && chk.checked) {
-        sec.classList.remove('hidden');
-    } else {
-        sec.classList.add('hidden');
-    }
+    const isOp = !!document.getElementById('fd-crear-viaje')?.checked;
+    fdItems = fdItems.map(it => {
+        if (isOp) {
+            const t = (it.tipo === 'Viaje' || it.tipo === 'Servicio') ? it.tipo : 'Viaje';
+            return {
+                ...it,
+                tipo: t,
+                generar_operacion: true,
+                actividad: it.actividad || (t === 'Servicio' ? FD_SERVICE_ACTIVITIES[0] : FD_TRANSPORT_ACTIVITIES[0])
+            };
+        }
+        return { ...it, tipo: 'General', generar_operacion: false };
+    });
+    renderFacturaDirectaItems();
 }
 
 function toggleFacturaDirectaCobroSection() {
@@ -542,48 +980,63 @@ async function submitNuevaFacturaDirecta(e) {
 
     const cliente = (document.getElementById('fd-cliente')?.value || '').trim();
     const tipo = (document.getElementById('fd-tipo')?.value || 'Factura A').trim();
-    const nro = (document.getElementById('fd-nro')?.value || '').trim().toUpperCase();
+    const isNoFiscal = tipo.includes('No Fiscal') || tipo.includes('Sin Factura');
+    const nro = isNoFiscal ? 'COMPROBANTE-INTERNO' : (document.getElementById('fd-nro')?.value || '').trim().toUpperCase();
     const fecha = document.getElementById('fd-fecha')?.value || '';
-    const actividad = (document.getElementById('fd-actividad')?.value || '').trim() || 'Facturación Directa';
-    const neto = parseFloat(document.getElementById('fd-neto')?.value) || 0.0;
-    const total_input = parseFloat(document.getElementById('fd-total')?.value) || 0.0;
     const rawIvaPct = document.getElementById('fd-iva-pct')?.value;
     const iva_pct = parseFloat(rawIvaPct) || 0.0;
     const isExplicitZeroIva = rawIvaPct !== undefined && rawIvaPct !== null && String(rawIvaPct).trim() !== '' && Number(rawIvaPct) === 0;
-    const total_payload = isExplicitZeroIva
-        ? Math.round(neto * 100) / 100
-        : (total_input > 0 ? total_input : undefined);
     const obs = (document.getElementById('fd-obs')?.value || '').trim();
+    const crearViaje = !!document.getElementById('fd-crear-viaje')?.checked;
 
-    if (!cliente) {
-        showToast("Por favor seleccione un cliente.", "error");
-        return;
-    }
-    if (!nro) {
-        showToast("Por favor ingrese el N° de factura ARCA.", "error");
-        return;
-    }
-    if (!fecha) {
-        showToast("Por favor ingrese la fecha de emisión.", "error");
-        return;
-    }
+    if (!cliente) { showToast("Por favor seleccione un cliente.", "error"); return; }
+    if (!isNoFiscal && !nro) { showToast("Por favor ingrese el N° de factura ARCA.", "error"); return; }
+    if (!fecha) { showToast("Por favor ingrese la fecha de emisión.", "error"); return; }
     const fechaYear = parseInt(fecha.split("-")[0], 10);
     if (isNaN(fechaYear) || fechaYear < 1950 || fechaYear > 2099) {
         showToast("Año de fecha inválido. Ingrese un año entre 1950 y 2099.", "error");
         return;
     }
-    if (neto <= 0) {
-        showToast("El importe neto debe ser mayor a 0.", "error");
-        return;
+
+    const itemsPayload = [];
+    for (let i = 0; i < fdItems.length; i++) {
+        const it = fdItems[i];
+        const netoItem = Math.round((parseFloat(it.neto) || 0) * 100) / 100;
+        const desc = (it.descripcion || it.detalle_trabajo || it.actividad || '').trim();
+        if (!desc) {
+            showToast(`Completá la descripción o actividad del renglón #${i + 1}.`, "error");
+            return;
+        }
+        if (netoItem <= 0) {
+            showToast(`El importe neto del renglón #${i + 1} debe ser mayor a $0.`, "error");
+            return;
+        }
+        itemsPayload.push({
+            tipo: crearViaje ? (it.tipo || 'Viaje') : 'General',
+            generar_operacion: crearViaje && (it.tipo === 'Viaje' || it.tipo === 'Servicio'),
+            actividad: (it.actividad || desc).trim(),
+            descripcion: desc,
+            detalle_trabajo: (it.detalle_trabajo || '').trim(),
+            subtipo_granel: (it.subtipo_granel || '').trim(),
+            toneladas: (it.toneladas || '').trim(),
+            km: (it.km || '').trim(),
+            horas: (it.horas || '').trim(),
+            origen: (it.origen || '').trim(),
+            destino: (it.destino || '').trim(),
+            ubicacion: (it.ubicacion || '').trim(),
+            chofer: (it.chofer || '').trim(),
+            unidad: (it.unidad || '').trim(),
+            remito: (it.remito || '').trim(),
+            cpe: (it.cpe || '').trim(),
+            neto: netoItem
+        });
     }
 
-    const crearViaje = !!document.getElementById('fd-crear-viaje')?.checked;
-    const chofer = (document.getElementById('fd-chofer')?.value || '').trim();
-    const unidad = (document.getElementById('fd-unidad')?.value || '').trim();
-    const origen = (document.getElementById('fd-origen')?.value || '').trim();
-    const destino = (document.getElementById('fd-destino')?.value || '').trim();
-    const remito = (document.getElementById('fd-remito')?.value || '').trim();
-    const km = (document.getElementById('fd-km')?.value || '').trim();
+    const neto = Math.round(itemsPayload.reduce((acc, it) => acc + it.neto, 0) * 100) / 100;
+    const total_input = parseFloat(document.getElementById('fd-total')?.value) || 0.0;
+    const total_payload = isExplicitZeroIva
+        ? neto
+        : (itemsPayload.length === 1 && total_input > 0 ? total_input : undefined);
 
     const yaCobrado = document.getElementById('fd-estado-cobro')?.value === 'COBRADO';
     const fechaCobro = document.getElementById('fd-fecha-cobro')?.value || fecha;
@@ -595,7 +1048,6 @@ async function submitNuevaFacturaDirecta(e) {
         }
     }
     const medioCobro = document.getElementById('fd-cuenta-cobro')?.value || 'Banco Córdoba';
-    // Si pre-saldo está marcado, impacta_tesoreria = false (protección de tesorería activada)
     const preSaldoChecked = !!document.getElementById('fd-pre-saldo-chk')?.checked;
     const impactaTesoreria = yaCobrado ? !preSaldoChecked : false;
 
@@ -604,19 +1056,14 @@ async function submitNuevaFacturaDirecta(e) {
         tipo_comprobante: tipo,
         nro_factura: nro,
         fecha_emision: fecha,
-        actividad: actividad,
+        items: itemsPayload,
+        actividad: itemsPayload.length === 1 ? itemsPayload[0].descripcion : `Multi-Actividad (${itemsPayload.length} ítems)`,
         neto: neto,
         total: total_payload,
         iva_pct: iva_pct,
         sin_iva_explicito: isExplicitZeroIva,
         observaciones: obs,
-        crear_viaje: crearViaje,
-        chofer: chofer,
-        unidad: (unidad && unidad.toUpperCase() !== 'SIN UNIDAD') ? unidad : (chofer ? 'Sin Unidad' : 'POR ASIGNAR'),
-        origen: origen,
-        destino: destino,
-        remito: remito,
-        km_hs: km,
+        crear_viaje: crearViaje && itemsPayload.some(it => it.generar_operacion),
         ya_cobrado: yaCobrado,
         estado_cobro: yaCobrado ? 'COBRADO' : 'Pendiente de Cobro',
         fecha_cobro: yaCobrado ? fechaCobro : '',
@@ -640,9 +1087,11 @@ async function submitNuevaFacturaDirecta(e) {
             closeModal('modal-factura-directa');
             if (typeof loadFacturacionData === 'function') await loadFacturacionData();
             if (typeof loadIngresosData === 'function') await loadIngresosData();
-            if (crearViaje && typeof loadViajesData === 'function') await loadViajesData();
+            if (payload.crear_viaje && typeof loadViajesData === 'function') await loadViajesData();
             if (typeof loadTesoreriaData === 'function') await loadTesoreriaData();
-            showToast(json.message || `Factura ${nro} registrada exitosamente.`);
+            if (typeof loadCuentasCorrientesData === 'function') await loadCuentasCorrientesData();
+            const opsMsg = (json.viaje_ids && json.viaje_ids.length) ? ` | Operaciones vinculadas: ${json.viaje_ids.join(', ')}` : '';
+            showToast((json.message || `Factura ${nro} registrada exitosamente.`) + opsMsg);
         } else {
             if (guard && !guard.outcome) markGuardOutcome(guard, res.status >= 500 ? 'unconfirmed' : 'rejected');
             showToast("Error al guardar factura: " + (json.message || 'Error desconocido'), "error");

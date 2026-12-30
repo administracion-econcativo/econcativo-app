@@ -131,7 +131,7 @@ function showLiquidacionesTabLoader() {
                         <div class="w-10 h-10 rounded-full border-4 border-navy border-t-transparent animate-spin absolute top-0 left-0"></div>
                     </div>
                     <div class="text-xs font-semibold text-slate-500 animate-pulse tracking-wide">
-                        Calculando liquidaciones del período...
+                        Calculando sueldos del período...
                     </div>
                 </div>
             </td>
@@ -173,9 +173,9 @@ async function loadLiquidacionesTab() {
         const json = await res.json();
 
         if (json.status !== 'success' || !json.data.length) {
-            document.getElementById('tbody-tab-liquidaciones').innerHTML = `<tr><td colspan="12" class="p-6 text-center text-slate-400">Sin datos de liquidación para el período seleccionado.</td></tr>`;
+            document.getElementById('tbody-tab-liquidaciones').innerHTML = `<tr><td colspan="12" class="p-6 text-center text-slate-400">Sin datos de sueldos para el período seleccionado.</td></tr>`;
             document.getElementById('tab-liq-total-sum').innerText = formatARS(0);
-            document.getElementById('tab-liq-total-count').innerText = '0 choferes';
+            document.getElementById('tab-liq-total-count').innerText = '0 empleados';
             currentTabLiquidacionesData = [];
         } else {
             currentTabLiquidacionesData = json.data;
@@ -208,43 +208,21 @@ function filterLiquidacionesTabTable() {
 }
 
 function getLiquidacionConfirmadaEnPeriodo(item) {
-    if (!currentHistorialLiquidacionesData || !currentHistorialLiquidacionesData.length) return null;
-    const itemEid = String(item.id_empleado || '').trim().toLowerCase();
-    const itemPeriodo = (item.periodo_label || '').toLowerCase();
-    
-    const isQ1_item = itemPeriodo.includes('1ª') || itemPeriodo.includes('1a') || itemPeriodo.includes('1°') || itemPeriodo.includes('1º') || itemPeriodo.includes('1');
-    const isQ2_item = itemPeriodo.includes('2ª') || itemPeriodo.includes('2a') || itemPeriodo.includes('2°') || itemPeriodo.includes('2º') || itemPeriodo.includes('2');
-    
-    const dDesde = document.getElementById('filter-tab-liq-desde')?.value || '';
-    const filterMonthYear = dDesde ? dDesde.substring(0, 7) : '';
-
-    return currentHistorialLiquidacionesData.find(h => {
-        const hEid = String(h.id_empleado || '').trim().toLowerCase();
-        if (hEid !== itemEid) return false;
-        
-        const hPeriodo = (h.periodo_label || '').toLowerCase();
-        const isQ1_h = hPeriodo.includes('1ª') || hPeriodo.includes('1a') || hPeriodo.includes('1°') || hPeriodo.includes('1º') || hPeriodo.includes('1');
-        const isQ2_h = hPeriodo.includes('2ª') || hPeriodo.includes('2a') || hPeriodo.includes('2°') || hPeriodo.includes('2º') || hPeriodo.includes('2');
-        
-        const periodMatches = (isQ1_item && isQ1_h) || (isQ2_item && isQ2_h) || (hPeriodo === itemPeriodo);
-        if (!periodMatches) return false;
-
-        if (filterMonthYear && h.fecha_confirmacion) {
-            const confMonthYear = String(h.fecha_confirmacion).substring(0, 7);
-            if (filterMonthYear !== confMonthYear) return false;
-        }
-        
-        return true;
-    }) || null;
+    if (!item) return null;
+    if (item.ambos_liquidados) {
+        const ids = [].concat(item.fijo_liq_ids || [], item.comisiones_liq_ids || []);
+        return { id_liquidacion: ids[0] || 'LIQ' };
+    }
+    return null;
 }
 
 function isEmpleadoLiquidadoEnPeriodo(item) {
-    return !!getLiquidacionConfirmadaEnPeriodo(item);
+    return !!(item && item.ambos_liquidados);
 }
 
 function mostrarErrorEmpleadoYaLiquidado(nombre, periodo, liqId = '') {
     const idMsg = liqId ? ` (${liqId})` : '';
-    showToast(`El sueldo de ${nombre} ya fue liquidado para '${periodo}'${idMsg}. Si necesitás volver a liquidarlo por nuevos viajes o adelantos, podés hacer clic en 'Re-liquidar'.`, "warning", 6000);
+    showToast(`Tanto el sueldo fijo como las comisiones de ${nombre} ya fueron liquidados para '${periodo}'${idMsg}.`, "warning", 6000);
 }
 
 function renderLiquidacionesTabTable(data) {
@@ -254,9 +232,9 @@ function renderLiquidacionesTabTable(data) {
     const qVal = document.getElementById('filter-tab-liq-quincena') ? document.getElementById('filter-tab-liq-quincena').value : 'q1';
     const extraParams = getLiquidacionesDateRangeParams();
 
-    const totalSum = data.reduce((acc, item) => acc + item.sueldo_final, 0);
+    const totalSum = data.reduce((acc, item) => acc + (parseFloat(item.sueldo_final) || 0), 0);
     totalSumEl.innerText = formatARS(totalSum);
-    totalCountEl.innerText = `${data.length} choferes`;
+    totalCountEl.innerText = `${data.length} empleados`;
 
     if (!data.length) {
         tbody.innerHTML = `<tr><td colspan="12" class="p-6 text-center text-slate-400">Sin datos para el filtro seleccionado.</td></tr>`;
@@ -264,29 +242,41 @@ function renderLiquidacionesTabTable(data) {
     }
 
     tbody.innerHTML = data.map(item => {
-        const comisionBadge = item.comision_pct > 0 
-            ? `<span class="bg-emerald-100 text-emerald-800 font-bold px-2.5 py-1 rounded-full text-[11px] border border-emerald-200">${item.comision_pct}%</span>` 
+        const comisionBadge = item.comision_pct > 0
+            ? `<span class="bg-emerald-100 text-emerald-800 font-bold px-2.5 py-1 rounded-full text-[11px] border border-emerald-200">${item.comision_pct}%</span>`
             : `<span class="text-slate-400 font-medium">0%</span>`;
 
         const totReint = item.tot_reintegros || 0;
         const totDed = item.tot_deducciones || 0;
 
-        const reintDisp = totReint > 0 
-            ? `<span class="font-bold text-emerald-700">+${formatARS(totReint)}</span>` 
+        const reintDisp = totReint > 0
+            ? `<span class="font-bold text-emerald-700">+${formatARS(totReint)}</span>`
             : `<span class="text-slate-400">$0.00</span>`;
 
-        const dedDisp = totDed > 0 
-            ? `<span class="font-bold text-red-600">-${formatARS(totDed)}</span>` 
+        const dedDisp = totDed > 0
+            ? `<span class="font-bold text-red-600">-${formatARS(totDed)}</span>`
             : `<span class="text-slate-400">$0.00</span>`;
 
-        const liqExistente = getLiquidacionConfirmadaEnPeriodo(item);
-        const yaLiquidado = !!liqExistente;
+        const fijoLiq = !!item.fijo_liquidado;
+        const comLiq = !!item.comisiones_liquidado;
+        const comParcial = !!item.comisiones_parcial_superpuesto;
+        const ambosLiq = !!item.ambos_liquidados;
 
-        const estadoBadge = yaLiquidado
-            ? `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1 shadow-sm"><i class="fa-solid fa-lock text-emerald-600"></i> Liquidado</span>`
-            : `<span class="bg-amber-50 text-amber-800 border border-amber-300 font-bold px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1"><i class="fa-solid fa-clock text-amber-600"></i> Pendiente</span>`;
+        const badgeFijo = fijoLiq
+            ? `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold px-2 py-0.5 rounded-full text-[10px] inline-flex items-center gap-1" title="Sueldo fijo liquidado (${(item.fijo_liq_ids || []).join(', ')})"><i class="fa-solid fa-lock text-emerald-600"></i> Fijo ✓</span>`
+            : `<span class="bg-amber-50 text-amber-800 border border-amber-300 font-bold px-2 py-0.5 rounded-full text-[10px] inline-flex items-center gap-1"><i class="fa-solid fa-clock text-amber-600"></i> Fijo Pend.</span>`;
 
-        const accionesHtml = yaLiquidado
+        const badgeCom = comLiq
+            ? `<span class="bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold px-2 py-0.5 rounded-full text-[10px] inline-flex items-center gap-1" title="Comisiones liquidadas (${(item.comisiones_liq_ids || []).join(', ')})"><i class="fa-solid fa-lock text-emerald-600"></i> Comis. ✓</span>`
+            : (comParcial
+                ? `<span class="bg-blue-50 text-blue-800 border border-blue-300 font-bold px-2 py-0.5 rounded-full text-[10px] inline-flex items-center gap-1" title="Parte de las comisiones ya fue liquidada en una quincena superpuesta"><i class="fa-solid fa-circle-half-stroke text-blue-600"></i> Comis. Parcial</span>`
+                : `<span class="bg-amber-50 text-amber-800 border border-amber-300 font-bold px-2 py-0.5 rounded-full text-[10px] inline-flex items-center gap-1"><i class="fa-solid fa-clock text-amber-600"></i> Comis. Pend.</span>`);
+
+        const estadoBadge = `<div class="flex flex-col items-center gap-1">${badgeFijo}${badgeCom}</div>`;
+
+        const btnLabel = (fijoLiq && !comLiq) ? 'Liquidar Comisiones' : ((!fijoLiq && comLiq) ? 'Liquidar Fijo' : 'Liquidar Sueldo');
+
+        const accionesHtml = ambosLiq
             ? `
                 <div class="inline-flex items-center justify-end gap-1.5">
                     <button onclick="verDesgloseLiquidacion('${item.id_empleado}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer" title="Ver desglose detallado">
@@ -295,8 +285,8 @@ function renderLiquidacionesTabTable(data) {
                     <a href="/api/liquidaciones/${item.id_empleado}/pdf?quincena=${qVal}${extraParams}" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-2.5 py-1.5 rounded-lg text-xs border border-red-200 shadow-sm transition-all" title="Descargar Recibo PDF">
                         <i class="fa-solid fa-file-pdf"></i> Recibo
                     </a>
-                    <span class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 font-bold px-3 py-1.5 rounded-lg text-xs border border-emerald-200 shadow-sm" title="Liquidación ya confirmada para este período">
-                        <i class="fa-solid fa-circle-check text-emerald-500"></i> Liquidado
+                    <span class="inline-flex items-center gap-1 bg-emerald-50 text-emerald-700 font-bold px-3 py-1.5 rounded-lg text-xs border border-emerald-200 shadow-sm" title="Sueldo fijo y comisiones ya liquidados para este período">
+                        <i class="fa-solid fa-circle-check text-emerald-500"></i> Completo
                     </span>
                 </div>
             `
@@ -305,11 +295,19 @@ function renderLiquidacionesTabTable(data) {
                     <button onclick="verDesgloseLiquidacion('${item.id_empleado}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer" title="Ver desglose detallado">
                         <i class="fa-solid fa-list-check"></i> Desglose
                     </button>
-                    <button onclick="abrirModalLiquidarEmpleado('${item.id_empleado}')" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3.5 py-1.5 rounded-lg text-xs shadow-sm hover:shadow transition-all cursor-pointer" title="Liquidar sueldo de este empleado">
-                        <i class="fa-solid fa-hand-holding-dollar"></i> Liquidar Sueldo
+                    <button onclick="abrirModalLiquidarEmpleado('${item.id_empleado}')" class="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3.5 py-1.5 rounded-lg text-xs shadow-sm hover:shadow transition-all cursor-pointer" title="Liquidar sueldo fijo, comisiones o ambos">
+                        <i class="fa-solid fa-hand-holding-dollar"></i> ${btnLabel}
                     </button>
                 </div>
             `;
+
+        const baseCell = fijoLiq
+            ? `<span class="line-through text-slate-400">${formatARS(item.sueldo_fijo_base)}</span><span class="text-[10px] text-emerald-700 font-bold block">Ya liquidado</span>`
+            : `${formatARS(item.sueldo_fijo_base)} <span class="text-[10px] text-slate-400 font-normal block">(Mes: ${formatARS(item.sueldo_fijo_mensual)})</span>`;
+
+        const comCell = comLiq
+            ? `<span class="text-slate-400">${formatARS(0)}</span><span class="text-[10px] text-emerald-700 font-bold block">Ya liq.: ${formatARS(item.total_comisiones_ya_liquidadas || 0)}</span>`
+            : `${formatARS(item.total_comisiones)}${(item.total_comisiones_ya_liquidadas || 0) > 0 ? `<span class="text-[10px] text-blue-700 font-semibold block">Ya liq.: ${formatARS(item.total_comisiones_ya_liquidadas)}</span>` : ''}`;
 
         return `
             <tr class="hover:bg-slate-50 border-b border-slate-100 transition-all text-xs">
@@ -321,13 +319,13 @@ function renderLiquidacionesTabTable(data) {
                 <td class="px-4 py-3 whitespace-nowrap">
                     <span class="bg-amber-100 text-amber-900 font-bold px-2 py-0.5 rounded text-[10px] border border-amber-200">${item.periodo_label}</span>
                 </td>
-                <td class="px-4 py-3 font-semibold text-slate-800 whitespace-nowrap">
-                    ${formatARS(item.sueldo_fijo_base)} 
-                    <span class="text-[10px] text-slate-400 font-normal block">(Mes: ${formatARS(item.sueldo_fijo_mensual)})</span>
-                </td>
+                <td class="px-4 py-3 font-semibold text-slate-800 whitespace-nowrap">${baseCell}</td>
                 <td class="px-4 py-3 whitespace-nowrap">${comisionBadge}</td>
-                <td class="px-4 py-3 font-bold text-slate-800 whitespace-nowrap">${item.cant_viajes} op.</td>
-                <td class="px-4 py-3 font-bold text-emerald-600 whitespace-nowrap">${formatARS(item.total_comisiones)}</td>
+                <td class="px-4 py-3 font-bold text-slate-800 whitespace-nowrap">
+                    ${item.cant_viajes} pend.
+                    ${(item.cant_viajes_ya_liquidados || 0) > 0 ? `<span class="text-[10px] text-slate-400 font-normal block">(${item.cant_viajes_ya_liquidados} ya liq.)</span>` : ''}
+                </td>
+                <td class="px-4 py-3 font-bold text-emerald-600 whitespace-nowrap">${comCell}</td>
                 <td class="px-4 py-3 whitespace-nowrap">${reintDisp}</td>
                 <td class="px-4 py-3 whitespace-nowrap">${dedDisp}</td>
                 <td class="px-4 py-3 font-black text-emerald-950 text-sm bg-emerald-50/60 whitespace-nowrap">${formatARS(item.sueldo_final)}</td>
@@ -349,14 +347,14 @@ function showHistorialLiquidacionesLoader() {
     if (!tbody) return;
     tbody.innerHTML = `
         <tr>
-            <td colspan="9" class="py-24 text-center">
+            <td colspan="10" class="py-24 text-center">
                 <div class="flex flex-col items-center justify-center gap-3">
                     <div class="relative w-10 h-10">
                         <div class="w-10 h-10 rounded-full border-4 border-slate-200"></div>
                         <div class="w-10 h-10 rounded-full border-4 border-navy border-t-transparent animate-spin absolute top-0 left-0"></div>
                     </div>
                     <div class="text-xs font-semibold text-slate-500 animate-pulse tracking-wide">
-                        Cargando historial de liquidaciones confirmadas...
+                        Cargando historial de sueldos confirmados...
                     </div>
                 </div>
             </td>
@@ -373,7 +371,7 @@ async function loadHistorialLiquidaciones() {
         const counter = document.getElementById('counter-historial-liq');
         
         if (json.status !== 'success' || !json.data.length) {
-            document.getElementById('tbody-historial-liquidaciones').innerHTML = `<tr><td colspan="9" class="p-6 text-center text-slate-400">No hay liquidaciones confirmadas en el historial. ¡Toca "Confirmar & Registrar Liquidación 🔒" arriba para guardar una quincena!</td></tr>`;
+            document.getElementById('tbody-historial-liquidaciones').innerHTML = `<tr><td colspan="10" class="p-6 text-center text-slate-400">No hay sueldos confirmados en el historial para este período.</td></tr>`;
             if (counter) counter.innerText = '0 registros';
             renderPaginationBar('historial_liq', 'pagination-historial-liq', { totalItems: 0 });
             currentHistorialLiquidacionesData = [];
@@ -390,7 +388,7 @@ async function loadHistorialLiquidaciones() {
         }
 
     } catch (err) {
-        console.error("Error al cargar historial de liquidaciones:", err);
+        console.error("Error al cargar historial de sueldos:", err);
     }
 }
 
@@ -400,7 +398,7 @@ function renderHistorialLiquidacionesTable(data) {
     const sortedData = sortRecordsMostRecent(data, ['fecha_confirmacion', 'fecha'], ['id_liquidacion', 'id']);
 
     if (!sortedData.length) {
-        tbody.innerHTML = `<tr><td colspan="9" class="p-6 text-center text-slate-400">Sin registros en el historial con los filtros aplicados.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="p-6 text-center text-slate-400">Sin registros en el historial con los filtros aplicados.</td></tr>`;
         renderPaginationBar('historial_liq', 'pagination-historial-liq', { totalItems: 0 });
         return;
     }
@@ -408,7 +406,11 @@ function renderHistorialLiquidacionesTable(data) {
     paginateAndRender('historial_liq', 'pagination-historial-liq', sortedData, (pageRows) => {
         tbody.innerHTML = pageRows.map(item => {
         const lid = item.id_liquidacion;
-        const qVal = (item.periodo_label || '').includes('1ª') ? 'q1' : ((item.periodo_label || '').includes('2ª') ? 'q2' : 'todas');
+        const tipo = String(item.tipo_liquidacion || 'ambos').toLowerCase();
+        const tipoLabel = item.tipo_label || (tipo === 'fijo' ? 'Solo Fijo' : (tipo === 'comisiones' ? 'Solo Comisiones' : 'Fijo + Comisiones'));
+        const tipoBadgeClass = tipo === 'fijo'
+            ? 'bg-sky-50 text-sky-800 border-sky-200'
+            : (tipo === 'comisiones' ? 'bg-violet-50 text-violet-800 border-violet-200' : 'bg-emerald-50 text-emerald-800 border-emerald-200');
 
         return `
             <tr class="hover:bg-slate-50 border-b border-slate-100 transition-all text-xs">
@@ -416,6 +418,9 @@ function renderHistorialLiquidacionesTable(data) {
                 <td class="px-4 py-3 whitespace-nowrap text-slate-600">${formatDateAR(item.fecha_confirmacion)}</td>
                 <td class="px-4 py-3 whitespace-nowrap">
                     <span class="bg-amber-100 text-amber-900 font-bold px-2 py-0.5 rounded text-[10px] border border-amber-200">${item.periodo_label}</span>
+                </td>
+                <td class="px-4 py-3 whitespace-nowrap">
+                    <span class="${tipoBadgeClass} font-bold px-2 py-0.5 rounded-full text-[10px] border">${tipoLabel}</span>
                 </td>
                 <td class="px-4 py-3 font-bold text-slate-800 whitespace-nowrap">
                     ${item.nombre} <span class="text-[10px] text-slate-400 font-mono block">${item.id_empleado}</span>
@@ -430,13 +435,13 @@ function renderHistorialLiquidacionesTable(data) {
                 </td>
                 <td class="px-4 py-3 text-right whitespace-nowrap">
                     <div class="inline-flex items-center justify-end gap-1.5">
-                        <button onclick="verDesgloseLiquidacion('${item.id_empleado}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-1 rounded text-[11px] transition-all cursor-pointer" title="Ver viajes de esta liquidación histórica">
+                        <button onclick="verDesgloseLiquidacion('${lid}')" class="inline-flex items-center gap-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2 py-1 rounded text-[11px] transition-all cursor-pointer" title="Ver desglose de este sueldo confirmado">
                             <i class="fa-solid fa-list-check"></i> Desglose
                         </button>
-                        <a href="/api/liquidaciones/${item.id_empleado}/pdf?quincena=${qVal}" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-2 py-1 rounded text-[11px] border border-red-200 transition-all" title="Descargar PDF Individual para el chofer">
-                            <i class="fa-solid fa-file-pdf"></i> PDF Chofer
+                        <a href="/api/liquidaciones/${encodeURIComponent(lid)}/pdf" target="_blank" class="inline-flex items-center gap-1 bg-red-50 hover:bg-red-100 text-red-600 font-bold px-2 py-1 rounded text-[11px] border border-red-200 transition-all" title="Descargar Recibo PDF">
+                            <i class="fa-solid fa-file-pdf"></i> Recibo PDF
                         </a>
-                        <button onclick="deleteHistorialLiquidacion('${lid}')" class="inline-flex items-center gap-1 bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold px-2 py-1 rounded text-[11px] border border-rose-200 transition-all cursor-pointer" title="Eliminar registro del historial">
+                        <button onclick="deleteHistorialLiquidacion('${lid}')" class="inline-flex items-center gap-1 bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold px-2 py-1 rounded text-[11px] border border-rose-200 transition-all cursor-pointer" title="Anular sueldo del historial">
                             <i class="fa-solid fa-trash-can"></i>
                         </button>
                     </div>
@@ -491,6 +496,58 @@ function getDefaultLiquidacionAccount() {
     return 'Banco Galicia Cta Cte';
 }
 
+function getActiveLiquidacionCalc() {
+    const item = window.activeLiquidandoItem;
+    if (!item) return { tipo: 'ambos', incluirNovedades: true, base: 0, comisiones: 0, reintegros: 0, deducciones: 0, neto: 0 };
+    const tipoSel = document.getElementById('liq-tipo-select');
+    const novChk = document.getElementById('liq-incluir-novedades');
+    const tipo = tipoSel ? tipoSel.value : 'ambos';
+    const incluirNovedades = novChk ? !!novChk.checked : (tipo !== 'comisiones');
+
+    const base = (tipo === 'fijo' || tipo === 'ambos') && !item.fijo_liquidado
+        ? (parseFloat(item.sueldo_fijo_base) || 0) : 0;
+    const comisiones = (tipo === 'comisiones' || tipo === 'ambos') && !item.comisiones_liquidado
+        ? (parseFloat(item.total_comisiones) || 0) : 0;
+    const reintegros = incluirNovedades ? (parseFloat(item.tot_reintegros) || 0) : 0;
+    const deducciones = incluirNovedades ? (parseFloat(item.tot_deducciones) || 0) : 0;
+    const neto = roundDecimals(Math.max(0, (base + comisiones + reintegros) - deducciones));
+    return { tipo, incluirNovedades, base, comisiones, reintegros, deducciones, neto };
+}
+
+function onLiquidacionTipoChange() {
+    const tipoSel = document.getElementById('liq-tipo-select');
+    const novChk = document.getElementById('liq-incluir-novedades');
+    if (tipoSel && novChk) {
+        // Por defecto incluir novedades en fijo/ambos, desmarcado en solo comisiones
+        novChk.checked = (tipoSel.value !== 'comisiones');
+    }
+    recalcActiveLiquidacionModal(true);
+}
+
+function recalcActiveLiquidacionModal(syncSinglePayment = false) {
+    const item = window.activeLiquidandoItem;
+    if (!item) return;
+    const calc = getActiveLiquidacionCalc();
+
+    const baseEl = document.getElementById('liq-modal-base');
+    const comEl = document.getElementById('liq-modal-comisiones');
+    const reintEl = document.getElementById('liq-modal-reintegros');
+    const dedEl = document.getElementById('liq-modal-deducciones');
+    const netoEl = document.getElementById('liq-modal-sueldo-neto');
+
+    if (baseEl) baseEl.innerText = formatARS(calc.base);
+    if (comEl) comEl.innerText = `${formatARS(calc.comisiones)} (${calc.tipo === 'fijo' ? 0 : (item.cant_viajes || 0)} viajes pend.)`;
+    if (reintEl) reintEl.innerText = formatARS(calc.reintegros);
+    if (dedEl) dedEl.innerText = formatARS(calc.deducciones);
+    if (netoEl) netoEl.innerText = formatARS(calc.neto);
+
+    if (syncSinglePayment && window.liquidandoPagos && window.liquidandoPagos.length === 1 && window.liquidandoPagos[0].metodo !== 'Cheque de Terceros') {
+        window.liquidandoPagos[0].monto = calc.neto;
+        renderPagosLiquidacionRows();
+    }
+    calcPagosLiquidacionTotales();
+}
+
 function abrirModalLiquidarEmpleado(empId) {
     const item = (currentTabLiquidacionesData || []).find(d => String(d.id_empleado).trim().toLowerCase() === String(empId).trim().toLowerCase());
     if (!item) {
@@ -511,11 +568,6 @@ function abrirModalLiquidarEmpleado(empId) {
     const perEl = document.getElementById('liq-modal-periodo');
     const bancoEl = document.getElementById('liq-modal-banco');
     const cbuEl = document.getElementById('liq-modal-cbu');
-    const baseEl = document.getElementById('liq-modal-base');
-    const comEl = document.getElementById('liq-modal-comisiones');
-    const reintEl = document.getElementById('liq-modal-reintegros');
-    const dedEl = document.getElementById('liq-modal-deducciones');
-    const netoEl = document.getElementById('liq-modal-sueldo-neto');
 
     if (nomEl) nomEl.innerText = item.nombre;
     if (idEl) idEl.innerText = item.id_empleado;
@@ -523,11 +575,68 @@ function abrirModalLiquidarEmpleado(empId) {
     if (bancoEl) bancoEl.innerText = item.banco || 'No especificado';
     if (cbuEl) cbuEl.innerText = item.alias_cbu || item.cbu || 'Sin CBU / Alias';
 
-    if (baseEl) baseEl.innerText = formatARS(item.sueldo_fijo_base);
-    if (comEl) comEl.innerText = `${formatARS(item.total_comisiones)} (${item.cant_viajes} viajes)`;
-    if (reintEl) reintEl.innerText = formatARS(item.tot_reintegros || 0);
-    if (dedEl) dedEl.innerText = formatARS(item.tot_deducciones || 0);
-    if (netoEl) netoEl.innerText = formatARS(item.sueldo_final);
+    // Configure concept selector based on server locks
+    const tipoSel = document.getElementById('liq-tipo-select');
+    const novChk = document.getElementById('liq-incluir-novedades');
+    const infoBox = document.getElementById('liq-overlap-info');
+
+    const fijoLiq = !!item.fijo_liquidado;
+    const comLiq = !!item.comisiones_liquidado;
+    const comParcial = !!item.comisiones_parcial_superpuesto;
+
+    if (tipoSel) {
+        const optAmbos = tipoSel.querySelector('option[value="ambos"]');
+        const optFijo = tipoSel.querySelector('option[value="fijo"]');
+        const optCom = tipoSel.querySelector('option[value="comisiones"]');
+
+        if (optAmbos) {
+            optAmbos.disabled = (fijoLiq || comLiq);
+            optAmbos.textContent = (fijoLiq || comLiq)
+                ? 'Sueldo Fijo + Comisiones (bloqueado: uno o ambos ya liquidados)'
+                : 'Sueldo Fijo + Comisiones';
+        }
+        if (optFijo) {
+            optFijo.disabled = fijoLiq;
+            optFijo.textContent = fijoLiq
+                ? `Solo Sueldo Fijo (ya liquidado: ${(item.fijo_liq_ids || []).join(', ')})`
+                : 'Solo Sueldo Fijo';
+        }
+        if (optCom) {
+            optCom.disabled = comLiq;
+            optCom.textContent = comLiq
+                ? `Solo Comisiones (ya liquidadas: ${(item.comisiones_liq_ids || []).join(', ')})`
+                : 'Solo Comisiones (%)';
+        }
+
+        if (!fijoLiq && !comLiq) tipoSel.value = 'ambos';
+        else if (!fijoLiq) tipoSel.value = 'fijo';
+        else if (!comLiq) tipoSel.value = 'comisiones';
+    }
+
+    if (novChk) {
+        novChk.checked = (tipoSel ? tipoSel.value !== 'comisiones' : true);
+    }
+
+    if (infoBox) {
+        const msgs = [];
+        if (fijoLiq) {
+            msgs.push(`<div><i class="fa-solid fa-lock text-emerald-600 mr-1"></i><strong>Sueldo fijo ya liquidado</strong> en ${(item.fijo_liq_ids || []).join(', ') || 'este período'}.</div>`);
+        }
+        if (comLiq) {
+            msgs.push(`<div><i class="fa-solid fa-lock text-emerald-600 mr-1"></i><strong>Comisiones ya liquidadas</strong> en ${(item.comisiones_liq_ids || []).join(', ') || 'este período'}.</div>`);
+        } else if (comParcial) {
+            msgs.push(`<div><i class="fa-solid fa-circle-info text-blue-600 mr-1"></i><strong>Superposición parcial detectada:</strong> ${item.cant_viajes_ya_liquidados || 0} viaje(s) por ${formatARS(item.total_comisiones_ya_liquidadas || 0)} ya fueron liquidados en una quincena anterior (${(item.comisiones_liq_ids || []).join(', ')}) y se excluyen automáticamente.</div>`);
+        }
+        if (msgs.length) {
+            infoBox.className = 'text-[11px] p-2.5 rounded-lg border bg-blue-50 border-blue-200 text-blue-900 space-y-1';
+            infoBox.innerHTML = msgs.join('');
+        } else {
+            infoBox.className = 'hidden text-[11px] p-2.5 rounded-lg border';
+            infoBox.innerHTML = '';
+        }
+    }
+
+    const calc = getActiveLiquidacionCalc();
 
     // Initial default payment row
     const defaultAcc = getDefaultLiquidacionAccount();
@@ -537,12 +646,12 @@ function abrirModalLiquidarEmpleado(empId) {
             cuenta: defaultAcc,
             cheque_id: '',
             nro_cheque_propio: '',
-            monto: item.sueldo_final
+            monto: calc.neto
         }
     ];
 
     renderPagosLiquidacionRows();
-    calcPagosLiquidacionTotales();
+    recalcActiveLiquidacionModal(false);
 
     openModal('modal-liquidar-empleado');
 }
@@ -716,9 +825,9 @@ function onMontoPagoLiqChange(idx, val) {
 
 function addPagoLiquidacionRow() {
     if (!window.liquidandoPagos) window.liquidandoPagos = [];
-    const item = window.activeLiquidandoItem;
+    const calc = getActiveLiquidacionCalc();
     const currentTotal = window.liquidandoPagos.reduce((acc, p) => acc + (parseFloat(p.monto) || 0), 0);
-    const pendingAmount = item ? Math.max(0, roundDecimals(item.sueldo_final - currentTotal)) : 0;
+    const pendingAmount = Math.max(0, roundDecimals(calc.neto - currentTotal));
 
     window.liquidandoPagos.push({
         metodo: 'Transferencia Bancaria',
@@ -747,7 +856,7 @@ function calcPagosLiquidacionTotales() {
     const item = window.activeLiquidandoItem;
     if (!item) return;
 
-    const sueldoNeto = item.sueldo_final;
+    const sueldoNeto = getActiveLiquidacionCalc().neto;
     const totalPagos = (window.liquidandoPagos || []).reduce((acc, p) => acc + (parseFloat(p.monto) || 0), 0);
     const diff = roundDecimals(totalPagos - sueldoNeto);
 
@@ -816,11 +925,19 @@ async function submitLiquidacionIndividual(e) {
         return;
     }
 
+    const calc = getActiveLiquidacionCalc();
     const totalPagos = window.liquidandoPagos.reduce((acc, p) => acc + (parseFloat(p.monto) || 0), 0);
-    const sueldoNeto = item.sueldo_final;
+    const sueldoNeto = calc.neto;
+    const tipoLabels = { fijo: 'Solo Sueldo Fijo', comisiones: 'Solo Comisiones', ambos: 'Sueldo Fijo + Comisiones' };
+    const tipoLbl = tipoLabels[calc.tipo] || 'Sueldo Fijo + Comisiones';
+
+    if (sueldoNeto <= 0.01 && calc.tipo === 'comisiones') {
+        showToast("No hay comisiones pendientes para liquidar en este período.", "error");
+        return;
+    }
 
     if (totalPagos < sueldoNeto - 0.01) {
-        showToast(`El monto asignado (${formatARS(totalPagos)}) es menor al sueldo neto a cobrar (${formatARS(sueldoNeto)}). Debe cubrir la totalidad del sueldo.`, "error");
+        showToast(`El monto asignado (${formatARS(totalPagos)}) es menor al importe a cobrar (${formatARS(sueldoNeto)}). Debe cubrir la totalidad.`, "error");
         return;
     }
 
@@ -834,8 +951,8 @@ async function submitLiquidacionIndividual(e) {
         let confirmed = false;
         if (excedente > 0) {
             confirmed = await showConfirmModal(
-                "Confirmar Liquidación con Excedente",
-                `El monto asignado (<b>${formatARS(totalPagos)}</b>) supera el sueldo neto a cobrar (<b>${formatARS(sueldoNeto)}</b>).<br><br>El excedente de <b>${formatARS(excedente)}</b> se registrará automáticamente como un <b>Adelanto de Sueldo (Deducción)</b> para la <b>siguiente quincena</b> de <b>${item.nombre}</b>.<br><br>¿Deseas confirmar y registrar la liquidación?`,
+                "Confirmar Sueldo con Excedente",
+                `Concepto: <b>${tipoLbl}</b>.<br>El monto asignado (<b>${formatARS(totalPagos)}</b>) supera el importe a cobrar (<b>${formatARS(sueldoNeto)}</b>).<br><br>El excedente de <b>${formatARS(excedente)}</b> se registrará automáticamente como un <b>Adelanto de Sueldo (Deducción)</b> para la <b>siguiente quincena</b> de <b>${item.nombre}</b>.<br><br>¿Deseás confirmar y registrar el sueldo?`,
                 {
                     iconClass: "fa-solid fa-hand-holding-dollar text-emerald-600 text-3xl",
                     confirmText: "Sí, Confirmar y Registrar"
@@ -843,8 +960,8 @@ async function submitLiquidacionIndividual(e) {
             );
         } else {
             confirmed = await showConfirmModal(
-                "Confirmar Liquidación de Sueldo",
-                `¿Confirmar y liquidar el sueldo de <b>${item.nombre}</b> por un total de <b>${formatARS(sueldoNeto)}</b> para el período <b>${item.periodo_label}</b>?`,
+                "Confirmar Registro de Sueldo",
+                `¿Confirmar <b>${tipoLbl}</b> para <b>${item.nombre}</b> por un total de <b>${formatARS(sueldoNeto)}</b> en el período <b>${item.periodo_label}</b>?`,
                 {
                     iconClass: "fa-solid fa-circle-check text-emerald-600 text-3xl",
                     confirmText: "Sí, Confirmar Sueldo"
@@ -862,7 +979,20 @@ async function submitLiquidacionIndividual(e) {
             body: JSON.stringify({
                 quincena: item.quincena || 'q1',
                 id_empleado: item.id_empleado,
-                item: item,
+                tipo_liquidacion: calc.tipo,
+                incluir_novedades: calc.incluirNovedades,
+                fecha_desde: item.fecha_desde || document.getElementById('filter-tab-liq-desde')?.value || null,
+                fecha_hasta: item.fecha_hasta || document.getElementById('filter-tab-liq-hasta')?.value || null,
+                periodo_clave: item.periodo_clave || null,
+                item: Object.assign({}, item, {
+                    tipo_liquidacion: calc.tipo,
+                    incluir_novedades: calc.incluirNovedades,
+                    sueldo_fijo_base: calc.base,
+                    total_comisiones: calc.comisiones,
+                    tot_reintegros: calc.reintegros,
+                    tot_deducciones: calc.deducciones,
+                    sueldo_final: calc.neto
+                }),
                 pagos: window.liquidandoPagos.map(p => ({
                     metodo: p.metodo,
                     cuenta_tesoreria: p.cuenta,
@@ -877,7 +1007,7 @@ async function submitLiquidacionIndividual(e) {
 
         if (json.status === 'success') {
             guard.outcome = 'success';
-            showToast(json.message || `¡Sueldo de ${item.nombre} liquidado con éxito!`);
+            showToast(json.message || `¡Sueldo (${tipoLbl}) de ${item.nombre} registrado con éxito!`);
             closeModal('modal-liquidar-empleado');
             await loadLiquidacionesTab();
             try { await loadEgresosData(); } catch(e) {}
@@ -890,9 +1020,9 @@ async function submitLiquidacionIndividual(e) {
         }
     } catch (err) {
         guard.outcome = (err && err.unconfirmed) ? 'unconfirmed' : 'rejected';
-        console.error("Error al registrar liquidación individual:", err);
+        console.error("Error al registrar sueldo individual:", err);
         if (!err || !err.unconfirmed) {
-            showToast("Error al conectar con el servidor para registrar la liquidación.", "error");
+            showToast("Error al conectar con el servidor para registrar el sueldo.", "error");
         }
     } finally {
         endFormSubmitGuard(guard);
@@ -900,23 +1030,23 @@ async function submitLiquidacionIndividual(e) {
 }
 
 async function confirmarLiquidacionActual(btnElement) {
-    showToast("La liquidación ahora es individual por chofer. Hacé clic en 'Liquidar Sueldo' en el chofer correspondiente.", "info");
+    showToast("Los sueldos se registran de forma individual por empleado. Hacé clic en 'Liquidar Sueldo' en la fila correspondiente.", "info");
 }
 
 async function deleteHistorialLiquidacion(lid) {
     return runConfirmedGuardedAction(
         `delete-liq-${lid}`,
         () => showConfirmModal(
-            "Eliminar Liquidación Histórica",
-            `¿Estás seguro de eliminar la liquidación <b>${lid}</b>? Se revertirá también su egreso asociado.`,
+            "Anular Sueldo del Historial",
+            `¿Estás seguro de anular el registro de sueldo <b>${lid}</b>? Se revertirá también su egreso asociado y se liberará el concepto para volver a liquidar.`,
             {
                 iconClass: "fa-solid fa-trash-can text-rose-500 text-3xl",
-                confirmText: "Sí, Eliminar",
+                confirmText: "Sí, Anular",
                 confirmBtnClass: "px-5 py-2.5 rounded-xl text-white font-bold bg-rose-600 hover:bg-rose-700 shadow-md transition-all cursor-pointer text-sm"
             }
         ),
         async (guard) => {
-            showLoading("Eliminando Liquidación", `Eliminando ${lid} del historial y de la base de datos...`);
+            showLoading("Anulando Sueldo", `Anulando ${lid} del historial y revirtiendo movimientos...`);
             try {
                 const res = await fetch('/api/liquidaciones/delete', {
                     method: 'POST',

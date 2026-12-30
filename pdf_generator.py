@@ -584,7 +584,7 @@ def generate_planilla_liquidaciones_pdf(data_list, quincena_label="Período"):
         logo_element = Paragraph("<font size=20 color='#002B5C'><b>ECONCATIVO</b></font><br/><font size=8 color='#D48806'>TRANSPORTE & MAQUINARIAS</font>", styles['Normal'])
 
     header_right = [
-        Paragraph("PLANILLA RESUMEN DE LIQUIDACIÓN Y TRANSFERENCIAS", title_style),
+        Paragraph("PLANILLA RESUMEN DE SUELDOS Y TRANSFERENCIAS", title_style),
         Paragraph(f"Período: <b>{quincena_label}</b>", subtitle_style),
         Paragraph(f"Fecha de Emisión: {datetime.now().strftime('%d/%m/%Y %H:%M')}", ParagraphStyle('RightDatePlanilla', parent=val_style, alignment=2))
     ]
@@ -797,8 +797,13 @@ def generate_liquidacion_individual_pdf(item):
     if not logo_element:
         logo_element = Paragraph("<font size=20 color='#002B5C'><b>ECONCATIVO</b></font><br/><font size=8 color='#D48806'>TRANSPORTE & MAQUINARIAS</font>", styles['Normal'])
 
+    tipo_liq = str(item.get('tipo_liquidacion') or 'ambos').strip().lower()
+    hdr_titulo = (
+        "RECIBO DE SUELDO FIJO" if tipo_liq == 'fijo'
+        else ("RECIBO DE COMISIONES" if tipo_liq == 'comisiones' else "RECIBO DE SUELDO Y COMISIONES")
+    )
     header_right = [
-        Paragraph("LIQUIDACIÓN DE REMUNERACIONES Y COMISIONES", title_style),
+        Paragraph(hdr_titulo, title_style),
         Paragraph(f"Período: <b>{item.get('periodo_label', 'Quincenal')}</b>", subtitle_style),
         Paragraph(f"Fecha de Emisión: {datetime.now().strftime('%d/%m/%Y')}", ParagraphStyle('RightDateIndiv', parent=val_style, alignment=2))
     ]
@@ -845,7 +850,7 @@ def generate_liquidacion_individual_pdf(item):
     story.append(emp_info_table)
     story.append(Spacer(1, 12))
 
-    story.append(Paragraph("RESUMEN DE LIQUIDACIÓN DE REMUNERACIÓN Y COMISIONES", label_style))
+    story.append(Paragraph("RESUMEN DE SUELDO Y COMISIONES", label_style))
     story.append(Spacer(1, 4))
 
     s_base = item.get('sueldo_fijo_base', 0)
@@ -1039,12 +1044,16 @@ def generate_orden_compra_pdf(odata):
     tipo_insumo = odata.get('tipo_insumo', 'Insumos Generales')
     unidad = odata.get('unidad', 'General')
     detalle = odata.get('detalle', 'Sin detalle especificado.')
-    neto = float(odata.get('neto', 0))
-    iva_pct = float(odata.get('iva_pct', 21))
-    iva_amt = neto * (iva_pct / 100.0)
-    total = float(odata.get('total', neto + iva_amt))
+    neto = float(odata.get('neto', 0) or 0)
+    iva_pct = float(odata.get('iva_pct', 21) or 0)
+    iva_amt = round(neto * (iva_pct / 100.0), 2)
+    total = float(odata.get('total', neto + iva_amt) or 0)
+    importe_pendiente = bool(odata.get('importe_pendiente')) or (neto <= 0 and total <= 0)
+    cantidad_litros = float(odata.get('cantidad_litros', 0) or 0)
+    nro_factura_prov = str(odata.get('nro_factura_proveedor', '') or '').strip()
     forma_pago = odata.get('forma_pago', 'Cuenta Corriente 30 días')
     estado = odata.get('estado', 'Pendiente')
+    estado_display = "PENDIENTE DE IMPORTE (SIN MONTO)" if importe_pendiente else estado.upper()
     observaciones = odata.get('observaciones', '')
 
     company_text = "<b>ECONCATIVO S.A.S.</b><br/>" \
@@ -1084,9 +1093,23 @@ def generate_orden_compra_pdf(odata):
             Paragraph("<b>CONDICIÓN DE PAGO:</b>", lbl_style),
             Paragraph(str(forma_pago), val_style),
             Paragraph("<b>ESTADO ÓRDEN:</b>", lbl_style),
-            Paragraph(f"<b>{estado.upper()}</b>", ParagraphStyle('PEst', parent=val_style, fontName='Helvetica-Bold', textColor=EMERALD if estado.lower() == 'pagado' else AMBER))
+            Paragraph(f"<b>{estado_display}</b>", ParagraphStyle('PEst', parent=val_style, fontName='Helvetica-Bold', textColor=EMERALD if (not importe_pendiente and estado.lower() == 'pagado') else AMBER))
         ]
     ]
+    if nro_factura_prov:
+        supplier_info.append([
+            Paragraph("<b>FACTURA PROVEEDOR N°:</b>", lbl_style),
+            Paragraph(f"<b>{nro_factura_prov}</b>", val_style),
+            Paragraph("<b>CANTIDAD / LITROS:</b>", lbl_style),
+            Paragraph(f"{cantidad_litros:,.2f}" if cantidad_litros > 0 else "-", val_style)
+        ])
+    elif cantidad_litros > 0:
+        supplier_info.append([
+            Paragraph("<b>CANTIDAD / LITROS:</b>", lbl_style),
+            Paragraph(f"<b>{cantidad_litros:,.2f}</b>", val_style),
+            Paragraph("", lbl_style),
+            Paragraph("", val_style)
+        ])
 
     supplier_table = Table(supplier_info, colWidths=[140, 160, 100, 140])
     supplier_table.setStyle(TableStyle([
@@ -1099,51 +1122,91 @@ def generate_orden_compra_pdf(odata):
     story.append(supplier_table)
     story.append(Spacer(1, 12))
 
-    # Purchase Items Table
-    items_headers = [
-        Paragraph("<b>Concepto / Descripción del Insumo o Servicio</b>", lbl_style),
-        Paragraph("<b>Neto ($)</b>", ParagraphStyle('RNetHead', parent=lbl_style, alignment=2)),
-        Paragraph("<b>IVA %</b>", ParagraphStyle('RIvaPctHead', parent=lbl_style, alignment=2)),
-        Paragraph("<b>IVA ($)</b>", ParagraphStyle('RIvaAmtHead', parent=lbl_style, alignment=2)),
-        Paragraph("<b>Total ($)</b>", ParagraphStyle('RTotHead', parent=lbl_style, alignment=2))
-    ]
+    if importe_pendiente:
+        # Amountless OC table & clear banner
+        items_headers = [
+            Paragraph("<b>Concepto / Descripción del Insumo o Servicio</b>", lbl_style),
+            Paragraph("<b>Cantidad / Litros</b>", ParagraphStyle('RCantHead', parent=lbl_style, alignment=2)),
+            Paragraph("<b>Estado del Importe</b>", ParagraphStyle('REstHead', parent=lbl_style, alignment=2))
+        ]
+        items_rows = [
+            items_headers,
+            [
+                Paragraph(detalle.replace('\n', '<br/>'), val_style),
+                Paragraph(f"{cantidad_litros:,.2f}" if cantidad_litros > 0 else "Según detalle", ParagraphStyle('RCantRow', parent=val_style, alignment=2)),
+                Paragraph("<b>IMPORTE PENDIENTE</b><br/><font size=8>A confirmar según factura</font>", ParagraphStyle('REstRow', parent=val_style, alignment=2, textColor=AMBER))
+            ]
+        ]
+        items_table = Table(items_rows, colWidths=[300, 95, 145])
+        items_table.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#E2E8F0')),
+            ('PADDING', (0,0), (-1,-1), 6),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
+            ('VALIGN', (0,0), (-1,-1), 'TOP'),
+        ]))
+        story.append(items_table)
+        story.append(Spacer(1, 10))
 
-    items_rows = [items_headers]
-    items_rows.append([
-        Paragraph(detalle.replace('\n', '<br/>'), val_style),
-        Paragraph(f"${neto:,.2f}", ParagraphStyle('RNetRow', parent=val_style, alignment=2)),
-        Paragraph(f"{iva_pct}%", ParagraphStyle('RIvaPctRow', parent=val_style, alignment=2)),
-        Paragraph(f"${iva_amt:,.2f}", ParagraphStyle('RIvaAmtRow', parent=val_style, alignment=2)),
-        Paragraph(f"<b>${total:,.2f}</b>", ParagraphStyle('RTotRow', parent=val_style, fontName='Helvetica-Bold', alignment=2, textColor=NAVY))
-    ])
+        pend_box = Table([[
+            Paragraph(
+                "<b>IMPORTE PENDIENTE DE CONFIRMACIÓN:</b> Esta orden de compra fue emitida sin monto cerrado. "
+                "El importe definitivo será completado sobre esta misma orden al recibir la factura correspondiente del proveedor.",
+                ParagraphStyle('PendBoxTxt', parent=val_style, textColor=colors.HexColor('#92400E'))
+            )
+        ]], colWidths=[540])
+        pend_box.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#FEF3C7')),
+            ('BOX', (0,0), (-1,-1), 1, AMBER),
+            ('PADDING', (0,0), (-1,-1), 8),
+        ]))
+        story.append(pend_box)
+        story.append(Spacer(1, 14))
+    else:
+        # Purchase Items Table
+        items_headers = [
+            Paragraph("<b>Concepto / Descripción del Insumo o Servicio</b>", lbl_style),
+            Paragraph("<b>Neto ($)</b>", ParagraphStyle('RNetHead', parent=lbl_style, alignment=2)),
+            Paragraph("<b>IVA %</b>", ParagraphStyle('RIvaPctHead', parent=lbl_style, alignment=2)),
+            Paragraph("<b>IVA ($)</b>", ParagraphStyle('RIvaAmtHead', parent=lbl_style, alignment=2)),
+            Paragraph("<b>Total ($)</b>", ParagraphStyle('RTotHead', parent=lbl_style, alignment=2))
+        ]
 
-    items_table = Table(items_rows, colWidths=[240, 75, 55, 75, 95])
-    items_table.setStyle(TableStyle([
-        ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#E2E8F0')),
-        ('PADDING', (0,0), (-1,-1), 6),
-        ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
-        ('VALIGN', (0,0), (-1,-1), 'TOP'),
-    ]))
+        items_rows = [items_headers]
+        items_rows.append([
+            Paragraph(detalle.replace('\n', '<br/>'), val_style),
+            Paragraph(f"${neto:,.2f}", ParagraphStyle('RNetRow', parent=val_style, alignment=2)),
+            Paragraph(f"{iva_pct}%", ParagraphStyle('RIvaPctRow', parent=val_style, alignment=2)),
+            Paragraph(f"${iva_amt:,.2f}", ParagraphStyle('RIvaAmtRow', parent=val_style, alignment=2)),
+            Paragraph(f"<b>${total:,.2f}</b>", ParagraphStyle('RTotRow', parent=val_style, fontName='Helvetica-Bold', alignment=2, textColor=NAVY))
+        ])
 
-    story.append(items_table)
-    story.append(Spacer(1, 10))
+        items_table = Table(items_rows, colWidths=[240, 75, 55, 75, 95])
+        items_table.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#E2E8F0')),
+            ('PADDING', (0,0), (-1,-1), 6),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
+            ('VALIGN', (0,0), (-1,-1), 'TOP'),
+        ]))
 
-    # Totals summary box
-    totals_data = [
-        [Paragraph("<b>Subtotal Neto Gravado:</b>", val_style), Paragraph(f"${neto:,.2f}", ParagraphStyle('RT1', parent=val_style, alignment=2))],
-        [Paragraph(f"<b>IVA ({iva_pct}%):</b>", val_style), Paragraph(f"${iva_amt:,.2f}", ParagraphStyle('RT2', parent=val_style, alignment=2))],
-        [Paragraph("<b>TOTAL ÓRDEN DE COMPRA:</b>", ParagraphStyle('RTTL', parent=lbl_style, fontSize=11, textColor=NAVY)), Paragraph(f"<b>${total:,.2f}</b>", ParagraphStyle('RTTLVal', parent=lbl_style, fontSize=11, alignment=2, textColor=NAVY))]
-    ]
-    totals_table = Table(totals_data, colWidths=[380, 160])
-    totals_table.setStyle(TableStyle([
-        ('BACKGROUND', (0,2), (1,2), colors.HexColor('#DCFCE7')),
-        ('PADDING', (0,0), (-1,-1), 5),
-        ('BOX', (0,2), (1,2), 1, colors.HexColor('#10B981')),
-        ('VALIGN', (0,0), (-1,-1), 'MIDDLE')
-    ]))
+        story.append(items_table)
+        story.append(Spacer(1, 10))
 
-    story.append(totals_table)
-    story.append(Spacer(1, 14))
+        # Totals summary box
+        totals_data = [
+            [Paragraph("<b>Subtotal Neto Gravado:</b>", val_style), Paragraph(f"${neto:,.2f}", ParagraphStyle('RT1', parent=val_style, alignment=2))],
+            [Paragraph(f"<b>IVA ({iva_pct}%):</b>", val_style), Paragraph(f"${iva_amt:,.2f}", ParagraphStyle('RT2', parent=val_style, alignment=2))],
+            [Paragraph("<b>TOTAL ÓRDEN DE COMPRA:</b>", ParagraphStyle('RTTL', parent=lbl_style, fontSize=11, textColor=NAVY)), Paragraph(f"<b>${total:,.2f}</b>", ParagraphStyle('RTTLVal', parent=lbl_style, fontSize=11, alignment=2, textColor=NAVY))]
+        ]
+        totals_table = Table(totals_data, colWidths=[380, 160])
+        totals_table.setStyle(TableStyle([
+            ('BACKGROUND', (0,2), (1,2), colors.HexColor('#DCFCE7')),
+            ('PADDING', (0,0), (-1,-1), 5),
+            ('BOX', (0,2), (1,2), 1, colors.HexColor('#10B981')),
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE')
+        ]))
+
+        story.append(totals_table)
+        story.append(Spacer(1, 14))
 
     # Terms & Observations
     terms_text = f"<b>Condiciones & Términos de Entrega:</b><br/>" \
@@ -2087,6 +2150,410 @@ def generate_resumen_proveedor_pdf(summary_data):
 
     footer_style = ParagraphStyle('FooterLegalProv', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=7.5, leading=10, textColor=DARK_GRAY, alignment=1)
     story.append(Paragraph("<i>Documento generado automáticamente por ECONCATIVO Management System para control interno de cuenta corriente y comprobantes.</i>", footer_style))
+
+    doc.build(story)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def generate_estado_general_cc_pdf(data):
+    """Generates consolidated General Statement PDF for all Clients and Suppliers Cuentas Corrientes."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        rightMargin=30,
+        leftMargin=30,
+        topMargin=30,
+        bottomMargin=32
+    )
+    story = []
+    styles = getSampleStyleSheet()
+
+    h_style = ParagraphStyle('EGCCHead', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=14, leading=17, textColor=NAVY)
+    sub_style = ParagraphStyle('EGCCSub', parent=styles['Normal'], fontName='Helvetica', fontSize=8.5, leading=11, textColor=DARK_GRAY)
+    sec_style = ParagraphStyle('EGCCSec', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=10.5, leading=13, textColor=NAVY)
+    th_style = ParagraphStyle('EGCCTh', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=7.8, leading=10, textColor=colors.white)
+    th_right = ParagraphStyle('EGCCThR', parent=th_style, alignment=2)
+    cell_l = ParagraphStyle('EGCCCelL', parent=styles['Normal'], fontName='Helvetica', fontSize=7.8, leading=10, textColor=DARK_GRAY)
+    cell_r = ParagraphStyle('EGCCCelR', parent=cell_l, alignment=2)
+    cell_b = ParagraphStyle('EGCCCelB', parent=cell_l, fontName='Helvetica-Bold', textColor=NAVY)
+    cell_br = ParagraphStyle('EGCCCelBR', parent=cell_b, alignment=2)
+
+    logo_element = None
+    if os.path.exists(LOGO_PATH):
+        try:
+            from reportlab.platypus import Image as RLImage
+            logo_element = RLImage(LOGO_PATH, width=115, height=40)
+        except Exception:
+            logo_element = None
+    if not logo_element:
+        logo_element = Paragraph("<font size=16 color='#002B5C'><b>ECONCATIVO</b></font>", styles['Normal'])
+
+    fecha_consulta = _format_date_ar(data.get('fecha_consulta'), default=datetime.now().strftime('%d/%m/%Y'))
+    header_right = Paragraph(
+        f"<b>ESTADO GENERAL DE CUENTAS CORRIENTES</b><br/>"
+        f"<font size=9 color='#D48806'><b>CLIENTES Y PROVEEDORES</b></font><br/>"
+        f"<font size=8 color='#475569'>Fecha de consulta: <b>{fecha_consulta}</b></font>",
+        ParagraphStyle('EGCCRight', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=10.5, leading=13, alignment=2, textColor=NAVY)
+    )
+    comp_info = Paragraph(
+        "<b>ECONCATIVO S.A.S.</b><br/>CUIT: 30-71954400-9<br/>Transporte Automotor &amp; Maquinaria Vial",
+        ParagraphStyle('EGCCComp', parent=sub_style, fontSize=7.8, leading=10)
+    )
+
+    hdr_tbl = Table([[logo_element, comp_info, header_right]], colWidths=[125, 195, 232])
+    hdr_tbl.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ALIGN', (2, 0), (2, 0), 'RIGHT'),
+    ]))
+    story.append(hdr_tbl)
+    story.append(Spacer(1, 8))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=NAVY, spaceBefore=2, spaceAfter=10))
+
+    # Summary KPI cards (A Cobrar vs A Pagar separated clearly, showing assigned + unattributed = total)
+    tot_a_cobrar = float(data.get('total_a_cobrar_clientes', 0.0) or 0.0)
+    tot_sf_clientes = float(data.get('total_saldo_favor_clientes', 0.0) or 0.0)
+    tot_a_pagar = float(data.get('total_a_pagar_proveedores', 0.0) or 0.0)
+    tot_sf_prov = float(data.get('total_saldo_favor_proveedores', 0.0) or 0.0)
+    tot_amb_unalloc = float(data.get('total_ambiguo_sin_atribuir', 0.0) or 0.0)
+    tot_a_pagar_total = float(data.get('total_a_pagar_proveedores_con_ambiguos', tot_a_pagar + tot_amb_unalloc) or 0.0)
+
+    prov_breakdown_html = (
+        f"<font size=7.6 color='#7F1D1D'><b>Asignado:</b> ${tot_a_pagar:,.2f} + <b>Sin atribuir:</b> ${tot_amb_unalloc:,.2f} = <b>${tot_a_pagar_total:,.2f}</b></font><br/>"
+        f"<font size=7.3 color='#475569'>Saldos a favor con proveedores: ${tot_sf_prov:,.2f}</font>"
+    )
+
+    kpi_tbl = Table([[
+        Paragraph(
+            f"<font size=8 color='#047857'><b>TOTAL A COBRAR (CLIENTES)</b></font><br/>"
+            f"<font size=13 color='#002B5C'><b>${tot_a_cobrar:,.2f}</b></font><br/>"
+            f"<font size=7.5 color='#475569'>Saldos a favor de clientes: ${tot_sf_clientes:,.2f}</font>",
+            ParagraphStyle('KpiC', parent=sub_style, leading=13.5)
+        ),
+        Paragraph(
+            f"<font size=8 color='#B91C1C'><b>TOTAL A PAGAR (PROVEEDORES)</b></font><br/>"
+            f"<font size=13 color='#991B1B'><b>${tot_a_pagar_total:,.2f}</b></font><br/>"
+            f"{prov_breakdown_html}",
+            ParagraphStyle('KpiP', parent=sub_style, leading=12.5)
+        )
+    ]], colWidths=[276, 276])
+    kpi_tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, 0), colors.HexColor('#ECFDF5')),
+        ('BACKGROUND', (1, 0), (1, 0), colors.HexColor('#FEF2F2')),
+        ('BOX', (0, 0), (0, 0), 0.9, colors.HexColor('#10B981')),
+        ('BOX', (1, 0), (1, 0), 0.9, colors.HexColor('#EF4444')),
+        ('PADDING', (0, 0), (-1, -1), 8),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+    ]))
+    story.append(kpi_tbl)
+    story.append(Spacer(1, 14))
+
+    # Section 1: Clients
+    clientes_list = data.get('clientes', []) or []
+    story.append(Paragraph(f"1. ESTADO DE CUENTA CORRIENTE — CLIENTES ({len(clientes_list)})", sec_style))
+    story.append(Spacer(1, 5))
+
+    cli_rows = [[
+        Paragraph("<b>Cliente</b>", th_style),
+        Paragraph("<b>CUIT</b>", th_style),
+        Paragraph("<b>Facturado</b>", th_right),
+        Paragraph("<b>Cobrado / Comp.</b>", th_right),
+        Paragraph("<b>Saldo ($)</b>", th_right),
+        Paragraph("<b>Estado</b>", th_style),
+    ]]
+    if not clientes_list:
+        cli_rows.append([Paragraph("Sin clientes registrados.", cell_l), "", "", "", "", ""])
+    else:
+        for c in clientes_list:
+            sal = float(c.get('saldo', 0.0) or 0.0)
+            est = str(c.get('estado') or 'Al día')
+            if sal > 0.01:
+                sal_txt = f"<font color='#B91C1C'><b>${sal:,.2f}</b></font>"
+                est_txt = "<font color='#B91C1C'><b>Pendiente de cobro</b></font>"
+            elif sal < -0.01:
+                sal_txt = f"<font color='#047857'><b>${abs(sal):,.2f}</b></font>"
+                est_txt = "<font color='#047857'><b>Saldo a favor cliente</b></font>"
+            else:
+                sal_txt = "$0.00"
+                est_txt = "<font color='#475569'><b>Al día</b></font>"
+            cli_rows.append([
+                Paragraph(str(c.get('nombre') or '-'), cell_b),
+                Paragraph(str(c.get('cuit') or '-'), cell_l),
+                Paragraph(f"${float(c.get('total_debe', 0.0) or 0.0):,.2f}", cell_r),
+                Paragraph(f"${float(c.get('total_haber', 0.0) or 0.0):,.2f}", cell_r),
+                Paragraph(sal_txt, cell_r),
+                Paragraph(est_txt, cell_l),
+            ])
+        cli_rows.append([
+            Paragraph("<b>TOTAL A COBRAR (CLIENTES CON DEUDA)</b>", cell_b),
+            "", "", "",
+            Paragraph(f"<font color='#002B5C'><b>${tot_a_cobrar:,.2f}</b></font>", cell_br),
+            Paragraph(f"A favor: ${tot_sf_clientes:,.2f}", cell_l),
+        ])
+
+    cli_tbl = Table(cli_rows, colWidths=[150, 72, 78, 82, 80, 90], repeatRows=1)
+    cli_tbl_style = [
+        ('BACKGROUND', (0, 0), (-1, 0), NAVY),
+        ('PADDING', (0, 0), (-1, -1), 4.5),
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -2 if clientes_list else -1), [colors.white, LIGHT_BG]),
+    ]
+    if clientes_list:
+        cli_tbl_style.extend([
+            ('SPAN', (0, -1), (3, -1)),
+            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#E2E8F0')),
+            ('LINEABOVE', (0, -1), (-1, -1), 1.2, NAVY),
+        ])
+    cli_tbl.setStyle(TableStyle(cli_tbl_style))
+    story.append(cli_tbl)
+    story.append(Spacer(1, 16))
+
+    # Section 2: Suppliers
+    provs_list = data.get('proveedores', []) or []
+    story.append(Paragraph(f"2. ESTADO DE CUENTA CORRIENTE — PROVEEDORES ({len(provs_list)})", sec_style))
+    story.append(Spacer(1, 5))
+
+    prov_rows = [[
+        Paragraph("<b>Proveedor</b>", th_style),
+        Paragraph("<b>CUIT</b>", th_style),
+        Paragraph("<b>Compras / OC</b>", th_right),
+        Paragraph("<b>Pagado / Comp.</b>", th_right),
+        Paragraph("<b>Saldo ($)</b>", th_right),
+        Paragraph("<b>Estado</b>", th_style),
+    ]]
+    if not provs_list:
+        prov_rows.append([Paragraph("Sin proveedores registrados.", cell_l), "", "", "", "", ""])
+    else:
+        for p in provs_list:
+            sal = float(p.get('saldo', 0.0) or 0.0)
+            req_rev = bool(p.get('requiere_revision'))
+            cant_atrib_amb = int(p.get('cant_ambiguos_atribuidos') or 0)
+            docs_sin_atrib = p.get('docs_sin_atribuir') or []
+            if sal > 0.01:
+                sal_txt = f"<font color='#B91C1C'><b>${sal:,.2f}</b></font>"
+                est_txt = "<font color='#B91C1C'><b>Pendiente de pago</b></font>"
+            elif sal < -0.01:
+                sal_txt = f"<font color='#047857'><b>${abs(sal):,.2f}</b></font>"
+                est_txt = "<font color='#047857'><b>Saldo a favor empresa</b></font>"
+            else:
+                sal_txt = "$0.00"
+                est_txt = "<font color='#475569'><b>Al día</b></font>"
+            if cant_atrib_amb > 0:
+                est_txt += f"<br/><font size=6.7 color='#B45309'><b>(*) Revisar reg. antiguo ({cant_atrib_amb})</b></font>"
+            if docs_sin_atrib:
+                docs_lbl = ", ".join(str(d) for d in docs_sin_atrib[:2]) + ("…" if len(docs_sin_atrib) > 2 else "")
+                est_txt += f"<br/><font size=6.7 color='#B91C1C'><b>(!) Doc. sin atribuir ({docs_lbl})</b></font>"
+            elif req_rev and cant_atrib_amb == 0:
+                est_txt += "<br/><font size=6.7 color='#B45309'><b>(*) Requiere revisión</b></font>"
+            pid_lbl = str(p.get('id_proveedor') or '').strip()
+            p_nom = str(p.get('nombre') or '-')
+            p_nom_txt = f"{p_nom}<br/><font size=6.8 color='#64748B'>{pid_lbl}</font>" if pid_lbl else p_nom
+            prov_rows.append([
+                Paragraph(p_nom_txt, cell_b),
+                Paragraph(str(p.get('cuit') or '-'), cell_l),
+                Paragraph(f"${float(p.get('total_comprado', 0.0) or 0.0):,.2f}", cell_r),
+                Paragraph(f"${float(p.get('total_pagado', 0.0) or 0.0):,.2f}", cell_r),
+                Paragraph(sal_txt, cell_r),
+                Paragraph(est_txt, cell_l),
+            ])
+        prov_rows.append([
+            Paragraph("<b>TOTAL A PAGAR ASIGNADO (PROVEEDORES)</b>", cell_b),
+            "", "", "",
+            Paragraph(f"<font color='#991B1B'><b>${tot_a_pagar:,.2f}</b></font>", cell_br),
+            Paragraph(f"A favor: ${tot_sf_prov:,.2f}", cell_l),
+        ])
+
+    prov_tbl = Table(prov_rows, colWidths=[150, 72, 78, 82, 80, 90], repeatRows=1)
+    prov_tbl_style = [
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#92400E')),
+        ('PADDING', (0, 0), (-1, -1), 4.5),
+        ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#CBD5E1')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -2 if provs_list else -1), [colors.white, LIGHT_BG]),
+    ]
+    if provs_list:
+        prov_tbl_style.extend([
+            ('SPAN', (0, -1), (3, -1)),
+            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#FEF3C7')),
+            ('LINEABOVE', (0, -1), (-1, -1), 1.2, colors.HexColor('#92400E')),
+        ])
+    prov_tbl.setStyle(TableStyle(prov_tbl_style))
+    story.append(prov_tbl)
+    story.append(Spacer(1, 14))
+
+    # Section 3: Ambiguous legacy supplier records flagged for manual review (never double-counted)
+    amb_list = data.get('registros_ambiguos_proveedores', []) or []
+    if amb_list:
+        story.append(Paragraph(
+            f"3. REGISTROS ANTIGUOS AMBIGUOS DE PROVEEDORES PARA REVISIÓN ({len(amb_list)})",
+            ParagraphStyle('EGCCAmbSec', parent=sec_style, textColor=colors.HexColor('#92400E'))
+        ))
+        story.append(Paragraph(
+            "Los siguientes registros históricos no poseen ID de proveedor ni CUIT y su nombre coincide parcialmente con más de un proveedor del maestro. "
+            "<b>Ninguna deuda fue sumada dos veces</b>: los registros con coincidencia exacta se atribuyeron una sola vez (*) y los incompletos quedaron sin atribuir (!) — ambos están contemplados en el encabezado general.",
+            ParagraphStyle('EGCCAmbNote', parent=sub_style, fontSize=7.6, leading=10, textColor=colors.HexColor('#78350F'))
+        ))
+        story.append(Spacer(1, 5))
+        amb_rows = [[
+            Paragraph("<b>Doc. / Origen</b>", th_style),
+            Paragraph("<b>Fecha</b>", th_style),
+            Paragraph("<b>Nombre reg.</b>", th_style),
+            Paragraph("<b>Importe ($)</b>", th_right),
+            Paragraph("<b>Atribución actual</b>", th_style),
+            Paragraph("<b>Coincidencias / Revisión</b>", th_style),
+        ]]
+        for a in amb_list:
+            atrib_lbl = str(a.get('atribuido_a') or 'Sin atribuir (pendiente)')
+            if not a.get('atribuido_id'):
+                atrib_lbl = f"<font color='#B91C1C'><b>{atrib_lbl}</b></font>"
+            amb_rows.append([
+                Paragraph(f"<b>{a.get('id_doc') or '-'}</b><br/><font size=6.8 color='#64748B'>{a.get('origen') or ''}</font>", cell_l),
+                Paragraph(_format_date_ar(a.get('fecha'), default='-'), cell_l),
+                Paragraph(str(a.get('nombre_registrado') or '-'), cell_b),
+                Paragraph(f"${float(a.get('monto', 0.0) or 0.0):,.2f}", cell_r),
+                Paragraph(atrib_lbl, cell_l),
+                Paragraph(str(a.get('motivo') or '-'), cell_l),
+            ])
+        if tot_amb_unalloc > 0.01:
+            amb_rows.append([
+                Paragraph("<b>PENDIENTE DE ATRIBUIR (AMBIGUOS)</b>", cell_b),
+                "", "",
+                Paragraph(f"<font color='#92400E'><b>${tot_amb_unalloc:,.2f}</b></font>", cell_br),
+                Paragraph(f"<b>Total c/ asignado: ${tot_a_pagar_total:,.2f}</b>", cell_b),
+                "",
+            ])
+        amb_tbl = Table(amb_rows, colWidths=[72, 54, 78, 70, 108, 170], repeatRows=1)
+        amb_style = [
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#B45309')),
+            ('PADDING', (0, 0), (-1, -1), 4),
+            ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#FCD34D')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -2 if tot_amb_unalloc > 0.01 else -1), [colors.HexColor('#FFFBEB'), colors.white]),
+        ]
+        if tot_amb_unalloc > 0.01:
+            amb_style.extend([
+                ('SPAN', (0, -1), (2, -1)),
+                ('SPAN', (4, -1), (5, -1)),
+                ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#FEF3C7')),
+                ('LINEABOVE', (0, -1), (-1, -1), 1.1, colors.HexColor('#B45309')),
+            ])
+        amb_tbl.setStyle(TableStyle(amb_style))
+        story.append(amb_tbl)
+        story.append(Spacer(1, 14))
+
+    footer_eg = ParagraphStyle('FooterEGCC', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=7.5, leading=10, textColor=DARK_GRAY, alignment=1)
+    story.append(Paragraph(f"<i>Estado general emitido el {fecha_consulta} por ECONCATIVO S.A.S. — Saldos consolidados con pagos, imputaciones y compensaciones registradas.</i>", footer_eg))
+
+    doc.build(story)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+def generate_manual_instructivo_pdf():
+    """Generates the updated ECONCATIVO S.A.S. User Manual PDF dynamically with ReportLab."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        rightMargin=36,
+        leftMargin=36,
+        topMargin=36,
+        bottomMargin=36
+    )
+    story = []
+    styles = getSampleStyleSheet()
+
+    title_style = ParagraphStyle('ManTitle', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=17, leading=21, textColor=NAVY)
+    sub_style = ParagraphStyle('ManSub', parent=styles['Normal'], fontName='Helvetica', fontSize=9.5, leading=13, textColor=DARK_GRAY)
+    h1_style = ParagraphStyle('ManH1', parent=styles['Normal'], fontName='Helvetica-Bold', fontSize=11.5, leading=15, textColor=NAVY, spaceBefore=10, spaceAfter=4)
+    body_style = ParagraphStyle('ManBody', parent=styles['Normal'], fontName='Helvetica', fontSize=8.8, leading=12.5, textColor=DARK_GRAY)
+    bullet_style = ParagraphStyle('ManBullet', parent=body_style, leftIndent=12, spaceAfter=3)
+
+    logo_element = None
+    if os.path.exists(LOGO_PATH):
+        try:
+            from reportlab.platypus import Image as RLImage
+            logo_element = RLImage(LOGO_PATH, width=120, height=42)
+        except Exception:
+            logo_element = None
+    if not logo_element:
+        logo_element = Paragraph("<font size=18 color='#002B5C'><b>ECONCATIVO</b></font>", styles['Normal'])
+
+    hdr = Table([[
+        logo_element,
+        Paragraph(
+            "<b>MANUAL OPERATIVO ACTUALIZADO — ECONCATIVO S.A.S.</b><br/>"
+            "<font size=9 color='#D48806'><b>Sistema Integral de Gestión Operativa, Logística &amp; Tesorería</b></font><br/>"
+            f"<font size=8 color='#475569'>CUIT: 30-71954400-9 · Edición actualizada: {datetime.now().strftime('%d/%m/%Y')}</font>",
+            ParagraphStyle('ManHdrR', parent=sub_style, alignment=2)
+        )
+    ]], colWidths=[140, 400])
+    hdr.setStyle(TableStyle([('VALIGN', (0, 0), (-1, -1), 'MIDDLE')]))
+    story.append(hdr)
+    story.append(Spacer(1, 8))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=NAVY, spaceAfter=10))
+
+    sections = [
+        ("1. Inicio (Tablero General) y Seguridad de Guardado", [
+            "Visualizá los indicadores financieros del año (Facturado Neto, IVA, Cobrado Real, Egresos Pagados y Resultado de Caja) junto con 8 gráficos interactivos.",
+            "Todas las operaciones de guardado cuentan con protección anti-duplicados (idempotencia en PostgreSQL) frente a doble clic, tecla Enter y reintentos tras cortes de conexión."
+        ]),
+        ("2. Presupuestos y Viajes / Servicios", [
+            "Creá presupuestos multi-renglón combinando <b>Viajes</b> de transporte (granel, cargas generales, manipulación) y <b>Servicios</b> de maquinaria o mantenimiento, descargá el PDF y convertilos en operaciones al aprobar.",
+            "Registrá avances, remitos, km/horas, extras y adelantos sobre cada viaje/servicio hasta pasarlo a Facturación."
+        ]),
+        ("3. Facturación (Edición, Múltiples Actividades y Viajes/Servicios Directos)", [
+            "<b>Editar facturas cargadas:</b> Desde el listado de Facturación podés editar cualquier factura mientras no tenga cobros registrados. Desde el primer cobro (incluso parcial) o compensación, la edición queda bloqueada en pantalla y en el servidor.",
+            "<b>Cargar Factura Directa con múltiples renglones:</b> Agregá, editá o quitá actividades con descripción e importe propios. El sistema suma el subtotal neto y calcula el IVA vigente, respetando el <b>0% explícito (Sin IVA / Exento)</b>.",
+            "<b>Generar Viajes y/o Servicios desde Factura Directa:</b> Activando la opción operativa podés crear viajes (VIA), servicios (SRV) o una mezcla de ambos en la misma factura, con el importe exacto de cada renglón y marcados automáticamente como <b>Facturados</b> para evitar doble facturación.",
+            "<b>Ver detalle y Cobranza Múltiple:</b> Reabrí cualquier comprobante (de uno o varios renglones), enviá facturas por email o registrá cobranzas individuales y múltiples."
+        ]),
+        ("4. Ingresos y Cartera de Cheques", [
+            "Registrá cobros combinando transferencia bancaria (con cuenta de destino explícita), efectivo, tarjeta, retenciones, cheques de terceros y saldo a favor de cuenta corriente.",
+            "Administrá cheques de terceros en cartera (endoso a proveedores, depósito, reversión) y cheques propios (emisión y débito bancario)."
+        ]),
+        ("5. Tesorería y Descarga de Movimientos por Cuenta", [
+            "Consultá saldos calculados vs. saldos reales cotejados de bancos, cajas, billeteras y cartera de cheques, registrá gastos bancarios y transferencias internas.",
+            "<b>Movimientos / Descargar:</b> Seleccioná una cuenta y un mes completo o rango personalizado (Fecha Desde y Fecha Hasta) para ver en pantalla y descargar en Excel todos los cobros, pagos y transferencias internas (salida en cuenta origen, entrada en cuenta destino) con saldo anterior y saldo acumulado."
+        ]),
+        ("6. Cuentas Corrientes, Compensaciones y Estado General PDF", [
+            "Consultá el extracto individual de cada cliente con entregas a cuenta, imputaciones y descarga de Resumen PDF.",
+            "<b>Compensar Deuda Proveedor vs. Factura Cliente:</b> Vinculá una deuda pendiente con un proveedor (Orden de Compra o egreso pendiente) con una factura pendiente de cobro del mismo tercero (con sugerencia automática por CUIT). El máximo compensable es el menor de los dos saldos. Reduce ambos pendientes por el mismo importe y queda identificado en ambas Cuentas Corrientes <b>sin mover Tesorería ni distorsionar caja</b>.",
+            "<b>Estado General PDF:</b> Descargá en un solo PDF el resumen consolidado de todos los clientes y proveedores, indicando deudas pendientes, cuentas al día, saldos a favor, fecha de consulta y totales <b>A Cobrar</b> y <b>A Pagar</b> por separado."
+        ]),
+        ("7. Órdenes de Compra (Con o Sin Monto) y Envío", [
+            "<b>Emitir y enviar sin monto:</b> Tildá <i>Emitir sin monto (importe pendiente)</i> cuando aún no tengas el importe cerrado. La pantalla y el PDF muestran claramente el estado <b>IMPORTE PENDIENTE</b>, y podés enviarla al proveedor por Email (con PDF adjunto automático) o WhatsApp.",
+            "<b>Completar monto al recibir factura:</b> Editá la misma orden para cargar el importe definitivo y el N° de factura del proveedor (conservando su número e historial). Recién al confirmar un monto queda habilitada para el pago."
+        ]),
+        ("8. Egresos (Múltiples Medios, N° Factura Proveedor y Pago de Varias Órdenes)", [
+            "<b>N° de factura del proveedor:</b> Registrá el número respetando guiones y ceros iniciales (ej: 0001-00004521). Si pagás una orden que ya lo tiene cargado, se reutiliza automáticamente.",
+            "<b>Combinar varios medios de pago:</b> En un mismo egreso combiná transferencias, efectivo y cheques (por ejemplo $70.000 por transferencia + cheque de $30.000). El sistema valida que la suma coincida con el total, descuenta cada cuenta exacta en Tesorería y aplica cada cheque una sola vez.",
+            "<b>Pagar varias Órdenes de Compra juntas:</b> Al elegir un proveedor en Egresos, podés tildar varias órdenes pendientes del mismo proveedor (imposible mezclar proveedores distintos), indicar pagos totales o parciales por orden y guardar un único egreso con su desglose por medio y por orden."
+        ]),
+        ("9. Sueldos (Antes «Liquidaciones»)", [
+            "Calculá sueldos por período quincenal o mensual para cada empleado, incluyendo sueldo fijo, comisiones por porcentaje sobre viajes a granel y novedades pendientes (adelantos/reintegros).",
+            "<b>Liquidar fijo y comisiones juntos o por separado:</b> Elegí <i>Fijo y Comisiones</i>, <i>Solo Sueldo Fijo</i> o <i>Solo Comisiones</i> y definí si incluís las novedades pendientes en esa liquidación.",
+            "<b>Bloqueo por empleado, período y concepto:</b> Si liquidás primero el fijo, podés liquidar las comisiones después. Si un cierre mensual se superpone con comisiones ya liquidadas en una quincena del mismo mes, el servidor excluye y bloquea automáticamente lo ya liquidado para evitar duplicados.",
+            "Consultá el historial completo, descargá recibos PDF por liquidación y anulá registros revirtiendo egresos, cheques y novedades."
+        ]),
+        ("10. Maestros y Respaldos", [
+            "Administrá Clientes, Proveedores (con resumen PDF), Unidades/Maquinarias, Empleados y Usuarios del sistema (solo rol Administrador), además de exportaciones a Excel por módulo."
+        ])
+    ]
+
+    for sec_title, bullets in sections:
+        story.append(Paragraph(sec_title, h1_style))
+        for b in bullets:
+            story.append(Paragraph(f"• {b}", bullet_style))
+
+    story.append(Spacer(1, 14))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor('#CBD5E1'), spaceAfter=6))
+    story.append(Paragraph(
+        f"<i>Manual generado automáticamente por ECONCATIVO S.A.S. ({datetime.now().strftime('%d/%m/%Y %H:%M')}) — Versión vigente del sistema.</i>",
+        ParagraphStyle('ManFoot', parent=body_style, fontName='Helvetica-Oblique', fontSize=7.8, alignment=1)
+    ))
 
     doc.build(story)
     buffer.seek(0)

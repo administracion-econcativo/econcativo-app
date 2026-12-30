@@ -405,7 +405,7 @@ async function downloadCurrentModuleExcel() {
     if (rawId && rawId !== 'dashboard') {
         const params = new URLSearchParams();
         if (rawId === 'cuentas_corrientes') {
-            const cliEl = document.getElementById('cc-cliente-select');
+            const cliEl = document.getElementById('select-cc-cliente') || document.getElementById('cc-cliente-select');
             if (cliEl && cliEl.value) params.set('cliente', cliEl.value);
             const desdeEl = document.getElementById('cc-fecha-desde');
             const hastaEl = document.getElementById('cc-fecha-hasta');

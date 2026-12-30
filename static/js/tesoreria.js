@@ -209,6 +209,9 @@ function renderTesoreriaTable(accounts) {
                 </td>
                 <td class="p-3.5 text-center">
                     <div class="flex items-center justify-center gap-1.5">
+                        <button onclick="openMovimientosTesoreriaModal('${acc.id}')" class="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold px-2 py-1.5 rounded-lg text-xs transition-all cursor-pointer inline-flex items-center gap-1" title="Ver y descargar movimientos de esta cuenta">
+                            <i class="fa-solid fa-list"></i> Movs.
+                        </button>
                         ${isReadOnlyCheque ? '<span class="text-slate-400 text-[11px]">Auto-Sync</span>' : `
                             <button onclick="openConciliarModal('${acc.id}', '${acc.nombre}', ${acc.saldo_calculado}, '${acc.fecha_cotejo || ''}')" class="bg-navy hover:bg-navy-dark text-white font-bold px-2.5 py-1.5 rounded-lg text-xs shadow transition-all cursor-pointer inline-flex items-center gap-1" title="Cotejar saldo con Home Banking o Arqueo">
                                 <i class="fa-solid fa-check-double"></i> Cotejar
@@ -551,6 +554,100 @@ async function submitConciliarCuenta(e) {
         console.error("Error al cotejar cuenta:", err);
         showToast("Error de conexión al guardar cotejo.", "error");
     }
+}
+
+// ==================== MOVIMIENTOS DE TESORERÍA POR CUENTA Y RANGO (PUNTO 5) ====================
+async function openMovimientosTesoreriaModal(preselectCuentaId = null) {
+    if (!currentTesoreriaAccounts || !currentTesoreriaAccounts.length) {
+        await loadTesoreriaData();
+    }
+    const sel = document.getElementById('tes-mov-cuenta');
+    if (sel) {
+        sel.innerHTML = (currentTesoreriaAccounts || []).map(a =>
+            `<option value="${a.id}">${a.nombre} (${a.tipo})</option>`
+        ).join('');
+        if (preselectCuentaId) {
+            sel.value = preselectCuentaId;
+        }
+    }
+    const now = new Date();
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const mesEl = document.getElementById('tes-mov-mes');
+    if (mesEl && !mesEl.value) mesEl.value = ym;
+    onMovimientosTesMesChanged(false);
+    openModal('modal-movimientos-tesoreria');
+    await loadMovimientosTesoreriaPreview();
+}
+
+function onMovimientosTesMesChanged(reload = true) {
+    const mesVal = document.getElementById('tes-mov-mes')?.value;
+    if (mesVal && /^\d{4}-\d{2}$/.test(mesVal)) {
+        const [y, m] = mesVal.split('-').map(Number);
+        const lastDay = new Date(y, m, 0).getDate();
+        const dEl = document.getElementById('tes-mov-desde');
+        const hEl = document.getElementById('tes-mov-hasta');
+        if (dEl) dEl.value = `${y}-${String(m).padStart(2, '0')}-01`;
+        if (hEl) hEl.value = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    }
+    if (reload) loadMovimientosTesoreriaPreview();
+}
+
+async function loadMovimientosTesoreriaPreview() {
+    const cuenta = document.getElementById('tes-mov-cuenta')?.value || '';
+    const desde = document.getElementById('tes-mov-desde')?.value || '';
+    const hasta = document.getElementById('tes-mov-hasta')?.value || '';
+    const tbody = document.getElementById('tbody-tes-movimientos');
+    if (!cuenta || !tbody) return;
+
+    tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-400">Cargando movimientos...</td></tr>`;
+    try {
+        const qs = new URLSearchParams({ cuenta, desde, hasta, _t: Date.now() }).toString();
+        const res = await fetch(`/api/tesoreria/movimientos?${qs}`);
+        const json = await res.json();
+        if (!res.ok || json.status !== 'success') {
+            tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-rose-500">${json.message || 'Error al consultar movimientos.'}</td></tr>`;
+            return;
+        }
+        document.getElementById('tes-mov-saldo-ant').innerText = formatARS(json.saldo_anterior || 0);
+        document.getElementById('tes-mov-entradas').innerText = '+' + formatARS(json.total_entradas || 0);
+        document.getElementById('tes-mov-salidas').innerText = '-' + formatARS(json.total_salidas || 0);
+        document.getElementById('tes-mov-saldo-fin').innerText = formatARS(json.saldo_final || 0);
+
+        const movs = json.movimientos || [];
+        if (!movs.length) {
+            tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-slate-400">Sin movimientos registrados para esta cuenta en el período seleccionado.</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = movs.map(m => {
+            const isIn = m.tipo === 'Entrada';
+            return `
+                <tr class="hover:bg-slate-50">
+                    <td class="px-3 py-2 whitespace-nowrap text-slate-600">${formatDateAR(m.fecha)}</td>
+                    <td class="px-3 py-2 font-mono font-bold text-navy whitespace-nowrap">${m.referencia || '-'}</td>
+                    <td class="px-3 py-2 text-slate-800">${m.concepto || '-'}</td>
+                    <td class="px-3 py-2 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isIn ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}">${m.tipo}</span></td>
+                    <td class="px-3 py-2 text-slate-600">${m.origen || '-'}</td>
+                    <td class="px-3 py-2 text-slate-600">${m.destino || '-'}</td>
+                    <td class="px-3 py-2 text-right font-bold ${isIn ? 'text-emerald-700' : 'text-rose-700'} whitespace-nowrap">${isIn ? '+' : '-'}${formatARS(m.importe || 0)}</td>
+                    <td class="px-3 py-2 text-right font-black text-navy whitespace-nowrap">${formatARS(m.saldo_acumulado || 0)}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="8" class="p-6 text-center text-rose-500">Error de conexión al cargar movimientos.</td></tr>`;
+    }
+}
+
+function downloadMovimientosTesoreriaExcel() {
+    const cuenta = document.getElementById('tes-mov-cuenta')?.value || '';
+    const desde = document.getElementById('tes-mov-desde')?.value || '';
+    const hasta = document.getElementById('tes-mov-hasta')?.value || '';
+    if (!cuenta) {
+        showToast('Seleccioná una cuenta de Tesorería.', 'warning');
+        return;
+    }
+    const qs = new URLSearchParams({ cuenta, desde, hasta }).toString();
+    window.location.href = `/api/tesoreria/movimientos/excel?${qs}`;
 }
 
 
