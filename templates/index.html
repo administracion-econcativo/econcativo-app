@@ -3745,7 +3745,7 @@
                     </div>
                 </div>
 
-                <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                         <label class="font-bold text-slate-700 block mb-1">Unidad / Destino</label>
                         <select id="o-unidad" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
@@ -3754,6 +3754,16 @@
                         </select>
                     </div>
 
+                    <div>
+                        <label class="font-bold text-slate-700 block mb-1"><i class="fa-solid fa-user-check text-emerald-600 mr-1"></i>Personal Autorizado a Comprar / Retirar</label>
+                        <select id="o-empleado-autorizado" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
+                            <option value="">Sin especificar (Opcional)...</option>
+                            <!-- Populated from Maestros -> Personal / Choferes -->
+                        </select>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                         <label class="font-bold text-slate-700 block mb-1"><i class="fa-solid fa-gas-pump text-rose-500 mr-1"></i>Cantidad / Litros</label>
                         <input type="number" step="0.1" min="0" id="o-litros" onkeydown="if(event.key==='-'||event.key==='e'||event.key==='E')event.preventDefault();" oninput="if(parseFloat(this.value)<0)this.value='';" placeholder="Ej: 1500 (Litros / Cant.)" class="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none focus:ring-2 focus:ring-navy">
@@ -5301,13 +5311,13 @@
     <!-- ECONCATIVO Modular Application Scripts -->
     <script src="/static/js/core.js?v=supabase_v47"></script>
     <script src="/static/js/dashboard.js?v=supabase_v35"></script>
-    <script src="/static/js/maestros.js?v=supabase_v47"></script>
+    <script src="/static/js/maestros.js?v=supabase_v49"></script>
     <script src="/static/js/presupuestos.js?v=supabase_v43"></script>
     <script src="/static/js/viajes.js?v=supabase_v48"></script>
     <script src="/static/js/facturacion.js?v=supabase_v47"></script>
     <script src="/static/js/ingresos.js?v=supabase_v47"></script>
     <script src="/static/js/egresos.js?v=supabase_v48"></script>
-    <script src="/static/js/ordenes_compra.js?v=supabase_v47"></script>
+    <script src="/static/js/ordenes_compra.js?v=supabase_v49"></script>
     <script src="/static/js/cheques.js?v=supabase_v43"></script>
     <script src="/static/js/liquidaciones.js?v=supabase_v47"></script>
     <script src="/static/js/cuentas_corrientes.js?v=supabase_v47"></script>

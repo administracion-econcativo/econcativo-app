@@ -6327,6 +6327,8 @@ class DataManager:
                 "CUIT proveedor": self._get_row_prop(r, ['CUIT proveedor', 'CUIT', 'Solicitante']),
                 "Tipo insumo": self._get_row_prop(r, ['Tipo insumo', 'Rubro', 'Destino/Unidad']),
                 "Unidad": self._get_row_prop(r, ['Unidad', 'Descripción', 'Destino']),
+                "Empleado autorizado": str(self._get_row_prop(r, ['Empleado autorizado', 'empleado_autorizado']) or '').strip(),
+                "empleado_autorizado": str(self._get_row_prop(r, ['Empleado autorizado', 'empleado_autorizado']) or '').strip(),
                 "Detalle": detalle_val,
                 "Neto": neto_val,
                 "IVA %": iva_val,
@@ -6417,6 +6419,7 @@ class DataManager:
         cuit_val = odata.get('cuit', '')
         tipo_ins_val = odata.get('tipo_insumo', 'Combustible')
         unidad_val = odata.get('unidad', 'General')
+        emp_autorizado_val = str(odata.get('empleado_autorizado') or '').strip()
         forma_pago_val = odata.get('forma_pago', 'Cuenta Corriente 30 días')
         estado_val = 'Pendiente'
         obs_val = odata.get('observaciones', '')
@@ -6438,13 +6441,13 @@ class DataManager:
 
             conn.execute(text("""
                 INSERT INTO ordenes_compra (
-                    id_orden, fecha, id_proveedor, proveedor, cuit_proveedor, tipo_insumo, unidad, detalle,
+                    id_orden, fecha, id_proveedor, proveedor, cuit_proveedor, tipo_insumo, unidad, empleado_autorizado, detalle,
                     neto, iva_pct, total, forma_pago, estado, fecha_pago, id_egreso,
                     observaciones, cantidad_litros, id_cheque, nro_cheque,
                     importe_pagado, saldo, importe_pendiente, nro_factura_proveedor,
                     created_at, updated_at
                 ) VALUES (
-                    :id_orden, CAST(NULLIF(:fecha, '') AS date), :id_proveedor, :proveedor, :cuit, :tipo_insumo, :unidad, :detalle,
+                    :id_orden, CAST(NULLIF(:fecha, '') AS date), :id_proveedor, :proveedor, :cuit, :tipo_insumo, :unidad, NULLIF(:emp_aut, ''), :detalle,
                     :neto, :iva_pct, :total, :forma_pago, :estado, NULL, NULL,
                     :observaciones, :cantidad_litros, :id_cheque, :nro_cheque,
                     0, :saldo, :imp_pend, :nro_fact_prov,
@@ -6458,6 +6461,7 @@ class DataManager:
                 'cuit': cuit_resolved or cuit_val,
                 'tipo_insumo': tipo_ins_val,
                 'unidad': unidad_val,
+                'emp_aut': emp_autorizado_val,
                 'detalle': detalle,
                 'neto': neto,
                 'iva_pct': iva_pct,
@@ -6509,6 +6513,8 @@ class DataManager:
         nro_cheque = str(odata.get('nro_cheque', '') or odata.get('N° cheque', '') or '').strip()
         has_nro_fact = 'nro_factura_proveedor' in odata
         nro_fact_prov = str(odata.get('nro_factura_proveedor', '') or '').strip()
+        has_emp_aut = 'empleado_autorizado' in odata
+        emp_aut_val = str(odata.get('empleado_autorizado', '') or '').strip()
 
         def _tx(conn):
             curr = conn.execute(
@@ -6577,6 +6583,7 @@ class DataManager:
                     cuit_proveedor = COALESCE(NULLIF(:cuit, ''), cuit_proveedor),
                     tipo_insumo = COALESCE(NULLIF(:tipo_insumo, ''), tipo_insumo),
                     unidad = COALESCE(NULLIF(:unidad, ''), unidad),
+                    empleado_autorizado = CASE WHEN :has_emp_aut THEN NULLIF(:emp_aut, '') ELSE empleado_autorizado END,
                     detalle = COALESCE(NULLIF(:detalle, ''), detalle),
                     neto = :neto,
                     iva_pct = :iva_pct,
@@ -6613,7 +6620,9 @@ class DataManager:
                 'id_cheque': cheque_id,
                 'nro_cheque': nro_chq_local,
                 'has_nro_fact': has_nro_fact,
-                'nro_fact_prov': nro_fact_prov
+                'nro_fact_prov': nro_fact_prov,
+                'has_emp_aut': has_emp_aut,
+                'emp_aut': emp_aut_val
             })
             return {
                 "status": "success",
@@ -6635,7 +6644,7 @@ class DataManager:
             return []
         with self._read_conn() as conn:
             rows = conn.execute(text("""
-                SELECT id_orden, fecha, proveedor, cuit_proveedor, tipo_insumo, unidad, detalle,
+                SELECT id_orden, fecha, id_proveedor, proveedor, cuit_proveedor, tipo_insumo, unidad, empleado_autorizado, detalle,
                        neto, iva_pct, total, importe_pagado, saldo, importe_pendiente,
                        nro_factura_proveedor, cantidad_litros, estado, observaciones
                 FROM ordenes_compra
@@ -6656,10 +6665,12 @@ class DataManager:
             out.append({
                 'id_orden': r.get('id_orden'),
                 'fecha': str(r.get('fecha') or '')[:10],
+                'id_proveedor': r.get('id_proveedor') or '',
                 'proveedor': r.get('proveedor') or '',
                 'cuit_proveedor': r.get('cuit_proveedor') or '',
                 'tipo_insumo': r.get('tipo_insumo') or '',
                 'unidad': r.get('unidad') or '',
+                'empleado_autorizado': r.get('empleado_autorizado') or '',
                 'detalle': r.get('detalle') or '',
                 'neto': round(self._to_float(r.get('neto')), 2),
                 'iva_pct': round(self._to_float(r.get('iva_pct')), 2),

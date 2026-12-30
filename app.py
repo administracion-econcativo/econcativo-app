@@ -1250,6 +1250,22 @@ def api_get_proveedor_saldo(prov_nombre):
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+def _resolve_empleado_dni(emp_name):
+    emp_clean = str(emp_name or '').strip()
+    if not emp_clean:
+        return ''
+    try:
+        _, emp_rows = db.get_sheet_data('EMPLEADOS')
+        e_match = next(
+            (e for e in emp_rows if str(db._get_row_prop(e, ['Apellido y nombre', 'apellido_nombre', 'Nombre']) or '').strip().lower() == emp_clean.lower()),
+            None
+        )
+        if e_match:
+            return str(db._get_row_prop(e_match, ['DNI', 'dni']) or '').strip()
+    except Exception:
+        pass
+    return ''
+
 @app.route('/api/ordenes_compra/<oid>/pdf')
 def api_pdf_orden_compra(oid):
     try:
@@ -1264,6 +1280,7 @@ def api_pdf_orden_compra(oid):
         if not target:
             return jsonify({"status": "error", "message": f"Orden de Compra {oid} no encontrada."}), 404
 
+        emp_aut = str(target.get('Empleado autorizado') or target.get('empleado_autorizado') or '').strip()
         odata = {
             "id": oid,
             "fecha": target.get('Fecha', datetime.now().strftime('%Y-%m-%d')),
@@ -1271,6 +1288,8 @@ def api_pdf_orden_compra(oid):
             "cuit": target.get('CUIT proveedor', ''),
             "tipo_insumo": target.get('Tipo insumo', 'Insumos Generales'),
             "unidad": target.get('Unidad', 'General'),
+            "empleado_autorizado": emp_aut,
+            "empleado_autorizado_dni": _resolve_empleado_dni(emp_aut),
             "detalle": target.get('Detalle', ''),
             "neto": db._to_float(target.get('Neto')),
             "iva_pct": db._to_float(target.get('IVA %'), 21.0) if (target.get('IVA %') is not None and str(target.get('IVA %')).strip() != '') else 21.0,
@@ -1308,11 +1327,15 @@ def api_orden_compra_email_preview(oid):
         tot = db._to_float(target.get('Total'))
         imp_pend = bool(target.get('importe_pendiente') or target.get('Importe pendiente')) or tot <= 0
         monto_txt = "Importe pendiente (a confirmar según factura)" if imp_pend else f"${tot:,.2f}"
+        emp_aut = str(target.get('Empleado autorizado') or target.get('empleado_autorizado') or '').strip()
+        emp_dni = _resolve_empleado_dni(emp_aut) if emp_aut else ''
+        emp_line = f"Personal autorizado a comprar / retirar: {emp_aut}{f' (DNI {emp_dni})' if emp_dni else ''}\n" if emp_aut else ""
         subject = f"Orden de Compra {oid} - ECONCATIVO S.A.S."
         message = (
             f"Estimados {prov_nombre},\n\n"
             f"Adjuntamos la Orden de Compra N° {oid} emitida por ECONCATIVO S.A.S.\n"
             f"Detalle: {target.get('Detalle', '-')}\n"
+            f"{emp_line}"
             f"Importe: {monto_txt}\n\n"
             f"Por favor indicar el número {oid} en el remito y factura correspondiente.\n\n"
             f"Saludos cordiales,\nAdministración — ECONCATIVO S.A.S."
@@ -1344,6 +1367,7 @@ def api_orden_compra_send_email(oid):
         target = next((r for r in rows if str(r.get('ID orden', '')).strip().lower() == str(oid).strip().lower()), None)
         if not target:
             return jsonify({"status": "error", "message": f"Orden de Compra {oid} no encontrada."}), 404
+        emp_aut = str(target.get('Empleado autorizado') or target.get('empleado_autorizado') or '').strip()
         odata = {
             "id": oid,
             "fecha": target.get('Fecha', datetime.now().strftime('%Y-%m-%d')),
@@ -1351,6 +1375,8 @@ def api_orden_compra_send_email(oid):
             "cuit": target.get('CUIT proveedor', ''),
             "tipo_insumo": target.get('Tipo insumo', 'Insumos Generales'),
             "unidad": target.get('Unidad', 'General'),
+            "empleado_autorizado": emp_aut,
+            "empleado_autorizado_dni": _resolve_empleado_dni(emp_aut),
             "detalle": target.get('Detalle', ''),
             "neto": db._to_float(target.get('Neto')),
             "iva_pct": db._to_float(target.get('IVA %'), 21.0) if (target.get('IVA %') is not None and str(target.get('IVA %')).strip() != '') else 21.0,

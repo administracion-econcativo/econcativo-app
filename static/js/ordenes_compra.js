@@ -236,6 +236,7 @@ function renderOrdenesCompraTable(data) {
         const cuit = item['CUIT proveedor'] || '-';
         const tipoInsumo = item['Tipo insumo'] || 'Insumo';
         const unidad = item['Unidad'] || 'General';
+        const empAutorizado = String(item['Empleado autorizado'] || item['empleado_autorizado'] || '').trim();
         const detalle = item['Detalle'] || '-';
         const total = parseFloat(item['Total'] || 0);
         const impPagado = parseFloat(item['Importe pagado'] || item['importe_pagado'] || 0);
@@ -261,6 +262,10 @@ function renderOrdenesCompraTable(data) {
 
         const badgeFactProv = nroFactProv
             ? `<span class="bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-mono font-bold px-1.5 py-0.5 rounded block mt-0.5">Fact. ${nroFactProv}</span>`
+            : '';
+
+        const badgeEmpAut = empAutorizado
+            ? `<span class="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold px-1.5 py-0.5 rounded block mt-0.5" title="Personal autorizado a comprar / retirar"><i class="fa-solid fa-user-check text-[9px] text-emerald-600 mr-1"></i>${empAutorizado}</span>`
             : '';
 
         let badgeEstado = '';
@@ -301,6 +306,7 @@ function renderOrdenesCompraTable(data) {
                 <td class="px-4 py-3 whitespace-nowrap">
                     <span class="bg-blue-50 text-navy font-bold px-2 py-0.5 rounded text-[10px] border border-blue-200">${tipoInsumo}</span>
                     <span class="text-[10px] text-slate-500 block font-mono mt-0.5">${unidad}</span>
+                    ${badgeEmpAut}
                     ${badgeLitros}
                     ${badgeCheque}
                 </td>
@@ -366,7 +372,7 @@ function applyOrdenesCompraFilter() {
     const fHasta = document.getElementById('filter-ord-hasta')?.value || '';
 
     const filtered = (currentOrdenesCompraData || []).filter(item => {
-        const full = `${item['ID orden']} ${item['Proveedor']} ${item['CUIT proveedor']} ${item['Detalle']} ${item['Tipo insumo']} ${item['Unidad']}`.toLowerCase();
+        const full = `${item['ID orden']} ${item['Proveedor']} ${item['CUIT proveedor']} ${item['Detalle']} ${item['Tipo insumo']} ${item['Unidad']} ${item['Empleado autorizado'] || ''}`.toLowerCase();
         const prov = (item['Proveedor'] || '').toLowerCase();
         const tipo = (item['Tipo insumo'] || '').toLowerCase();
         const est = (item['Estado'] || '').toLowerCase();
@@ -469,6 +475,7 @@ async function submitOrdenCompra(e) {
         fecha: document.getElementById('o-fecha').value || new Date().toISOString().split('T')[0],
         tipo_insumo: document.getElementById('o-tipo-insumo').value,
         unidad: document.getElementById('o-unidad').value,
+        empleado_autorizado: (document.getElementById('o-empleado-autorizado')?.value || '').trim(),
         litros: Math.max(0, rawLitros),
         detalle: document.getElementById('o-detalle').value,
         importe_pendiente: isPend,
@@ -911,6 +918,28 @@ async function submitConfirmarPagoOrden(e) {
     }
 }
 
+function _syncOrdenCompraEmpleadoSelect(selectedValue = '') {
+    const sel = document.getElementById('o-empleado-autorizado');
+    if (!sel) return;
+    if (typeof populateSelect === 'function' && typeof masterLists !== 'undefined' && Array.isArray(masterLists.empleados)) {
+        populateSelect('o-empleado-autorizado', masterLists.empleados, 'Sin especificar (Opcional)...');
+    }
+    const cleanVal = String(selectedValue || '').trim();
+    if (!cleanVal) {
+        sel.value = '';
+        return;
+    }
+    let matched = Array.from(sel.options).find(o => o.value.trim().toLowerCase() === cleanVal.toLowerCase());
+    if (!matched) {
+        const opt = document.createElement('option');
+        opt.value = cleanVal;
+        opt.textContent = cleanVal;
+        sel.appendChild(opt);
+        matched = opt;
+    }
+    sel.value = matched.value;
+}
+
 function openNuevaOrdenCompraModal() {
     const editId = document.getElementById('o-id-edit');
     if (editId) editId.value = '';
@@ -921,6 +950,7 @@ function openNuevaOrdenCompraModal() {
     if (document.getElementById('o-fecha')) document.getElementById('o-fecha').value = new Date().toISOString().split('T')[0];
     if (document.getElementById('o-tipo-insumo')) document.getElementById('o-tipo-insumo').value = 'Combustible';
     if (document.getElementById('o-unidad')) document.getElementById('o-unidad').value = 'General';
+    _syncOrdenCompraEmpleadoSelect('');
     if (document.getElementById('o-forma-pago')) document.getElementById('o-forma-pago').value = 'Cuenta Corriente 30 días';
     if (document.getElementById('o-iva-pct')) document.getElementById('o-iva-pct').value = '21';
     if (document.getElementById('o-importe-pendiente')) document.getElementById('o-importe-pendiente').checked = false;
@@ -961,6 +991,7 @@ async function editOrdenCompra(oid, focusCompletarMonto = false) {
             }
         }
     }
+    _syncOrdenCompraEmpleadoSelect(item['Empleado autorizado'] || item['empleado_autorizado'] || '');
     document.getElementById('o-litros').value = item['Cantidad/Litros'] || item['litros'] || '';
     document.getElementById('o-detalle').value = item['Detalle'] || '';
     document.getElementById('o-neto').value = (!isSinMonto && item['Neto']) ? item['Neto'] : '';

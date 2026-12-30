@@ -42,6 +42,7 @@ async function loadMasterLists() {
         populateSelect('filter-tab-liq-empleado', masterLists.empleados, 'Todos los Empleados');
         populateSelect('nvd-chofer', masterLists.empleados, 'Seleccionar Chofer / Operador...');
         populateSelect('fd-chofer', masterLists.empleados, 'Seleccionar Chofer (Opcional)...');
+        populateSelect('o-empleado-autorizado', masterLists.empleados, 'Sin especificar (Opcional)...');
 
         // Categorías / Rubros (Egresos, Órdenes de Compra, Proveedores)
         if (masterLists.categorias && masterLists.categorias.length > 0) {

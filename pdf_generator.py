@@ -1043,6 +1043,8 @@ def generate_orden_compra_pdf(odata):
     cuit = odata.get('cuit', '-')
     tipo_insumo = odata.get('tipo_insumo', 'Insumos Generales')
     unidad = odata.get('unidad', 'General')
+    empleado_autorizado = str(odata.get('empleado_autorizado') or '').strip()
+    empleado_autorizado_dni = str(odata.get('empleado_autorizado_dni') or '').strip()
     detalle = odata.get('detalle', 'Sin detalle especificado.')
     neto = float(odata.get('neto', 0) or 0)
     iva_pct = float(odata.get('iva_pct', 21) or 0)
@@ -1096,6 +1098,16 @@ def generate_orden_compra_pdf(odata):
             Paragraph(f"<b>{estado_display}</b>", ParagraphStyle('PEst', parent=val_style, fontName='Helvetica-Bold', textColor=EMERALD if (not importe_pendiente and estado.lower() == 'pagado') else AMBER))
         ]
     ]
+    if empleado_autorizado:
+        from xml.sax.saxutils import escape as _xml_esc_oc
+        emp_lbl = _xml_esc_oc(empleado_autorizado)
+        dni_lbl = _xml_esc_oc(empleado_autorizado_dni) if empleado_autorizado_dni else '-'
+        supplier_info.append([
+            Paragraph("<b>AUTORIZADO A RETIRAR:</b>", lbl_style),
+            Paragraph(f"<b>{emp_lbl}</b>", ParagraphStyle('PEmpAut', parent=lbl_style, fontSize=9.5, textColor=NAVY)),
+            Paragraph("<b>DNI:</b>", lbl_style),
+            Paragraph(dni_lbl, val_style)
+        ])
     if nro_factura_prov:
         supplier_info.append([
             Paragraph("<b>FACTURA PROVEEDOR N°:</b>", lbl_style),

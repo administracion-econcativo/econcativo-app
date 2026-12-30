@@ -378,7 +378,7 @@ TABLE_MAPPINGS = {
         'table': 'ordenes_compra',
         'pk': 'id_orden',
         'prefix': 'ORD',
-        'headers': ['ID orden', 'Fecha', 'ID proveedor', 'Proveedor', 'CUIT proveedor', 'Tipo insumo', 'Unidad', 'Detalle', 'Neto', 'IVA %', 'Total', 'Forma pago', 'Estado', 'Fecha pago', 'ID egreso', 'Observaciones', 'Cantidad/Litros', 'ID cheque', 'Nº cheque', 'Importe pagado', 'Saldo', 'Importe pendiente', 'Nº factura proveedor'],
+        'headers': ['ID orden', 'Fecha', 'ID proveedor', 'Proveedor', 'CUIT proveedor', 'Tipo insumo', 'Unidad', 'Empleado autorizado', 'Detalle', 'Neto', 'IVA %', 'Total', 'Forma pago', 'Estado', 'Fecha pago', 'ID egreso', 'Observaciones', 'Cantidad/Litros', 'ID cheque', 'Nº cheque', 'Importe pagado', 'Saldo', 'Importe pendiente', 'Nº factura proveedor'],
         'col_map': {
             'id_orden': 'ID orden',
             'fecha': 'Fecha',
@@ -387,6 +387,7 @@ TABLE_MAPPINGS = {
             'cuit_proveedor': 'CUIT proveedor',
             'tipo_insumo': 'Tipo insumo',
             'unidad': 'Unidad',
+            'empleado_autorizado': 'Empleado autorizado',
             'detalle': 'Detalle',
             'neto': 'Neto',
             'iva_pct': 'IVA %',

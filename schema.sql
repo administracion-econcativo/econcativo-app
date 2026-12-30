@@ -302,6 +302,7 @@ CREATE TABLE IF NOT EXISTS ordenes_compra (
     saldo NUMERIC(24, 2) DEFAULT 0,
     importe_pendiente BOOLEAN DEFAULT FALSE,
     nro_factura_proveedor TEXT,
+    empleado_autorizado TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
